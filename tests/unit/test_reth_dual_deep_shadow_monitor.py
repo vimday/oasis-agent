@@ -70,9 +70,12 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
 from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     BPS_DENOM,
     DEFAULT_MAX_ANVIL_PARITY_DRIFT_BPS,
+    DEFAULT_PARITY_SCOPE,
     MONITOR_CAPTURE_MODE_LIVE,
     MONITOR_CAPTURE_MODE_MIXED,
     MONITOR_CAPTURE_MODE_OFFLINE,
+    PARITY_SCOPE_DUAL_2TX,
+    PARITY_SCOPE_SELECTED_ROUTE,
     PARITY_STATUS_EXCEEDED,
     PARITY_STATUS_NOT_EVALUATED,
     PARITY_STATUS_VERIFIED,
@@ -88,11 +91,16 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     seal_dual_deep_2tx_shadow_monitor_report,
     strict_json_loads,
     verify_dual_deep_2tx_shadow_monitor_report,
+    verify_osaka_drill_for_parity_scope,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     MAX_PER_CROSSED_TICK_GAS,
+    MIN_TX_GAS,
     OSAKA_WHALE_DRILL_SCHEMA,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+    STRATEGY_EKUBO_DIRECT_ONLY,
+    STRATEGY_WSTETH_TWO_HOP_ONLY,
+    WINNER_NONE_PROFITABLE,
     seal_wsteth_pools_snapshot,
 )
 from oasis_agent.fastpath.reth_split_backtest import PROBE_SCHEMA, compute_probe_report_sha256
@@ -449,6 +457,7 @@ def _make_shadow_bundle(
     exchange_rate_wad: int = RATE_REGIME_1,
     surge_deposit_eth_wei: int = SURGE_72_WEI,
     ekubo_liquidity: int = 24_000 * WAD,
+    ekubo_tick: int = -145_500,
     v4_liq: int = 120_000 * WAD,
     verify_python_parity: bool = False,
     capture_mode: str = CAPTURE_MODE_OFFLINE,
@@ -467,6 +476,7 @@ def _make_shadow_bundle(
         base_fee_wei=base_fee_wei,
         exchange_rate_wad=exchange_rate_wad,
         ekubo_liquidity=ekubo_liquidity,
+        ekubo_tick=ekubo_tick,
     )
     pools = _make_wsteth_pools(
         block_number=block_number,
@@ -3181,4 +3191,1310 @@ def test_monitor_dynamic_cross_tick_gas_tamper_matrix() -> None:
     for name, mutated in tamper_cases:
         assert verify_dual_deep_2tx_shadow_monitor_report(mutated) is False, (
             f"monitor dynamic tick gas tamper case {name!r} unexpectedly passed verification"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 58 adaptive selected-route Osaka parity & 34-case tamper matrix
+# ---------------------------------------------------------------------------
+
+
+def _make_adaptive_osaka_drill(
+    *,
+    fork_block_number: int,
+    fork_block_hash: str,
+    exchange_rate_wad: int = RATE_REGIME_1,
+    surges_wei: Sequence[int] = (7 * WAD,),
+    ek_gross_by_surge: Sequence[int | None] | None = None,
+    ws_gross_by_surge: Sequence[int | None] | None = None,
+    dual_gross_by_surge: Sequence[int | None] | None = None,
+    ek_gas: int = 210_328,
+    ws_gas: int = 331_800,
+    tx1_gas: int = 210_328,
+    tx2_gas: int = 331_800,
+    ek_share_pct: int = 40,
+    dual_skip_reason: str = "single_venue_saturated_full_surge",
+) -> dict[str, Any]:
+    """Build a genuine sealed Osaka drill supporting arbitrary 1-tx / 2-tx execution combos."""
+    bal_before = 200_000_000_000_000_000
+    bfs_list = list(DEFAULT_BASE_FEES_WEI)
+    surges_list = list(surges_wei)
+    exec_bf = 200_000_000
+    cf_gas = DEFAULT_COUNTERFACTUAL_1TX_GAS_ESTIMATE
+
+    n_s = len(surges_list)
+    ek_list: list[int | None] = (
+        list(ek_gross_by_surge) if ek_gross_by_surge is not None else [120 * 10**15] * n_s
+    )
+    ws_list: list[int | None] = (
+        list(ws_gross_by_surge) if ws_gross_by_surge is not None else [110 * 10**15] * n_s
+    )
+    du_list: list[int | None] = (
+        list(dual_gross_by_surge) if dual_gross_by_surge is not None else [130 * 10**15] * n_s
+    )
+
+    per_surge_results: list[dict[str, Any]] = []
+    for idx, (dep_wei, ek_g, ws_g, du_g) in enumerate(
+        zip(surges_list, ek_list, ws_list, du_list, strict=True), 1
+    ):
+        bal_after = bal_before + dep_wei
+        max_burn = (bal_after * WAD) // exchange_rate_wad
+        q_single = (max_burn * 9) // 10
+        eth_red = (q_single * exchange_rate_wad) // WAD
+
+        if ek_g is not None:
+            ek_fee = ek_gas * exec_bf
+            ek_rec: dict[str, Any] = {
+                "strategy": STRATEGY_EKUBO_DIRECT_1TX,
+                "tx_count": 1,
+                "path": "executeAtomicBurnEkuboPacked",
+                "executed_on_fork": True,
+                "execution_skipped_reason": None,
+                "passed": True,
+                "executor_address": EXEC_ADDR,
+                "tx_hash": _h32(f"adp:{fork_block_number}:s{idx}:ek"),
+                "block_number": fork_block_number + idx * 10,
+                "nonce": idx * 10,
+                "status": 1,
+                "gas_used": ek_gas,
+                "calldata_bytes": ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+                "access_list_entries": 1,
+                "access_list_storage_keys": 1,
+                "effective_gas_price_wei": str(exec_bf),
+                "block_base_fee_wei": str(exec_bf),
+                "tx_gas_fee_wei": str(ek_fee),
+                "expected_reth_burn_wei": str(q_single),
+                "total_reth_burned_wei": str(q_single),
+                "total_eth_owed_wei": str(eth_red - ek_g),
+                "total_eth_redeemed_wei": str(eth_red),
+                "total_gross_profit_wei": str(ek_g),
+                "total_bribe_paid_wei": "0",
+                "net_profit_at_execution_wei": str(ek_g - ek_fee),
+                "ekubo_pool_id": EKUBO_ETH_RETH_POOL_ID,
+                "univ4_pool_id": None,
+                "tokens_burned_event_count": 1,
+                "single_burn_verified": True,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": True,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": {
+                    "executor_eth": "0",
+                    "executor_reth": "0",
+                    "executor_weth": "0",
+                    "executor_wsteth": "0",
+                    "coinbase": "0",
+                    "operator": "0",
+                    "log_eth": "0",
+                    "log_reth": "0",
+                },
+            }
+        else:
+            ek_rec = {
+                "strategy": STRATEGY_EKUBO_DIRECT_1TX,
+                "tx_count": 1,
+                "path": "executeAtomicBurnEkuboPacked",
+                "executed_on_fork": False,
+                "execution_skipped_reason": "no_positive_spread_on_fork",
+                "passed": False,
+                "executor_address": EXEC_ADDR,
+                "tx_hash": None,
+                "block_number": None,
+                "nonce": None,
+                "status": None,
+                "gas_used": 0,
+                "calldata_bytes": 0,
+                "access_list_entries": 0,
+                "access_list_storage_keys": 0,
+                "effective_gas_price_wei": "0",
+                "block_base_fee_wei": "0",
+                "tx_gas_fee_wei": "0",
+                "expected_reth_burn_wei": "0",
+                "total_reth_burned_wei": "0",
+                "total_eth_owed_wei": "0",
+                "total_eth_redeemed_wei": "0",
+                "total_gross_profit_wei": "0",
+                "total_bribe_paid_wei": "0",
+                "net_profit_at_execution_wei": "0",
+                "ekubo_pool_id": None,
+                "univ4_pool_id": None,
+                "tokens_burned_event_count": 0,
+                "single_burn_verified": False,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": False,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": {},
+            }
+
+        if ws_g is not None:
+            ws_fee = ws_gas * exec_bf
+            ws_rec: dict[str, Any] = {
+                "strategy": STRATEGY_WSTETH_TWO_HOP_1TX,
+                "tx_count": 1,
+                "path": "executeAtomicBurnWstethTwoHopPacked",
+                "executed_on_fork": True,
+                "execution_skipped_reason": None,
+                "passed": True,
+                "executor_address": EXEC_ADDR,
+                "tx_hash": _h32(f"adp:{fork_block_number}:s{idx}:ws"),
+                "block_number": fork_block_number + idx * 10 + 1,
+                "nonce": idx * 10 + 1,
+                "status": 1,
+                "gas_used": ws_gas,
+                "calldata_bytes": ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+                "access_list_entries": 1,
+                "access_list_storage_keys": 1,
+                "effective_gas_price_wei": str(exec_bf),
+                "block_base_fee_wei": str(exec_bf),
+                "tx_gas_fee_wei": str(ws_fee),
+                "expected_reth_burn_wei": str(q_single),
+                "total_reth_burned_wei": str(q_single),
+                "total_eth_owed_wei": str(eth_red - ws_g),
+                "total_eth_redeemed_wei": str(eth_red),
+                "total_gross_profit_wei": str(ws_g),
+                "total_bribe_paid_wei": "0",
+                "net_profit_at_execution_wei": str(ws_g - ws_fee),
+                "ekubo_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+                "univ4_pool_id": UNIV4_WSTETH_RETH_POOL_ID,
+                "tokens_burned_event_count": 1,
+                "single_burn_verified": True,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": True,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": {
+                    "executor_eth": "0",
+                    "executor_reth": "0",
+                    "executor_weth": "0",
+                    "executor_wsteth": "0",
+                    "coinbase": "0",
+                    "operator": "0",
+                    "log_eth": "0",
+                    "log_reth": "0",
+                },
+                "two_hop_conservation": {
+                    "wsteth_amount_unit": WSTETH_AMOUNT_UNIT,
+                    "ekubo_wsteth_out_wei": str(q_single),
+                    "wsteth_transfer_wei": str(q_single),
+                    "univ4_wsteth_in_wei": str(q_single),
+                    "wsteth_transfer_verified": True,
+                    "wsteth_conservation_verified": True,
+                },
+            }
+        else:
+            ws_rec = {
+                "strategy": STRATEGY_WSTETH_TWO_HOP_1TX,
+                "tx_count": 1,
+                "path": "executeAtomicBurnWstethTwoHopPacked",
+                "executed_on_fork": False,
+                "execution_skipped_reason": "no_positive_spread_on_fork",
+                "passed": False,
+                "executor_address": EXEC_ADDR,
+                "tx_hash": None,
+                "block_number": None,
+                "nonce": None,
+                "status": None,
+                "gas_used": 0,
+                "calldata_bytes": 0,
+                "access_list_entries": 0,
+                "access_list_storage_keys": 0,
+                "effective_gas_price_wei": "0",
+                "block_base_fee_wei": "0",
+                "tx_gas_fee_wei": "0",
+                "expected_reth_burn_wei": "0",
+                "total_reth_burned_wei": "0",
+                "total_eth_owed_wei": "0",
+                "total_eth_redeemed_wei": "0",
+                "total_gross_profit_wei": "0",
+                "total_bribe_paid_wei": "0",
+                "net_profit_at_execution_wei": "0",
+                "ekubo_pool_id": None,
+                "univ4_pool_id": None,
+                "tokens_burned_event_count": 0,
+                "single_burn_verified": False,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": False,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": {},
+                "two_hop_conservation": None,
+            }
+
+        if du_g is not None:
+            comb_gas = tx1_gas + tx2_gas
+            q1 = (q_single * ek_share_pct) // 100
+            q2 = q_single - q1
+            ek_bps = (q1 * BPS_DENOM) // (q1 + q2)
+            ws_bps = BPS_DENOM - ek_bps
+            du_owed = eth_red - du_g
+            du_fee = comb_gas * exec_bf
+            tx1_blk = fork_block_number + idx * 10 + 2
+            du_rec: dict[str, Any] = {
+                "strategy": DRILL_STRATEGY_DUAL,
+                "tx_count": 2,
+                "paths": ["executeAtomicBurnEkuboPacked", "executeAtomicBurnWstethTwoHopPacked"],
+                "executed_on_fork": True,
+                "dual_split_executed": True,
+                "skip_reason": None,
+                "passed": True,
+                "executor_address": EXEC_ADDR,
+                "same_block_verified": True,
+                "consecutive_nonces_verified": True,
+                "pool_disjointness_verified": True,
+                "tx1_ekubo_pool_id": EKUBO_ETH_RETH_POOL_ID,
+                "tx2_ekubo_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+                "tx2_univ4_pool_id": UNIV4_WSTETH_RETH_POOL_ID,
+                "tx1_gas_used": tx1_gas,
+                "tx2_gas_used": tx2_gas,
+                "combined_gas_used": comb_gas,
+                "tx1_calldata_bytes": ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+                "tx2_calldata_bytes": ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+                "combined_calldata_bytes": (
+                    ATOMIC_EKUBO_PACKED_CALLDATA_BYTES + ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES
+                ),
+                "tx1_reth_burned_wei": str(q1),
+                "tx2_reth_burned_wei": str(q2),
+                "total_reth_burned_wei": str(q1 + q2),
+                "ekubo_share_bps": ek_bps,
+                "wsteth_share_bps": ws_bps,
+                "total_eth_owed_wei": str(du_owed),
+                "total_eth_redeemed_wei": str(eth_red),
+                "total_gross_profit_wei": str(du_g),
+                "total_bribe_paid_wei": "0",
+                "total_tx_gas_fee_wei": str(du_fee),
+                "net_profit_at_execution_wei": str(du_g - du_fee),
+                "tokens_burned_event_count": 2,
+                "two_tokens_burned_verified": True,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": True,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": {
+                    "executor_eth": "0",
+                    "executor_reth": "0",
+                    "executor_weth": "0",
+                    "executor_wsteth": "0",
+                    "coinbase": "0",
+                    "operator": "0",
+                    "log_eth": "0",
+                    "log_reth": "0",
+                },
+                "counterfactual_1tx_gas_bound": {
+                    "counterfactual_only": True,
+                    "counterfactual_1tx_gas_estimate": cf_gas,
+                    "combined_2tx_gas_used": comb_gas,
+                    "gas_savings_vs_2tx": comb_gas - cf_gas,
+                },
+                "tx1": {
+                    "path": "executeAtomicBurnEkuboPacked",
+                    "tx_hash": _h32(f"adp:{fork_block_number}:s{idx}:du1"),
+                    "block_number": tx1_blk,
+                    "transaction_index": 0,
+                    "nonce": idx * 10 + 2,
+                    "status": 1,
+                    "gas_used": tx1_gas,
+                    "calldata_bytes": ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+                    "access_list_entries": 1,
+                    "effective_gas_price_wei": str(exec_bf),
+                    "block_base_fee_wei": str(exec_bf),
+                    "tx_gas_fee_wei": str(tx1_gas * exec_bf),
+                    "expected_reth_burn_wei": str(q1),
+                    "reth_burned_wei": str(q1),
+                    "eth_owed_wei": str(du_owed // 2),
+                    "eth_redeemed_wei": str(eth_red // 2),
+                    "gross_profit_wei": str(du_g // 2),
+                    "bribe_paid_wei": "0",
+                    "tokens_burned_event_count": 1,
+                    "single_burn_verified": True,
+                    "ekubo_pool_id": EKUBO_ETH_RETH_POOL_ID,
+                    "ekubo_swap_verified": True,
+                },
+                "tx2": {
+                    "path": "executeAtomicBurnWstethTwoHopPacked",
+                    "tx_hash": _h32(f"adp:{fork_block_number}:s{idx}:du2"),
+                    "block_number": tx1_blk,
+                    "transaction_index": 1,
+                    "nonce": idx * 10 + 3,
+                    "status": 1,
+                    "gas_used": tx2_gas,
+                    "calldata_bytes": ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+                    "access_list_entries": 1,
+                    "effective_gas_price_wei": str(exec_bf),
+                    "block_base_fee_wei": str(exec_bf),
+                    "tx_gas_fee_wei": str(tx2_gas * exec_bf),
+                    "expected_reth_burn_wei": str(q2),
+                    "reth_burned_wei": str(q2),
+                    "eth_owed_wei": str(du_owed - du_owed // 2),
+                    "eth_redeemed_wei": str(eth_red - eth_red // 2),
+                    "gross_profit_wei": str(du_g - du_g // 2),
+                    "bribe_paid_wei": "0",
+                    "tokens_burned_event_count": 1,
+                    "single_burn_verified": True,
+                    "ekubo_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+                    "ekubo_swap_verified": True,
+                    "univ4_pool_id": UNIV4_WSTETH_RETH_POOL_ID,
+                    "univ4_swap_verified": True,
+                    "two_hop_conservation": {
+                        "wsteth_amount_unit": WSTETH_AMOUNT_UNIT,
+                        "ekubo_wsteth_out_wei": str(q2),
+                        "wsteth_transfer_wei": str(q2),
+                        "univ4_wsteth_in_wei": str(q2),
+                        "wsteth_transfer_verified": True,
+                        "wsteth_conservation_verified": True,
+                    },
+                },
+            }
+        else:
+            du_rec = {
+                "strategy": DRILL_STRATEGY_DUAL,
+                "tx_count": 2,
+                "paths": ["executeAtomicBurnEkuboPacked", "executeAtomicBurnWstethTwoHopPacked"],
+                "executed_on_fork": False,
+                "dual_split_executed": False,
+                "skip_reason": dual_skip_reason,
+                "passed": False,
+                "executor_address": EXEC_ADDR,
+                "same_block_verified": False,
+                "consecutive_nonces_verified": False,
+                "pool_disjointness_verified": False,
+                "tx1_ekubo_pool_id": None,
+                "tx2_ekubo_pool_id": None,
+                "tx2_univ4_pool_id": None,
+                "tx1_gas_used": 0,
+                "tx2_gas_used": 0,
+                "combined_gas_used": 0,
+                "tx1_calldata_bytes": 0,
+                "tx2_calldata_bytes": 0,
+                "combined_calldata_bytes": 0,
+                "tx1_reth_burned_wei": "0",
+                "tx2_reth_burned_wei": "0",
+                "total_reth_burned_wei": "0",
+                "ekubo_share_bps": 0,
+                "wsteth_share_bps": 0,
+                "total_eth_owed_wei": "0",
+                "total_eth_redeemed_wei": "0",
+                "total_gross_profit_wei": "0",
+                "total_bribe_paid_wei": "0",
+                "total_tx_gas_fee_wei": "0",
+                "net_profit_at_execution_wei": "0",
+                "tokens_burned_event_count": 0,
+                "two_tokens_burned_verified": False,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": False,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": {},
+                "counterfactual_1tx_gas_bound": {
+                    "counterfactual_only": True,
+                    "counterfactual_1tx_gas_estimate": cf_gas,
+                    "combined_2tx_gas_used": 0,
+                    "gas_savings_vs_2tx": 0,
+                },
+                "tx1": None,
+                "tx2": None,
+            }
+
+        strategies = {
+            STRATEGY_EKUBO_DIRECT_1TX: ek_rec,
+            STRATEGY_WSTETH_TWO_HOP_1TX: ws_rec,
+            DRILL_STRATEGY_DUAL: du_rec,
+        }
+        multi_bf = compute_surge_multi_base_fee_comparison(
+            strategies=strategies,
+            base_fees_wei=bfs_list,
+            bribe_share_bps=9_000,
+            counterfactual_1tx_gas_estimate=cf_gas,
+        )
+        executed_any = any(s["executed_on_fork"] is True for s in strategies.values())
+        all_exec_pass = all(
+            s["passed"] is True for s in strategies.values() if s["executed_on_fork"] is True
+        )
+        per_surge_results.append(
+            {
+                "surge_id": f"surge_{idx:02d}",
+                "synthetic_surge_deposit_eth_wei": str(dep_wei),
+                "reth_eth_balance_after_injection_wei": str(bal_after),
+                "max_burnable_reth_wei": str(max_burn),
+                "sizing_quotes": {},
+                "strategies": strategies,
+                "multi_base_fee_comparison": multi_bf,
+                "surge_passed": bool(executed_any and all_exec_pass),
+            }
+        )
+
+    summary = compute_drill_summary(
+        per_surge_results=per_surge_results,
+        base_fees_wei=bfs_list,
+        counterfactual_1tx_gas_estimate=cf_gas,
+    )
+    doc: dict[str, Any] = {
+        "schema": DRILL_SCHEMA,
+        "generated_at_utc": "2027-01-01T14:00:00Z",
+        "disclaimer": "Synthetic adaptive Osaka parity fixture.",
+        "real_state_only": False,
+        "raw_signed_tx_redacted": True,
+        "all_surges_passed": summary["all_surges_passed"],
+        "all_invariants_passed": summary["all_invariants_passed"],
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "fork_provenance": {
+            "anvil_backend": "local",
+            "hardfork": "osaka",
+            "fork_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "chain_id": ETHEREUM_MAINNET_CHAIN_ID,
+            "fork_block_number": fork_block_number,
+            "fork_block_hash": fork_block_hash,
+            "fork_block_timestamp": BASE_TIMESTAMP,
+            "fork_base_fee_wei": str(exec_bf),
+            "state_block_number": fork_block_number + 1,
+            "state_block_hash": _h32(f"adp-state:{fork_block_number}"),
+            "state_timestamp": BASE_TIMESTAMP + 12,
+            "execution_base_fee_wei": str(exec_bf),
+            "reth_address": normalize_address(ROCKET_TOKEN_RETH_ADDRESS),
+            "reth_code_sha256": sha256_hex(b"reth"),
+            "ekubo_core_address": normalize_address(EKUBO_CORE_ADDRESS),
+            "ekubo_code_sha256": sha256_hex(b"ekubo"),
+            "univ4_pool_manager_address": normalize_address(UNIV4_POOL_MANAGER_ADDRESS),
+            "univ4_code_sha256": sha256_hex(b"univ4"),
+            "weth_address": normalize_address(WETH_ADDRESS),
+            "weth_code_sha256": sha256_hex(b"weth"),
+            "wsteth_address": normalize_address(WSTETH_ADDRESS),
+            "wsteth_code_sha256": sha256_hex(b"wsteth"),
+            "atomic_executor_address": EXEC_ADDR,
+            "ekubo_direct_pool_id": EKUBO_ETH_RETH_POOL_ID,
+            "wsteth_leg1_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+            "wsteth_leg2_pool_id": UNIV4_WSTETH_RETH_POOL_ID,
+            "pool_disjointness_verified": True,
+            "reth_eth_balance_before_injection_wei": str(bal_before),
+            "exchange_rate_wad": str(exchange_rate_wad),
+            "exchange_rate_source": "getExchangeRate",
+            "surge_deposits_eth_wei": [str(d) for d in surges_list],
+            "base_fees_wei": [str(bf) for bf in bfs_list],
+            "bribe_wei": "0",
+            "bribe_share_bps": 9_000,
+            "sizing_grid_steps": 20,
+            "min_dual_leg_reth_wei": str(10**17),
+            "counterfactual_1tx_gas_estimate": cf_gas,
+            "counterfactual_only": True,
+        },
+        "per_surge_results": per_surge_results,
+        "summary": summary,
+    }
+    sealed = _reseal(doc)
+    assert verify_dual_deep_2tx_osaka_drill_report(sealed) is True
+    return sealed
+
+
+def test_default_dual_2tx_parity_scope_bit_exact_backward_compatible() -> None:
+    """Default parity_scope='dual_2tx' is 100% bit-exact identical to Wave 54-57 reports."""
+    blk1 = BASE_BLOCK + 901
+    blk2 = BASE_BLOCK + 902
+    bf1 = 100_000_000
+    b1 = _make_shadow_bundle(block_number=blk1, base_fee_wei=bf1)
+    b2 = _make_shadow_bundle(block_number=blk2, base_fee_wei=150_000_000)
+
+    comb_gas = 210_328 + 331_800
+    exact_gross = int(b1["plan"]["dual_2tx_net_profit_wei"]) + comb_gas * bf1
+    drill = _make_osaka_2tx_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1["block_binding"]["block_hash"],
+        dual_gross_by_surge=[exact_gross // 3, (exact_gross * 2) // 3, exact_gross],
+    )
+
+    rep_omitted = aggregate_dual_deep_2tx_shadow_bundles([b1, b2], osaka_drills=[drill])
+    rep_explicit = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1, b2], osaka_drills=[drill], parity_scope=PARITY_SCOPE_DUAL_2TX
+    )
+    assert DEFAULT_PARITY_SCOPE == PARITY_SCOPE_DUAL_2TX
+    assert canonical_json(rep_omitted) == canonical_json(rep_explicit)
+    assert rep_omitted["report_sha256"] == rep_explicit["report_sha256"]
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_omitted) is True
+
+    par = rep_omitted["osaka_anvil_parity"]
+    for absent_summary_key in (
+        "parity_scope",
+        "all_matched_winner_agreed",
+        "winner_agreement_count",
+        "max_observed_selected_route_abs_diff_wei",
+        "max_observed_selected_route_abs_diff_bps_of_surge",
+        "max_observed_selected_route_abs_diff_bps_of_evm_profit",
+    ):
+        assert absent_summary_key not in par
+    chk = par["matched_checks"][0]
+    for absent_chk_key in (
+        "evm_selected_plan",
+        "winner_agreement",
+        "selected_route_offline_net_profit_wei",
+        "selected_route_evm_executed",
+        "selected_route_within_drift_threshold",
+    ):
+        assert absent_chk_key not in chk
+
+    md_omitted = render_dual_deep_2tx_shadow_monitor_markdown(rep_omitted)
+    md_explicit = render_dual_deep_2tx_shadow_monitor_markdown(rep_explicit)
+    assert md_omitted == md_explicit
+    assert "Parity Scope:" not in md_omitted
+    assert "Winner Agreed" not in md_omitted
+
+    # Zero-drill reports: default omits selected-route keys; selected_route includes them cleanly.
+    rep_no_drill_def = aggregate_dual_deep_2tx_shadow_bundles([b1])
+    rep_no_drill_sel = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_no_drill_def) is True
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_no_drill_sel) is True
+    assert "parity_scope" not in rep_no_drill_def["osaka_anvil_parity"]
+    par_sel0 = rep_no_drill_sel["osaka_anvil_parity"]
+    assert par_sel0["parity_scope"] == PARITY_SCOPE_SELECTED_ROUTE
+    assert par_sel0["parity_status"] == PARITY_STATUS_NOT_EVALUATED
+    assert par_sel0["all_matched_within_drift_threshold"] is True
+    assert par_sel0["all_matched_winner_agreed"] is True
+    assert par_sel0["winner_agreement_count"] == 0
+    assert par_sel0["max_observed_selected_route_abs_diff_wei"] is None
+    assert par_sel0["max_observed_selected_route_abs_diff_bps_of_surge"] is None
+    assert par_sel0["max_observed_selected_route_abs_diff_bps_of_evm_profit"] is None
+
+    # Invalid parity_scope rejected fail-closed.
+    for bad_scope in ("", "unknown", "SELECTED_ROUTE", None, 1, True):
+        with pytest.raises(ValueError, match="parity_scope"):
+            aggregate_dual_deep_2tx_shadow_bundles([b1], parity_scope=bad_scope)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="parity_scope"):
+            verify_osaka_drill_for_parity_scope(drill, parity_scope=bad_scope)  # type: ignore[arg-type]
+
+
+def test_selected_route_parity_ekubo_1tx_winner_including_skipped_dual_2tx() -> None:
+    """At 7 ETH where Ekubo 1-tx (100B) wins and 2-tx is skipped, selected_route verifies."""
+    rust_bridge = FastpathBridge()
+    assert rust_bridge._eval_reth_dual_deep_2tx_fn is not None
+
+    blk = BASE_BLOCK + 911
+    surge_7 = 7 * WAD
+    bf = 200_000_000  # 0.2 Gwei
+    b_ek = _make_shadow_bundle(
+        block_number=blk,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+        bridge=rust_bridge,
+    )
+    assert b_ek["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert b_ek["shadow_bundle"]["tx_count"] == 1
+    assert b_ek["shadow_bundle"]["total_calldata_bytes"] == ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+
+    sel_net = int(b_ek["plan"]["selected_net_profit_wei"])
+    sel_gas = int(b_ek["shadow_bundle"]["total_estimated_gas"])
+    evm_ek_gas = sel_gas - 42
+    evm_ek_gross = sel_net + evm_ek_gas * bf + 500_000_000_000  # tiny 0.0005 mETH diff (<= 1 bps)
+
+    # Genuine Osaka drill where dual_deep_sequential_2tx was skipped as unfeasible!
+    drill_skipped_dual = _make_adaptive_osaka_drill(
+        fork_block_number=blk,
+        fork_block_hash=b_ek["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(evm_ek_gross,),
+        ws_gross_by_surge=(max(1, evm_ek_gross // 2),),
+        dual_gross_by_surge=(None,),
+        ek_gas=evm_ek_gas,
+        ws_gas=331_800,
+    )
+    assert drill_skipped_dual["all_surges_passed"] is True
+    assert drill_skipped_dual["all_invariants_passed"] is False
+    assert drill_skipped_dual["summary"]["dual_splits_executed_count"] == 0
+
+    # Wave 54-57 dual_2tx scope STILL rejects skipped-dual drills fail-closed.
+    assert (
+        verify_osaka_drill_for_parity_scope(drill_skipped_dual, parity_scope=PARITY_SCOPE_DUAL_2TX)
+        is False
+    )
+    assert (
+        verify_osaka_drill_for_parity_scope(
+            drill_skipped_dual, parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+        )
+        is True
+    )
+    with pytest.raises(ValueError, match="failed fail-closed verification"):
+        aggregate_dual_deep_2tx_shadow_bundles(
+            [b_ek], osaka_drills=[drill_skipped_dual], parity_scope=PARITY_SCOPE_DUAL_2TX
+        )
+
+    rep = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_ek],
+        osaka_drills=[drill_skipped_dual],
+        parity_scope=PARITY_SCOPE_SELECTED_ROUTE,
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep) is True
+    _assert_no_floats(rep)
+    _assert_locked_flags(rep)
+
+    par = rep["osaka_anvil_parity"]
+    assert par["parity_scope"] == PARITY_SCOPE_SELECTED_ROUTE
+    assert par["parity_status"] == PARITY_STATUS_VERIFIED
+    assert par["all_matched_within_drift_threshold"] is True
+    assert par["all_matched_winner_agreed"] is True
+    assert par["winner_agreement_count"] == 1
+    assert par["max_observed_selected_route_abs_diff_wei"] == 500_000_000_000
+    assert par["max_observed_selected_route_abs_diff_bps_of_surge"] <= 1
+
+    chk = par["matched_checks"][0]
+    assert chk["offline_selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert chk["evm_selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert chk["winner_agreement"] is True
+    assert chk["evm_dual_2tx_executed"] is False
+    assert chk["selected_route_offline_net_profit_wei"] == sel_net
+    assert chk["selected_route_offline_gas"] == sel_gas
+    assert chk["selected_route_offline_calldata_bytes"] == 100
+    assert chk["selected_route_evm_executed"] is True
+    assert chk["selected_route_evm_gross_profit_wei"] == evm_ek_gross
+    assert chk["selected_route_evm_gas_used"] == evm_ek_gas
+    assert chk["selected_route_evm_net_profit_wei"] == evm_ek_gross - evm_ek_gas * bf
+    assert chk["selected_route_net_profit_diff_wei"] == -500_000_000_000
+    assert chk["selected_route_abs_diff_wei"] == 500_000_000_000
+    assert chk["selected_route_gas_diff"] == 42
+    assert chk["selected_route_within_drift_threshold"] is True
+
+    md = render_dual_deep_2tx_shadow_monitor_markdown(rep)
+    assert "Parity Scope: `selected_route`" in md
+    assert "Winner Agreement: `1/1` (`all_matched_winner_agreed=True`)" in md
+    assert "`ekubo_direct_only`" in md
+    assert "`100 B`" in md
+    assert "`+42`" in md
+
+
+def test_selected_route_parity_wsteth_1tx_dual_2tx_none_profitable_and_tie_break() -> None:
+    """selected_route handles wsteth 1-tx (164B), dual 2-tx (264B), none_profitable & tie-break."""
+    # 1. wsteth_two_hop_only (164 B, 1-tx winner)
+    blk_ws = BASE_BLOCK + 921
+    surge_7 = 7 * WAD
+    bf = 200_000_000
+    b_ws = _make_shadow_bundle(
+        block_number=blk_ws,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=5 * WAD,
+        v4_liq=120_000 * WAD,
+    )
+    assert b_ws["plan"]["selected_plan"] == STRATEGY_WSTETH_TWO_HOP_ONLY
+    assert b_ws["shadow_bundle"]["total_calldata_bytes"] == 164
+    ws_off_net = int(b_ws["plan"]["selected_net_profit_wei"])
+    ws_off_gas = int(b_ws["shadow_bundle"]["total_estimated_gas"])
+    evm_ws_gas = ws_off_gas + 15
+    evm_ws_gross = ws_off_net + evm_ws_gas * bf
+    drill_ws = _make_adaptive_osaka_drill(
+        fork_block_number=blk_ws,
+        fork_block_hash=b_ws["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(max(1, evm_ws_gross // 4),),
+        ws_gross_by_surge=(evm_ws_gross,),
+        dual_gross_by_surge=(None,),
+        ek_gas=210_328,
+        ws_gas=evm_ws_gas,
+    )
+    rep_ws = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_ws], osaka_drills=[drill_ws], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_ws) is True
+    chk_ws = rep_ws["osaka_anvil_parity"]["matched_checks"][0]
+    assert rep_ws["osaka_anvil_parity"]["parity_status"] == PARITY_STATUS_VERIFIED
+    assert chk_ws["evm_selected_plan"] == STRATEGY_WSTETH_TWO_HOP_ONLY
+    assert chk_ws["winner_agreement"] is True
+    assert chk_ws["selected_route_offline_calldata_bytes"] == 164
+    assert chk_ws["selected_route_evm_gas_used"] == evm_ws_gas
+    assert chk_ws["selected_route_gas_diff"] == -15
+    assert chk_ws["selected_route_abs_diff_wei"] == 0
+    assert chk_ws["selected_route_within_drift_threshold"] is True
+
+    # 2. dual_deep_sequential_2tx (264 B, 2-tx winner)
+    blk_du = BASE_BLOCK + 922
+    b_du = _make_shadow_bundle(block_number=blk_du, base_fee_wei=100_000_000)
+    assert b_du["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    du_off_net = int(b_du["plan"]["selected_net_profit_wei"])
+    du_gas = 210_328 + 331_800
+    du_gross = du_off_net + du_gas * 100_000_000
+    drill_du = _make_adaptive_osaka_drill(
+        fork_block_number=blk_du,
+        fork_block_hash=b_du["block_binding"]["block_hash"],
+        surges_wei=(SURGE_72_WEI,),
+        ek_gross_by_surge=(max(1, (du_gross * 85) // 100),),
+        ws_gross_by_surge=(max(1, (du_gross * 88) // 100),),
+        dual_gross_by_surge=(du_gross,),
+    )
+    rep_du = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_du], osaka_drills=[drill_du], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_du) is True
+    chk_du = rep_du["osaka_anvil_parity"]["matched_checks"][0]
+    assert rep_du["osaka_anvil_parity"]["parity_status"] == PARITY_STATUS_VERIFIED
+    assert chk_du["evm_selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert chk_du["winner_agreement"] is True
+    assert chk_du["selected_route_offline_calldata_bytes"] == 264
+    assert chk_du["selected_route_evm_executed"] is True
+    assert chk_du["selected_route_evm_gross_profit_wei"] == chk_du["evm_gross_profit_wei"]
+    assert chk_du["selected_route_evm_gas_used"] == chk_du["evm_combined_gas_used"]
+    assert chk_du["selected_route_evm_net_profit_wei"] == chk_du["evm_net_profit_wei"]
+    assert chk_du["selected_route_abs_diff_wei"] == 0
+
+    # 3. none_profitable (0 B, high base fee makes every executed strategy net <= 0)
+    blk_np = BASE_BLOCK + 923
+    huge_bf = 50_000 * 10**9  # 50,000 Gwei -> gas cost ~10 ETH > spread on 7 ETH
+    b_np = _make_shadow_bundle(
+        block_number=blk_np,
+        base_fee_wei=huge_bf,
+        surge_deposit_eth_wei=surge_7,
+    )
+    assert b_np["plan"]["selected_plan"] == WINNER_NONE_PROFITABLE
+    drill_np = _make_adaptive_osaka_drill(
+        fork_block_number=blk_np,
+        fork_block_hash=b_np["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(100 * 10**15,),
+        ws_gross_by_surge=(90 * 10**15,),
+        dual_gross_by_surge=(110 * 10**15,),
+    )
+    rep_np = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_np], osaka_drills=[drill_np], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_np) is True
+    chk_np = rep_np["osaka_anvil_parity"]["matched_checks"][0]
+    assert rep_np["osaka_anvil_parity"]["parity_status"] == PARITY_STATUS_VERIFIED
+    assert chk_np["evm_selected_plan"] == WINNER_NONE_PROFITABLE
+    assert chk_np["winner_agreement"] is True
+    assert chk_np["selected_route_offline_calldata_bytes"] == 0
+    assert chk_np["selected_route_evm_executed"] is False
+    assert chk_np["selected_route_evm_gross_profit_wei"] == 0
+    assert chk_np["selected_route_evm_gas_used"] == 0
+    assert chk_np["selected_route_evm_net_profit_wei"] == 0
+    assert chk_np["selected_route_abs_diff_wei"] == 0
+    assert chk_np["selected_route_abs_diff_bps_of_evm_profit"] is None
+    assert chk_np["selected_route_within_drift_threshold"] is True
+    assert (
+        rep_np["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_bps_of_evm_profit"]
+        is None
+    )
+
+    # 4. Exact deterministic tie-break rank: ekubo > wsteth > dual_2tx on equal EVM net profit.
+    target_net = 100 * 10**15
+    ek_tie_gross = target_net + 210_328 * bf
+    ws_tie_gross = target_net + 331_800 * bf
+    du_tie_gross = target_net + (210_328 + 331_800) * bf
+
+    # Tie: ekubo == wsteth == dual_2tx -> ekubo_direct_only wins
+    drill_tie_all = _make_adaptive_osaka_drill(
+        fork_block_number=blk_ws,
+        fork_block_hash=b_ws["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_tie_gross,),
+        ws_gross_by_surge=(ws_tie_gross,),
+        dual_gross_by_surge=(du_tie_gross,),
+    )
+    rep_tie_all = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_ws], osaka_drills=[drill_tie_all], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert (
+        rep_tie_all["osaka_anvil_parity"]["matched_checks"][0]["evm_selected_plan"]
+        == STRATEGY_EKUBO_DIRECT_ONLY
+    )
+
+    # Tie: wsteth == dual_2tx (> ekubo) -> wsteth_two_hop_only wins
+    drill_tie_ws_du = _make_adaptive_osaka_drill(
+        fork_block_number=blk_ws,
+        fork_block_hash=b_ws["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_tie_gross - 1,),
+        ws_gross_by_surge=(ws_tie_gross,),
+        dual_gross_by_surge=(du_tie_gross,),
+    )
+    rep_tie_ws_du = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_ws], osaka_drills=[drill_tie_ws_du], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert (
+        rep_tie_ws_du["osaka_anvil_parity"]["matched_checks"][0]["evm_selected_plan"]
+        == STRATEGY_WSTETH_TWO_HOP_ONLY
+    )
+
+
+def test_selected_route_parity_winner_disagreement_drift_and_drill_invariant_guards() -> None:
+    """Winner disagreement forces drift_threshold_exceeded even when route profit is exact."""
+    blk1 = BASE_BLOCK + 931
+    blk2 = BASE_BLOCK + 932
+    surge_7 = 7 * WAD
+    bf = 200_000_000
+
+    b1 = _make_shadow_bundle(
+        block_number=blk1,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+    )
+    b2 = _make_shadow_bundle(
+        block_number=blk2,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+    )
+    assert b1["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert b2["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+
+    ek_net_1 = int(b1["plan"]["selected_net_profit_wei"])
+    ek_gas_1 = int(b1["shadow_bundle"]["total_estimated_gas"])
+    ek_gross_1 = ek_net_1 + ek_gas_1 * bf
+
+    # Disagreement: Ekubo net profit matches offline EXACTLY (0 wei diff), but EVM wstETH is higher!
+    drill_disagree = _make_adaptive_osaka_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross_1,),
+        ws_gross_by_surge=(ek_gross_1 + 50 * 10**15,),
+        dual_gross_by_surge=(None,),
+        ek_gas=ek_gas_1,
+        ws_gas=331_800,
+    )
+    rep_dis = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1], osaka_drills=[drill_disagree], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_dis) is True
+    par_dis = rep_dis["osaka_anvil_parity"]
+    chk_dis = par_dis["matched_checks"][0]
+    assert chk_dis["offline_selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert chk_dis["evm_selected_plan"] == STRATEGY_WSTETH_TWO_HOP_ONLY
+    assert chk_dis["winner_agreement"] is False
+    assert chk_dis["selected_route_abs_diff_wei"] == 0
+    assert chk_dis["selected_route_within_drift_threshold"] is True
+    assert par_dis["all_matched_winner_agreed"] is False
+    assert par_dis["winner_agreement_count"] == 0
+    assert par_dis["all_matched_within_drift_threshold"] is False
+    assert par_dis["parity_status"] == PARITY_STATUS_EXCEEDED
+
+    # Multi-block mixed: block 1 agrees + exact, block 2 disagrees (EVM picks dual_2tx)
+    ek_net_2 = int(b2["plan"]["selected_net_profit_wei"])
+    ek_gas_2 = int(b2["shadow_bundle"]["total_estimated_gas"])
+    ek_gross_2 = ek_net_2 + ek_gas_2 * bf
+    drill_ok_1 = _make_adaptive_osaka_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross_1,),
+        ws_gross_by_surge=(max(1, ek_gross_1 // 2),),
+        dual_gross_by_surge=(None,),
+        ek_gas=ek_gas_1,
+    )
+    drill_du_wins_2 = _make_adaptive_osaka_drill(
+        fork_block_number=blk2,
+        fork_block_hash=b2["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross_2,),
+        ws_gross_by_surge=(max(1, ek_gross_2 // 2),),
+        dual_gross_by_surge=(ek_gross_2 + 100 * 10**15,),
+        ek_gas=ek_gas_2,
+    )
+    rep_mix = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1, b2],
+        osaka_drills=[drill_ok_1, drill_du_wins_2],
+        parity_scope=PARITY_SCOPE_SELECTED_ROUTE,
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_mix) is True
+    par_mix = rep_mix["osaka_anvil_parity"]
+    assert par_mix["matched_block_count"] == 2
+    assert par_mix["winner_agreement_count"] == 1
+    assert par_mix["all_matched_winner_agreed"] is False
+    assert par_mix["parity_status"] == PARITY_STATUS_EXCEEDED
+
+    # External incumbent offline -> winner_agreement False, selected_route_evm_executed False
+    b_ext = _make_shadow_bundle(
+        block_number=BASE_BLOCK + 933,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        single_tx_best_net_profit_wei=5 * WAD,
+    )
+    drill_ext = _make_adaptive_osaka_drill(
+        fork_block_number=BASE_BLOCK + 933,
+        fork_block_hash=b_ext["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross_1,),
+        ws_gross_by_surge=(max(1, ek_gross_1 // 2),),
+        dual_gross_by_surge=(None,),
+    )
+    rep_ext = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_ext], osaka_drills=[drill_ext], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    assert verify_dual_deep_2tx_shadow_monitor_report(rep_ext) is True
+    chk_ext = rep_ext["osaka_anvil_parity"]["matched_checks"][0]
+    assert chk_ext["winner_agreement"] is False
+    assert chk_ext["selected_route_evm_executed"] is False
+    assert chk_ext["selected_route_evm_net_profit_wei"] == 0
+    assert rep_ext["osaka_anvil_parity"]["parity_status"] == PARITY_STATUS_EXCEEDED
+
+    # Drill with NO strategy executed (all_surges_passed=False) is rejected under selected_route!
+    drill_none_exec = _make_adaptive_osaka_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(None,),
+        ws_gross_by_surge=(None,),
+        dual_gross_by_surge=(None,),
+    )
+    assert drill_none_exec["all_surges_passed"] is False
+    assert (
+        verify_osaka_drill_for_parity_scope(
+            drill_none_exec, parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="failed fail-closed verification"):
+        aggregate_dual_deep_2tx_shadow_bundles(
+            [b1], osaka_drills=[drill_none_exec], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+        )
+
+
+def test_selected_route_parity_tamper_matrix() -> None:
+    """35-case tamper matrix covering selected_route keys, mixed keys, winner agreement, math."""
+    blk1 = BASE_BLOCK + 941
+    blk2 = BASE_BLOCK + 942
+    surge_7 = 7 * WAD
+    bf = 200_000_000
+
+    b1 = _make_shadow_bundle(
+        block_number=blk1,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+    )
+    b2 = _make_shadow_bundle(
+        block_number=blk2,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+    )
+    ek_net = int(b1["plan"]["selected_net_profit_wei"])
+    ek_gas = int(b1["shadow_bundle"]["total_estimated_gas"])
+    ek_gross = (
+        ek_net + ek_gas * bf + 100_000_000_000
+    )  # non-zero tiny diff so bps_of_evm_profit >= 1
+
+    drill_1 = _make_adaptive_osaka_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross,),
+        ws_gross_by_surge=(max(1, ek_gross // 2),),
+        dual_gross_by_surge=(None,),
+        ek_gas=ek_gas,
+    )
+    drill_2 = _make_adaptive_osaka_drill(
+        fork_block_number=blk2,
+        fork_block_hash=b2["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross,),
+        ws_gross_by_surge=(max(1, ek_gross // 2),),
+        dual_gross_by_surge=(None,),
+        ek_gas=ek_gas,
+    )
+    drill_disagree = _make_adaptive_osaka_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_net + ek_gas * bf,),
+        ws_gross_by_surge=(ek_net + ek_gas * bf + 50 * 10**15,),
+        dual_gross_by_surge=(None,),
+        ek_gas=ek_gas,
+    )
+
+    clean_sel = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1, b2], osaka_drills=[drill_1, drill_2], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    clean_dis = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1], osaka_drills=[drill_disagree], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+    clean_sel_0 = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+
+    # Also build a clean default dual_2tx report and a dual_2tx-winning selected_route report
+    b_du = _make_shadow_bundle(block_number=BASE_BLOCK + 943, base_fee_wei=100_000_000)
+    du_gas = 210_328 + 331_800
+    du_gross = int(b_du["plan"]["dual_2tx_net_profit_wei"]) + du_gas * 100_000_000
+    drill_du = _make_adaptive_osaka_drill(
+        fork_block_number=BASE_BLOCK + 943,
+        fork_block_hash=b_du["block_binding"]["block_hash"],
+        surges_wei=(SURGE_72_WEI,),
+        ek_gross_by_surge=(max(1, (du_gross * 85) // 100),),
+        ws_gross_by_surge=(max(1, (du_gross * 88) // 100),),
+        dual_gross_by_surge=(du_gross,),
+    )
+    clean_def = aggregate_dual_deep_2tx_shadow_bundles([b_du], osaka_drills=[drill_du])
+    clean_sel_du = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_du], osaka_drills=[drill_du], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+
+    # High-base-fee none_profitable selected_route report
+    b_np = _make_shadow_bundle(
+        block_number=BASE_BLOCK + 944, base_fee_wei=50_000 * 10**9, surge_deposit_eth_wei=surge_7
+    )
+    drill_np = _make_adaptive_osaka_drill(
+        fork_block_number=BASE_BLOCK + 944,
+        fork_block_hash=b_np["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(100 * 10**15,),
+        ws_gross_by_surge=(90 * 10**15,),
+        dual_gross_by_surge=(110 * 10**15,),
+    )
+    clean_sel_np = aggregate_dual_deep_2tx_shadow_bundles(
+        [b_np], osaka_drills=[drill_np], parity_scope=PARITY_SCOPE_SELECTED_ROUTE
+    )
+
+    for ok_rep in (clean_sel, clean_dis, clean_sel_0, clean_def, clean_sel_du, clean_sel_np):
+        assert verify_dual_deep_2tx_shadow_monitor_report(ok_rep) is True
+
+    tamper_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # 1. Invalid parity_scope string in selected_route summary
+    t1 = copy.deepcopy(clean_sel)
+    t1["osaka_anvil_parity"]["parity_scope"] = "unknown_scope"
+    tamper_cases.append(("invalid_parity_scope_str", _reseal(t1)))
+
+    # 2. parity_scope="dual_2tx" WITH selected_route extra keys
+    t2 = copy.deepcopy(clean_sel)
+    t2["osaka_anvil_parity"]["parity_scope"] = PARITY_SCOPE_DUAL_2TX
+    tamper_cases.append(("dual_2tx_scope_with_selected_route_keys", _reseal(t2)))
+
+    # 3. parity_scope="dual_2tx" injected alone into default report
+    t3 = copy.deepcopy(clean_def)
+    t3["osaka_anvil_parity"]["parity_scope"] = PARITY_SCOPE_DUAL_2TX
+    tamper_cases.append(("default_report_with_extra_parity_scope", _reseal(t3)))
+
+    # 4. Partial selected_route summary keys (missing all_matched_winner_agreed)
+    t4 = copy.deepcopy(clean_sel)
+    del t4["osaka_anvil_parity"]["all_matched_winner_agreed"]
+    tamper_cases.append(("missing_all_matched_winner_agreed", _reseal(t4)))
+
+    # 5. Partial selected_route summary keys (missing max_observed_selected_route_abs_diff_wei)
+    t5 = copy.deepcopy(clean_sel)
+    del t5["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_wei"]
+    tamper_cases.append(("missing_max_selected_route_abs_diff_wei", _reseal(t5)))
+
+    # 6. Mixed keys: default summary with selected_route check
+    t6 = copy.deepcopy(clean_def)
+    t6["osaka_anvil_parity"]["matched_checks"][0] = copy.deepcopy(
+        clean_sel_du["osaka_anvil_parity"]["matched_checks"][0]
+    )
+    tamper_cases.append(("default_summary_with_selected_route_check", _reseal(t6)))
+
+    # 7. Mixed keys: selected_route summary with default check
+    t7 = copy.deepcopy(clean_sel_du)
+    t7["osaka_anvil_parity"]["matched_checks"][0] = copy.deepcopy(
+        clean_def["osaka_anvil_parity"]["matched_checks"][0]
+    )
+    tamper_cases.append(("selected_route_summary_with_default_check", _reseal(t7)))
+
+    # 8. Mixed keys across two matched checks in one selected_route report
+    t8 = copy.deepcopy(clean_sel)
+    for k in (
+        "evm_selected_plan",
+        "winner_agreement",
+        "selected_route_offline_net_profit_wei",
+        "selected_route_offline_gas",
+        "selected_route_offline_calldata_bytes",
+        "selected_route_evm_executed",
+        "selected_route_evm_gross_profit_wei",
+        "selected_route_evm_gas_used",
+        "selected_route_evm_net_profit_wei",
+        "selected_route_net_profit_diff_wei",
+        "selected_route_abs_diff_wei",
+        "selected_route_abs_diff_bps_of_surge",
+        "selected_route_abs_diff_bps_of_evm_profit",
+        "selected_route_gas_diff",
+        "selected_route_within_drift_threshold",
+    ):
+        del t8["osaka_anvil_parity"]["matched_checks"][1][k]
+    tamper_cases.append(("mixed_check_keys_across_blocks", _reseal(t8)))
+
+    # 9. Raw drill strategy name ("ekubo_direct_only_1tx") in evm_selected_plan
+    t9 = copy.deepcopy(clean_sel)
+    t9["osaka_anvil_parity"]["matched_checks"][0]["evm_selected_plan"] = STRATEGY_EKUBO_DIRECT_1TX
+    tamper_cases.append(("raw_drill_name_in_evm_selected_plan", _reseal(t9)))
+
+    # 10. Forged winner_agreement flipped True -> False when plans match
+    t10 = copy.deepcopy(clean_sel)
+    t10["osaka_anvil_parity"]["matched_checks"][0]["winner_agreement"] = False
+    t10["osaka_anvil_parity"]["winner_agreement_count"] = 1
+    t10["osaka_anvil_parity"]["all_matched_winner_agreed"] = False
+    t10["osaka_anvil_parity"]["all_matched_within_drift_threshold"] = False
+    t10["osaka_anvil_parity"]["parity_status"] = PARITY_STATUS_EXCEEDED
+    tamper_cases.append(("forged_winner_agreement_false_on_match", _reseal(t10)))
+
+    # 11. Forged winner_agreement flipped False -> True when plans disagree
+    t11 = copy.deepcopy(clean_dis)
+    t11["osaka_anvil_parity"]["matched_checks"][0]["winner_agreement"] = True
+    t11["osaka_anvil_parity"]["winner_agreement_count"] = 1
+    t11["osaka_anvil_parity"]["all_matched_winner_agreed"] = True
+    t11["osaka_anvil_parity"]["all_matched_within_drift_threshold"] = True
+    t11["osaka_anvil_parity"]["parity_status"] = PARITY_STATUS_VERIFIED
+    tamper_cases.append(("forged_winner_agreement_true_on_mismatch", _reseal(t11)))
+
+    # 12. Forged selected_route_offline_net_profit_wei mismatching sample
+    t12 = copy.deepcopy(clean_sel)
+    t12["osaka_anvil_parity"]["matched_checks"][0]["selected_route_offline_net_profit_wei"] += 1
+    tamper_cases.append(("forged_selected_route_offline_net_profit", _reseal(t12)))
+
+    # 13. Forged selected_route_offline_gas mismatching sample
+    t13 = copy.deepcopy(clean_sel)
+    t13["osaka_anvil_parity"]["matched_checks"][0]["selected_route_offline_gas"] += 10
+    t13["osaka_anvil_parity"]["matched_checks"][0]["selected_route_gas_diff"] += 10
+    tamper_cases.append(("forged_selected_route_offline_gas", _reseal(t13)))
+
+    # 14. Forged selected_route_offline_calldata_bytes (264 instead of 100)
+    t14 = copy.deepcopy(clean_sel)
+    t14["osaka_anvil_parity"]["matched_checks"][0]["selected_route_offline_calldata_bytes"] = 264
+    tamper_cases.append(("forged_selected_route_calldata_bytes", _reseal(t14)))
+
+    # 15. Forged selected_route_evm_executed=False with nonzero gross/gas
+    t15 = copy.deepcopy(clean_dis)
+    t15["osaka_anvil_parity"]["matched_checks"][0]["selected_route_evm_executed"] = False
+    tamper_cases.append(("forged_unexecuted_with_nonzero_gross_gas", _reseal(t15)))
+
+    # 16. Forged selected_route_evm_net_profit_wei != gross - gas * bf
+    t16 = copy.deepcopy(clean_sel)
+    t16["osaka_anvil_parity"]["matched_checks"][0]["selected_route_evm_net_profit_wei"] += 1
+    tamper_cases.append(("forged_selected_route_evm_net_profit", _reseal(t16)))
+
+    # 17. Forged selected_route_net_profit_diff_wei
+    t17 = copy.deepcopy(clean_sel)
+    t17["osaka_anvil_parity"]["matched_checks"][0]["selected_route_net_profit_diff_wei"] = 0
+    tamper_cases.append(("forged_selected_route_net_profit_diff", _reseal(t17)))
+
+    # 18. Forged selected_route_abs_diff_wei
+    t18 = copy.deepcopy(clean_sel)
+    t18["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_wei"] = 0
+    tamper_cases.append(("forged_selected_route_abs_diff_wei", _reseal(t18)))
+
+    # 19. Forged selected_route_abs_diff_bps_of_surge off-by-1
+    t19 = copy.deepcopy(clean_sel)
+    t19["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_bps_of_surge"] += 1
+    t19["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_bps_of_surge"] += 1
+    tamper_cases.append(("forged_selected_route_bps_of_surge", _reseal(t19)))
+
+    # 20. Forged selected_route_abs_diff_bps_of_evm_profit (wrong int & bool True)
+    t20 = copy.deepcopy(clean_sel)
+    t20["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_bps_of_evm_profit"] += 1
+    t20["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_bps_of_evm_profit"] += 1
+    tamper_cases.append(("forged_selected_route_bps_of_evm_profit", _reseal(t20)))
+
+    t21 = copy.deepcopy(clean_sel)
+    t21["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_bps_of_evm_profit"] = (
+        True
+    )
+    tamper_cases.append(("bool_in_selected_route_bps_of_evm_profit", _reseal(t21)))
+
+    # 22. Forged selected_route_gas_diff
+    t22 = copy.deepcopy(clean_sel)
+    t22["osaka_anvil_parity"]["matched_checks"][0]["selected_route_gas_diff"] += 5
+    tamper_cases.append(("forged_selected_route_gas_diff", _reseal(t22)))
+
+    # 23. Forged selected_route_within_drift_threshold flipped True -> False
+    t23 = copy.deepcopy(clean_sel)
+    t23["osaka_anvil_parity"]["matched_checks"][0]["selected_route_within_drift_threshold"] = False
+    t23["osaka_anvil_parity"]["all_matched_within_drift_threshold"] = False
+    t23["osaka_anvil_parity"]["parity_status"] = PARITY_STATUS_EXCEEDED
+    tamper_cases.append(("forged_selected_route_within_threshold", _reseal(t23)))
+
+    # 24. Forged all_matched_winner_agreed=True when winner disagreed
+    t24 = copy.deepcopy(clean_dis)
+    t24["osaka_anvil_parity"]["all_matched_winner_agreed"] = True
+    tamper_cases.append(("forged_all_matched_winner_agreed_true", _reseal(t24)))
+
+    # 25. Forged winner_agreement_count off-by-1 and bool True
+    t25 = copy.deepcopy(clean_sel)
+    t25["osaka_anvil_parity"]["winner_agreement_count"] = 1
+    tamper_cases.append(("forged_winner_agreement_count_off_by_1", _reseal(t25)))
+
+    t26 = copy.deepcopy(clean_dis)
+    t26["osaka_anvil_parity"]["winner_agreement_count"] = False
+    tamper_cases.append(("bool_in_winner_agreement_count", _reseal(t26)))
+
+    # 27. Forged parity_status="verified_within_threshold" when winner disagreed (drift was 0!)
+    t27 = copy.deepcopy(clean_dis)
+    t27["osaka_anvil_parity"]["all_matched_within_drift_threshold"] = True
+    t27["osaka_anvil_parity"]["parity_status"] = PARITY_STATUS_VERIFIED
+    tamper_cases.append(("forged_verified_status_on_winner_disagreement", _reseal(t27)))
+
+    # 28. Forged max_observed_selected_route_abs_diff_wei mismatch
+    t28 = copy.deepcopy(clean_sel)
+    t28["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_wei"] += 1
+    tamper_cases.append(("forged_max_selected_route_abs_diff_wei", _reseal(t28)))
+
+    # 29. Forged selected_route_evm_gross_profit_wei disagreeing with evm_gross_profit_wei on 2-tx
+    t29 = copy.deepcopy(clean_sel_du)
+    t29["osaka_anvil_parity"]["matched_checks"][0]["selected_route_evm_gross_profit_wei"] += 1
+    t29["osaka_anvil_parity"]["matched_checks"][0]["selected_route_evm_net_profit_wei"] += 1
+    t29["osaka_anvil_parity"]["matched_checks"][0]["selected_route_net_profit_diff_wei"] -= 1
+    t29["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_wei"] = 1
+    t29["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_bps_of_surge"] = 1
+    t29["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_bps_of_evm_profit"] = 1
+    t29["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_wei"] = 1
+    t29["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_bps_of_surge"] = 1
+    t29["osaka_anvil_parity"]["max_observed_selected_route_abs_diff_bps_of_evm_profit"] = 1
+    tamper_cases.append(("forged_2tx_selected_route_evm_gross_mismatch", _reseal(t29)))
+
+    # 30. Forged evm_selected_plan="dual_deep_sequential_2tx" when evm_dual_2tx_executed=False
+    t30 = copy.deepcopy(clean_dis)
+    t30["osaka_anvil_parity"]["matched_checks"][0]["evm_selected_plan"] = (
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    )
+    tamper_cases.append(("forged_dual_2tx_evm_winner_when_unexecuted", _reseal(t30)))
+
+    # 31. Forged evm_selected_plan="none_profitable" when evm_dual_2tx_executed=True & evm_net > 0
+    t31 = copy.deepcopy(clean_sel_du)
+    t31["osaka_anvil_parity"]["matched_checks"][0]["evm_selected_plan"] = WINNER_NONE_PROFITABLE
+    t31["osaka_anvil_parity"]["matched_checks"][0]["winner_agreement"] = False
+    t31["osaka_anvil_parity"]["winner_agreement_count"] = 0
+    t31["osaka_anvil_parity"]["all_matched_winner_agreed"] = False
+    t31["osaka_anvil_parity"]["all_matched_within_drift_threshold"] = False
+    t31["osaka_anvil_parity"]["parity_status"] = PARITY_STATUS_EXCEEDED
+    tamper_cases.append(("forged_none_profitable_when_dual_2tx_profitable", _reseal(t31)))
+
+    # 32. Forged selected_route_evm_executed=True when offline_selected_plan="none_profitable"
+    t32 = copy.deepcopy(clean_sel_np)
+    t32["osaka_anvil_parity"]["matched_checks"][0]["selected_route_evm_executed"] = True
+    tamper_cases.append(("forged_evm_executed_true_on_none_profitable", _reseal(t32)))
+
+    # 33. Forged selected_route_evm_gas_used < MIN_TX_GAS on executed 1-tx Ekubo route
+    t33 = copy.deepcopy(clean_sel)
+    low_gas = MIN_TX_GAS - 1
+    chk33 = t33["osaka_anvil_parity"]["matched_checks"][0]
+    chk33["selected_route_evm_gas_used"] = low_gas
+    chk33["selected_route_evm_gross_profit_wei"] = (
+        chk33["selected_route_evm_net_profit_wei"] + low_gas * bf
+    )
+    chk33["selected_route_gas_diff"] = chk33["selected_route_offline_gas"] - low_gas
+    tamper_cases.append(("forged_sub_min_tx_gas_on_1tx_selected_route", _reseal(t33)))
+
+    # 34. Forged 0-matched-blocks selected_route summary with wrong winner_agreement_count / max
+    t34 = copy.deepcopy(clean_sel_0)
+    t34["osaka_anvil_parity"]["winner_agreement_count"] = 1
+    tamper_cases.append(("forged_zero_match_winner_agreement_count", _reseal(t34)))
+
+    # 35. Float injected into selected_route_abs_diff_wei
+    t35 = copy.deepcopy(clean_sel)
+    t35["osaka_anvil_parity"]["matched_checks"][0]["selected_route_abs_diff_wei"] = 1.0
+    tamper_cases.append(("float_in_selected_route_abs_diff_wei", _reseal(t35)))
+
+    assert len(tamper_cases) >= 34
+    for name, mutated in tamper_cases:
+        assert verify_dual_deep_2tx_shadow_monitor_report(mutated) is False, (
+            f"selected_route tamper case {name!r} unexpectedly passed verification"
         )

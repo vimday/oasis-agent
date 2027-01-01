@@ -1,0 +1,548 @@
+"""CLI unit tests for ``scripts/run_reth_dual_deep_2tx_shadow_monitor.py``.
+
+Covers ``--parity-scope {dual_2tx,selected_route}``, Wave 54-57 default bit-exact backward
+compatibility, ``--live-osaka-verify-latest`` at small deposit/Megapool sizes (7 ETH, 16.34 ETH,
+24 ETH) including skipped 2-tx splits, winner disagreement reporting, and fail-closed rejection
+before RPC I/O.
+"""
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from oasis_agent.fastpath.pbs_bundle import ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    PARITY_SCOPE_DUAL_2TX,
+    PARITY_SCOPE_SELECTED_ROUTE,
+    PARITY_STATUS_EXCEEDED,
+    PARITY_STATUS_VERIFIED,
+    SHADOW_MONITOR_SCHEMA,
+    WAD,
+    strict_json_loads,
+    verify_dual_deep_2tx_shadow_monitor_report,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+    STRATEGY_EKUBO_DIRECT_ONLY,
+    STRATEGY_WSTETH_TWO_HOP_ONLY,
+)
+from oasis_agent.models.common import canonical_json
+from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+from scripts import run_reth_dual_deep_2tx_shadow_monitor as monitor_cli
+from scripts.probe_reth_wsteth_pools_snapshot import SOURCE_ALIAS
+from tests.unit.test_reth_dual_deep_shadow_monitor import (
+    BASE_BLOCK,
+    RATE_REGIME_1,
+    _assert_locked_flags,
+    _assert_no_floats,
+    _make_adaptive_osaka_drill,
+    _make_ms_clock,
+    _make_osaka_2tx_drill,
+    _make_osaka_whale_drill,
+    _make_perf_clock,
+    _make_shadow_bundle,
+    _MultiBlockMainnetRpc,
+)
+
+
+def test_cli_default_parity_scope_bit_exact_backward_compatible(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Omitting --parity-scope produces bit-exact identical output to --parity-scope dual_2tx."""
+    blk = BASE_BLOCK + 1201
+    bf = 100_000_000
+    bundle = _make_shadow_bundle(block_number=blk, base_fee_wei=bf)
+    comb_gas = 210_328 + 331_800
+    exact_gross = int(bundle["plan"]["dual_2tx_net_profit_wei"]) + comb_gas * bf
+    drill = _make_osaka_2tx_drill(
+        fork_block_number=blk,
+        fork_block_hash=bundle["block_binding"]["block_hash"],
+        dual_gross_by_surge=[exact_gross // 3, (exact_gross * 2) // 3, exact_gross],
+    )
+
+    p_bundle = tmp_path / "b1.json"
+    p_drill = tmp_path / "d1.json"
+    p_bundle.write_bytes(canonical_json(bundle))
+    p_drill.write_bytes(canonical_json(drill))
+
+    out_def_json = tmp_path / "mon_default.json"
+    out_def_md = tmp_path / "mon_default.md"
+    out_exp_json = tmp_path / "mon_explicit.json"
+    out_exp_md = tmp_path / "mon_explicit.md"
+
+    rc_def = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(p_bundle),
+            "--existing-osaka-drill-json",
+            str(p_drill),
+            "--output-json",
+            str(out_def_json),
+            "--output-md",
+            str(out_def_md),
+        ]
+    )
+    assert rc_def == 0
+    stdout_def = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(stdout_def, Mapping)
+    assert "osaka_parity_scope" not in stdout_def
+    assert stdout_def["osaka_parity_status"] == PARITY_STATUS_VERIFIED
+
+    rc_exp = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(p_bundle),
+            "--existing-osaka-drill-json",
+            str(p_drill),
+            "--parity-scope",
+            PARITY_SCOPE_DUAL_2TX,
+            "--output-json",
+            str(out_exp_json),
+            "--output-md",
+            str(out_exp_md),
+        ]
+    )
+    assert rc_exp == 0
+    stdout_exp = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(stdout_exp, Mapping)
+    assert "osaka_parity_scope" not in stdout_exp
+
+    assert out_def_json.read_bytes() == out_exp_json.read_bytes()
+    assert out_def_md.read_text(encoding="utf-8") == out_exp_md.read_text(encoding="utf-8")
+    doc = strict_json_loads(out_def_json.read_bytes())
+    assert isinstance(doc, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(doc) is True
+    assert "parity_scope" not in doc["osaka_anvil_parity"]
+
+
+def test_cli_offline_selected_route_7eth_skipped_dual_2tx_vs_default_rejection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline CLI verifies 7 ETH Ekubo 1-tx drill with skipped 2-tx under selected_route."""
+    blk = BASE_BLOCK + 1211
+    surge_7 = 7 * WAD
+    bf = 200_000_000
+    bundle = _make_shadow_bundle(
+        block_number=blk,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+    )
+    assert bundle["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    sel_net = int(bundle["plan"]["selected_net_profit_wei"])
+    sel_gas = int(bundle["shadow_bundle"]["total_estimated_gas"])
+    evm_ek_gas = sel_gas - 12
+    evm_ek_gross = sel_net + evm_ek_gas * bf
+
+    drill = _make_adaptive_osaka_drill(
+        fork_block_number=blk,
+        fork_block_hash=bundle["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(evm_ek_gross,),
+        ws_gross_by_surge=(max(1, evm_ek_gross // 2),),
+        dual_gross_by_surge=(None,),
+        ek_gas=evm_ek_gas,
+    )
+    assert drill["all_surges_passed"] is True
+    assert drill["all_invariants_passed"] is False
+
+    p_bundle = tmp_path / "b_7eth.json"
+    p_drill = tmp_path / "d_7eth.json"
+    p_bundle.write_bytes(canonical_json(bundle))
+    p_drill.write_bytes(canonical_json(drill))
+
+    # Default dual_2tx scope MUST refuse skipped-dual drill (rc == 2, no output written).
+    out_refused = tmp_path / "refused_dual.json"
+    rc_refused = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(p_bundle),
+            "--existing-osaka-drill-json",
+            str(p_drill),
+            "--output-json",
+            str(out_refused),
+        ]
+    )
+    assert rc_refused == 2
+    assert not out_refused.exists()
+    capsys.readouterr()
+
+    # --parity-scope selected_route accepts and verifies 1-tx Ekubo parity cleanly!
+    out_json = tmp_path / "mon_7eth_selected.json"
+    out_md = tmp_path / "mon_7eth_selected.md"
+    rc = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(p_bundle),
+            "--existing-osaka-drill-json",
+            str(p_drill),
+            "--parity-scope",
+            PARITY_SCOPE_SELECTED_ROUTE,
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    stdout_doc = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(stdout_doc, Mapping)
+    assert stdout_doc["schema"] == SHADOW_MONITOR_SCHEMA
+    assert stdout_doc["osaka_parity_scope"] == PARITY_SCOPE_SELECTED_ROUTE
+    assert stdout_doc["osaka_parity_status"] == PARITY_STATUS_VERIFIED
+    assert stdout_doc["osaka_all_matched_winner_agreed"] is True
+    assert stdout_doc["osaka_winner_agreement_count"] == 1
+    _assert_locked_flags(stdout_doc)
+
+    report = strict_json_loads(out_json.read_bytes())
+    assert isinstance(report, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(report) is True
+    _assert_no_floats(report)
+    chk = report["osaka_anvil_parity"]["matched_checks"][0]
+    assert chk["offline_selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert chk["evm_selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert chk["winner_agreement"] is True
+    assert chk["evm_dual_2tx_executed"] is False
+    assert chk["selected_route_evm_executed"] is True
+    assert chk["selected_route_offline_calldata_bytes"] == ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+    assert chk["selected_route_abs_diff_wei"] == 0
+    assert chk["selected_route_gas_diff"] == 12
+    assert chk["selected_route_within_drift_threshold"] is True
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "Parity Scope: `selected_route`" in md_text
+    assert "`ekubo_direct_only`" in md_text
+    assert "`100 B`" in md_text
+
+
+@pytest.mark.parametrize(
+    ("surge_eth_str", "surge_wei", "base_fee_wei", "skip_dual", "expected_plan"),
+    [
+        ("6.95", 6_950_000_000_000_000_000, 500_000_000, True, STRATEGY_EKUBO_DIRECT_ONLY),
+        ("7", 7 * WAD, 500_000_000, True, STRATEGY_EKUBO_DIRECT_ONLY),
+        ("16.34", 16_340_000_000_000_000_000, 500_000_000, False, STRATEGY_EKUBO_DIRECT_ONLY),
+        ("24", 24 * WAD, 100_000_000, False, STRATEGY_EKUBO_DIRECT_ONLY),
+        ("72", 72 * WAD, 100_000_000, False, STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX),
+    ],
+)
+def test_cli_live_osaka_verify_latest_selected_route_at_small_sizes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    surge_eth_str: str,
+    surge_wei: int,
+    base_fee_wei: int,
+    skip_dual: bool,
+    expected_plan: str,
+) -> None:
+    """--live-osaka-verify-latest + --parity-scope selected_route works at 6.95..72 ETH."""
+    assert monitor_cli._format_wei_as_decimal_eth(surge_wei) == surge_eth_str
+    head = BASE_BLOCK + 1220
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    rpc = _MultiBlockMainnetRpc(
+        head_sequence=[head],
+        rate_by_block={head: RATE_REGIME_1},
+        base_fee_by_block={head: base_fee_wei},
+    )
+    ev_dir = tmp_path / "ev"
+    ledger_path = tmp_path / "ledger.sqlite3"
+    out_json = tmp_path / "monitor.json"
+    out_md = tmp_path / "monitor.md"
+
+    seen_surges: list[tuple[int, ...]] = []
+
+    def _adaptive_live_runner(
+        *,
+        fork_block_number: int,
+        rpc_url: str,
+        surges_eth_wei: tuple[int, ...],
+        anvil_mode: str,
+        docker_image: str,
+        base_fees_gwei: str,
+        timeout_s: int,
+        output_json: Path,
+        output_md: Path,
+    ) -> Mapping[str, Any]:
+        del rpc_url, anvil_mode, docker_image, base_fees_gwei, timeout_s, output_json, output_md
+        seen_surges.append(surges_eth_wei)
+        bundle_path = ev_dir / f"shadow_bundle_block_{fork_block_number}.json"
+        b_doc = strict_json_loads(bundle_path.read_bytes())
+        assert isinstance(b_doc, Mapping)
+        plan_name = str(b_doc["plan"]["selected_plan"])
+        bf = int(b_doc["block_binding"]["effective_base_fee_wei"])
+        sel_net = int(b_doc["plan"]["selected_net_profit_wei"])
+        sel_gas = int(b_doc["shadow_bundle"]["total_estimated_gas"])
+        du_net = int(b_doc["plan"]["dual_2tx_net_profit_wei"])
+        du_gas = int(b_doc["parameters"]["sequential_2tx_gas"])
+
+        if plan_name == STRATEGY_EKUBO_DIRECT_ONLY:
+            ek_g: int | None = sel_net + sel_gas * bf
+            ws_g: int | None = max(1, (ek_g * 70) // 100)
+            du_g: int | None = None if skip_dual else max(1, du_net + du_gas * bf)
+            ek_gas_val = sel_gas
+            ws_gas_val = 331_800
+        elif plan_name == STRATEGY_WSTETH_TWO_HOP_ONLY:
+            ws_g = sel_net + sel_gas * bf
+            ek_g = max(1, (ws_g * 70) // 100)
+            du_g = None if skip_dual else max(1, du_net + du_gas * bf)
+            ek_gas_val = 210_328
+            ws_gas_val = sel_gas
+        else:
+            assert plan_name == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+            du_g = sel_net + (210_328 + 331_800) * bf
+            ek_g = max(1, (du_g * 80) // 100)
+            ws_g = max(1, (du_g * 85) // 100)
+            ek_gas_val = 210_328
+            ws_gas_val = 331_800
+
+        # Deliberately return the drill dict without pre-writing files so the CLI exercises its
+        # own exclusive JSON + Markdown writer (including skipped-dual drill rendering!).
+        return _make_adaptive_osaka_drill(
+            fork_block_number=fork_block_number,
+            fork_block_hash=str(b_doc["block_binding"]["block_hash"]),
+            exchange_rate_wad=int(b_doc["block_binding"]["exchange_rate_wad"]),
+            surges_wei=surges_eth_wei,
+            ek_gross_by_surge=(ek_g,),
+            ws_gross_by_surge=(ws_g,),
+            dual_gross_by_surge=(du_g,),
+            ek_gas=ek_gas_val,
+            ws_gas=ws_gas_val,
+        )
+
+    rc = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--surge-eth",
+            surge_eth_str,
+            "--live-osaka-verify-latest",
+            "--parity-scope",
+            PARITY_SCOPE_SELECTED_ROUTE,
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(ledger_path),
+            "--evidence-dir",
+            str(ev_dir),
+            "--max-requests",
+            "16",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        http_post=rpc.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(),
+        osaka_drill_runner=_adaptive_live_runner,
+    )
+    assert rc == 0
+    assert seen_surges == [(surge_wei,)]
+    assert (ev_dir / f"live_osaka_drill_blk{head}.json").is_file()
+    assert (ev_dir / f"live_osaka_drill_blk{head}.md").is_file()
+
+    with RpcBudget(ledger_path, (BudgetPolicy(SOURCE_ALIAS, 16, 0),), read_only=True) as budget:
+        assert budget.counts()[SOURCE_ALIAS] == 9
+
+    stdout_doc = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(stdout_doc, Mapping)
+    assert stdout_doc["osaka_parity_scope"] == PARITY_SCOPE_SELECTED_ROUTE
+    assert stdout_doc["osaka_parity_status"] == PARITY_STATUS_VERIFIED
+    assert stdout_doc["osaka_all_matched_winner_agreed"] is True
+    assert stdout_doc["osaka_winner_agreement_count"] == 1
+    assert stdout_doc["live_osaka_verified_block"] == head
+
+    report = strict_json_loads(out_json.read_bytes())
+    assert isinstance(report, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(report) is True
+    _assert_no_floats(report)
+    par = report["osaka_anvil_parity"]
+    assert par["parity_scope"] == PARITY_SCOPE_SELECTED_ROUTE
+    assert par["parity_status"] == PARITY_STATUS_VERIFIED
+    chk = par["matched_checks"][0]
+    assert chk["offline_selected_plan"] == expected_plan
+    assert chk["evm_selected_plan"] == expected_plan
+    assert chk["winner_agreement"] is True
+    assert chk["selected_route_within_drift_threshold"] is True
+    assert chk["evm_dual_2tx_executed"] is (not skip_dual)
+    assert out_md.is_file()
+
+
+def test_cli_selected_route_winner_disagreement_reports_drift_threshold_exceeded(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI faithfully writes and reports drift_threshold_exceeded on winner disagreement."""
+    blk = BASE_BLOCK + 1231
+    surge_7 = 7 * WAD
+    bf = 200_000_000
+    bundle = _make_shadow_bundle(
+        block_number=blk,
+        base_fee_wei=bf,
+        surge_deposit_eth_wei=surge_7,
+        ekubo_liquidity=60_000 * WAD,
+        v4_liq=2_000 * WAD,
+    )
+    sel_net = int(bundle["plan"]["selected_net_profit_wei"])
+    sel_gas = int(bundle["shadow_bundle"]["total_estimated_gas"])
+    ek_gross = sel_net + sel_gas * bf
+    drill = _make_adaptive_osaka_drill(
+        fork_block_number=blk,
+        fork_block_hash=bundle["block_binding"]["block_hash"],
+        surges_wei=(surge_7,),
+        ek_gross_by_surge=(ek_gross,),
+        ws_gross_by_surge=(ek_gross + 40 * 10**15,),
+        dual_gross_by_surge=(None,),
+        ek_gas=sel_gas,
+    )
+
+    p_bundle = tmp_path / "b.json"
+    p_drill = tmp_path / "d.json"
+    p_bundle.write_bytes(canonical_json(bundle))
+    p_drill.write_bytes(canonical_json(drill))
+
+    out_json = tmp_path / "disagree.json"
+    rc = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(p_bundle),
+            "--existing-osaka-drill-json",
+            str(p_drill),
+            "--parity-scope",
+            PARITY_SCOPE_SELECTED_ROUTE,
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    stdout_doc = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(stdout_doc, Mapping)
+    assert stdout_doc["osaka_parity_scope"] == PARITY_SCOPE_SELECTED_ROUTE
+    assert stdout_doc["osaka_parity_status"] == PARITY_STATUS_EXCEEDED
+    assert stdout_doc["osaka_all_matched_winner_agreed"] is False
+    assert stdout_doc["osaka_winner_agreement_count"] == 0
+
+    report = strict_json_loads(out_json.read_bytes())
+    assert isinstance(report, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(report) is True
+    chk = report["osaka_anvil_parity"]["matched_checks"][0]
+    assert chk["offline_selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert chk["evm_selected_plan"] == STRATEGY_WSTETH_TWO_HOP_ONLY
+    assert chk["winner_agreement"] is False
+    assert chk["selected_route_within_drift_threshold"] is True
+
+
+def test_cli_invalid_parity_scope_and_failed_live_drill_rejected_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid --parity-scope is refused before RPC I/O; failed live drills are refused."""
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    # 1. Invalid CLI --parity-scope -> SystemExit(2), no output created.
+    bad_out = tmp_path / "bad_scope.json"
+    with pytest.raises(SystemExit) as exc_info:
+        monitor_cli.main(
+            [
+                "--live-sample-offsets",
+                "0",
+                "--parity-scope",
+                "bogus_scope",
+                "--output-json",
+                str(bad_out),
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert not bad_out.exists()
+    capsys.readouterr()
+
+    # 2. Crafted Namespace invalid parity_scope refused BEFORE any RPC call.
+    rpc_calls = 0
+
+    def _counting_http(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal rpc_calls
+        rpc_calls += 1
+        raise AssertionError("RPC must not be called on invalid parity_scope")
+
+    parser = monitor_cli.build_arg_parser()
+    for bad_val in ("invalid", "", None, 123, True):
+        ns = parser.parse_args(
+            [
+                "--live-sample-offsets",
+                "0",
+                "--osaka-whale-drill-json",
+                str(whale_drill_path),
+                "--ledger-path",
+                str(tmp_path / f"led_{type(bad_val).__name__}_{bad_val}.sqlite3"),
+                "--evidence-dir",
+                str(tmp_path / f"ev_{type(bad_val).__name__}_{bad_val}"),
+                "--output-json",
+                str(tmp_path / f"out_{type(bad_val).__name__}_{bad_val}.json"),
+            ]
+        )
+        ns.parity_scope = bad_val
+        with pytest.raises(ValueError, match="--parity-scope"):
+            monitor_cli.execute_cli(ns, http_post=_counting_http)
+    assert rpc_calls == 0
+
+    # 3. Live drill with all_surges_passed=False is refused even under selected_route (rc == 2).
+    head = BASE_BLOCK + 1240
+    ev_dir = tmp_path / "ev_fail"
+    out_fail = tmp_path / "out_fail.json"
+    rpc = _MultiBlockMainnetRpc(head_sequence=[head], base_fee_by_block={head: 200_000_000})
+
+    def _failed_drill_runner(**kwargs: Any) -> Mapping[str, Any]:
+        blk = int(kwargs["fork_block_number"])
+        b_doc = strict_json_loads((ev_dir / f"shadow_bundle_block_{blk}.json").read_bytes())
+        assert isinstance(b_doc, Mapping)
+        return _make_adaptive_osaka_drill(
+            fork_block_number=blk,
+            fork_block_hash=str(b_doc["block_binding"]["block_hash"]),
+            surges_wei=kwargs["surges_eth_wei"],
+            ek_gross_by_surge=(None,),
+            ws_gross_by_surge=(None,),
+            dual_gross_by_surge=(None,),
+        )
+
+    rc_fail = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--surge-eth",
+            "7",
+            "--live-osaka-verify-latest",
+            "--parity-scope",
+            PARITY_SCOPE_SELECTED_ROUTE,
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "led_fail.sqlite3"),
+            "--evidence-dir",
+            str(ev_dir),
+            "--max-requests",
+            "16",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_fail),
+        ],
+        http_post=rpc.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(),
+        osaka_drill_runner=_failed_drill_runner,
+    )
+    assert rc_fail == 2
+    assert not out_fail.exists()

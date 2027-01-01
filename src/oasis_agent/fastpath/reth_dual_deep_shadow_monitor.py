@@ -46,6 +46,12 @@ from oasis_agent.fastpath.reth_dual_deep_multiblock import (
 from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX as DRILL_STRATEGY_DUAL_2TX,
 )
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    STRATEGY_EKUBO_DIRECT_1TX as DRILL_STRATEGY_EKUBO_1TX,
+)
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    STRATEGY_WSTETH_TWO_HOP_1TX as DRILL_STRATEGY_WSTETH_1TX,
+)
 from oasis_agent.fastpath.reth_dual_deep_shadow import (
     BRIBE_POLICY_NONE,
     BRIBE_POLICY_SINGLE_TX,
@@ -103,6 +109,37 @@ VALID_PARITY_STATUSES: Final[frozenset[str]] = frozenset(
         PARITY_STATUS_EXCEEDED,
     }
 )
+
+PARITY_SCOPE_DUAL_2TX: Final[str] = "dual_2tx"
+PARITY_SCOPE_SELECTED_ROUTE: Final[str] = "selected_route"
+DEFAULT_PARITY_SCOPE: Final[str] = PARITY_SCOPE_DUAL_2TX
+VALID_PARITY_SCOPES: Final[frozenset[str]] = frozenset(
+    {
+        PARITY_SCOPE_DUAL_2TX,
+        PARITY_SCOPE_SELECTED_ROUTE,
+    }
+)
+
+_OFFLINE_TO_DRILL_STRATEGY: Final[dict[str, str]] = {
+    STRATEGY_EKUBO_DIRECT_ONLY: DRILL_STRATEGY_EKUBO_1TX,
+    STRATEGY_WSTETH_TWO_HOP_ONLY: DRILL_STRATEGY_WSTETH_1TX,
+    STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX: DRILL_STRATEGY_DUAL_2TX,
+}
+_VALID_EVM_SELECTED_PLANS: Final[frozenset[str]] = frozenset(
+    {
+        STRATEGY_EKUBO_DIRECT_ONLY,
+        STRATEGY_WSTETH_TWO_HOP_ONLY,
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+        WINNER_NONE_PROFITABLE,
+    }
+)
+# Exact deterministic tie-break rank matching reth_dual_deep_whale:
+# ekubo_direct_only > wsteth_two_hop_only > dual_deep_sequential_2tx.
+_SELECTED_PLAN_TIE_RANK: Final[dict[str, int]] = {
+    STRATEGY_EKUBO_DIRECT_ONLY: 3,
+    STRATEGY_WSTETH_TWO_HOP_ONLY: 2,
+    STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX: 1,
+}
 
 PERCENTILE_FORMULA: Final[str] = "exact_integer_nearest_rank_ceil_p_times_n_over_100"
 DRIFT_BPS_FORMULA: Final[str] = (
@@ -263,6 +300,18 @@ _PARITY_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 
+_PARITY_SUMMARY_KEYS_SELECTED_ROUTE: Final[frozenset[str]] = frozenset(
+    {
+        *_PARITY_SUMMARY_KEYS,
+        "parity_scope",
+        "all_matched_winner_agreed",
+        "winner_agreement_count",
+        "max_observed_selected_route_abs_diff_wei",
+        "max_observed_selected_route_abs_diff_bps_of_surge",
+        "max_observed_selected_route_abs_diff_bps_of_evm_profit",
+    }
+)
+
 _PARITY_CHECK_KEYS: Final[frozenset[str]] = frozenset(
     {
         "block_number",
@@ -296,6 +345,27 @@ _PARITY_CHECK_KEYS: Final[frozenset[str]] = frozenset(
         "ekubo_share_diff_bps",
         "gas_diff",
         "within_drift_threshold",
+    }
+)
+
+_PARITY_CHECK_KEYS_SELECTED_ROUTE: Final[frozenset[str]] = frozenset(
+    {
+        *_PARITY_CHECK_KEYS,
+        "evm_selected_plan",
+        "winner_agreement",
+        "selected_route_offline_net_profit_wei",
+        "selected_route_offline_gas",
+        "selected_route_offline_calldata_bytes",
+        "selected_route_evm_executed",
+        "selected_route_evm_gross_profit_wei",
+        "selected_route_evm_gas_used",
+        "selected_route_evm_net_profit_wei",
+        "selected_route_net_profit_diff_wei",
+        "selected_route_abs_diff_wei",
+        "selected_route_abs_diff_bps_of_surge",
+        "selected_route_abs_diff_bps_of_evm_profit",
+        "selected_route_gas_diff",
+        "selected_route_within_drift_threshold",
     }
 )
 
@@ -629,6 +699,89 @@ def _extract_sample_record(
     return sample
 
 
+def verify_osaka_drill_for_parity_scope(
+    payload: object,
+    *,
+    parity_scope: str = DEFAULT_PARITY_SCOPE,
+) -> bool:
+    """Fail-closed Osaka drill verifier parameterized by ``parity_scope``.
+
+    Under ``dual_2tx`` (default), requires ``all_invariants_passed=True`` (requiring an executed
+    2-tx split). Under ``selected_route``, enforces cryptographic and structural verification plus
+    ``all_surges_passed``, ``all_zero_wei_residuals``, and ``all_pool_disjointness_verified`` (and
+    full 2-tx invariants whenever a 2-tx split executed), allowing small-size 1-tx Osaka drills
+    where ``dual_deep_sequential_2tx`` was skipped as unfeasible.
+    """
+    if type(parity_scope) is not str or parity_scope not in VALID_PARITY_SCOPES:
+        raise ValueError(
+            f"parity_scope must be one of {sorted(VALID_PARITY_SCOPES)}, got {parity_scope!r}"
+        )
+    if parity_scope == PARITY_SCOPE_DUAL_2TX:
+        return verify_input_dual_deep_2tx_drill_report(payload, require_all_invariants_passed=True)
+    if not verify_input_dual_deep_2tx_drill_report(payload, require_all_invariants_passed=False):
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    summary = payload["summary"]
+    if (
+        payload["all_surges_passed"] is not True
+        or summary["all_zero_wei_residuals"] is not True
+        or summary["all_pool_disjointness_verified"] is not True
+    ):
+        return False
+    if int(summary["dual_splits_executed_count"]) > 0:
+        return bool(
+            payload["all_invariants_passed"] is True
+            and summary["all_same_block_verified"] is True
+            and summary["all_two_tokens_burned_verified"] is True
+        )
+    return True
+
+
+def _evaluate_osaka_strategy_at_base_fee(
+    rec: Mapping[str, Any],
+    *,
+    is_dual_2tx: bool,
+    effective_base_fee_wei: int,
+) -> tuple[bool, int, int, int]:
+    """Return ``(executed_and_passed, gross_wei, gas_used, net_wei)`` for one Osaka strategy."""
+    executed = bool(rec["executed_on_fork"] is True and rec["passed"] is True)
+    if not executed:
+        return False, 0, 0, 0
+    gross = int(rec["total_gross_profit_wei"], 10)
+    gas_used = int(rec["combined_gas_used"]) if is_dual_2tx else int(rec["gas_used"])
+    net = gross - gas_used * effective_base_fee_wei
+    return True, gross, gas_used, net
+
+
+def _select_evm_winner_plan(
+    strategies: Mapping[str, Mapping[str, Any]],
+    *,
+    effective_base_fee_wei: int,
+) -> tuple[str, dict[str, tuple[bool, int, int, int]]]:
+    """Compute exact EVM winner across all 3 unmodified-bytecode Osaka strategies at ``bf``."""
+    metrics_by_plan: dict[str, tuple[bool, int, int, int]] = {}
+    profitable_plans: list[str] = []
+    for offline_plan, drill_key in _OFFLINE_TO_DRILL_STRATEGY.items():
+        executed, gross, gas_used, net = _evaluate_osaka_strategy_at_base_fee(
+            strategies[drill_key],
+            is_dual_2tx=(drill_key == DRILL_STRATEGY_DUAL_2TX),
+            effective_base_fee_wei=effective_base_fee_wei,
+        )
+        metrics_by_plan[offline_plan] = (executed, gross, gas_used, net)
+        if executed and net > 0:
+            profitable_plans.append(offline_plan)
+
+    if profitable_plans:
+        evm_winner = max(
+            profitable_plans,
+            key=lambda name: (metrics_by_plan[name][3], _SELECTED_PLAN_TIE_RANK[name]),
+        )
+    else:
+        evm_winner = WINNER_NONE_PROFITABLE
+    return evm_winner, metrics_by_plan
+
+
 def _evaluate_osaka_parity_checks(
     *,
     samples_by_block: Mapping[int, Mapping[str, Any]],
@@ -636,13 +789,20 @@ def _evaluate_osaka_parity_checks(
     osaka_drills: Sequence[Mapping[str, Any]],
     drill_file_shas: Sequence[str | None],
     max_anvil_parity_drift_bps: int,
+    parity_scope: str = DEFAULT_PARITY_SCOPE,
 ) -> tuple[dict[str, Any], list[str], list[str] | None]:
-    """Cross-check verified Osaka Anvil 2-tx drills against matching monitored shadow bundles."""
+    """Cross-check verified Osaka Anvil drills against matching monitored shadow bundles."""
+    if type(parity_scope) is not str or parity_scope not in VALID_PARITY_SCOPES:
+        raise ValueError(
+            f"parity_scope must be one of {sorted(VALID_PARITY_SCOPES)}, got {parity_scope!r}"
+        )
+    is_selected_route = parity_scope == PARITY_SCOPE_SELECTED_ROUTE
+
     seen_drill_blocks: set[int] = set()
     validated_drills: list[tuple[int, Mapping[str, Any], str | None]] = []
 
     for idx, (drill, fsha) in enumerate(zip(osaka_drills, drill_file_shas, strict=True)):
-        if not verify_input_dual_deep_2tx_drill_report(drill, require_all_invariants_passed=True):
+        if not verify_osaka_drill_for_parity_scope(drill, parity_scope=parity_scope):
             raise ValueError(f"osaka_drills[{idx}] failed fail-closed verification or invariants")
         prov = drill["fork_provenance"]
         drill_blk = int(prov["fork_block_number"])
@@ -707,6 +867,7 @@ def _evaluate_osaka_parity_checks(
             evm_disjoint = False
             evm_same_blk = False
 
+        offline_selected_plan = str(sample["selected_plan"])
         offline_net = int(sample["dual_2tx_net_profit_wei"])
         offline_ek_bps = int(sample["ekubo_share_bps"])
         offline_gas = int(sample["sequential_2tx_gas"])
@@ -726,41 +887,93 @@ def _evaluate_osaka_parity_checks(
             within_threshold = bool(abs_diff == 0 and abs_bps_surge <= max_anvil_parity_drift_bps)
 
         drill_rate = int(prov["exchange_rate_wad"], 10)
-        matched_checks.append(
-            {
-                "block_number": drill_blk,
-                "block_hash": drill_hash,
-                "surge_deposit_eth_wei": surge_deposit_eth_wei,
-                "effective_base_fee_wei": effective_bf,
-                "source_bundle_sha256": str(sample["source_bundle_sha256"]),
-                "source_drill_sha256": drill_sha,
-                "source_drill_file_sha256": fsha,
-                "evm_hardfork": str(prov["hardfork"]),
-                "evm_anvil_backend": str(prov["anvil_backend"]),
-                "drill_surge_id": str(matched_surge["surge_id"]),
-                "drill_exchange_rate_wad": drill_rate,
-                "exchange_rate_matched": drill_rate == int(sample["exchange_rate_wad"]),
-                "offline_selected_plan": str(sample["selected_plan"]),
-                "offline_net_profit_wei": offline_net,
-                "offline_ekubo_share_bps": offline_ek_bps,
-                "offline_sequential_2tx_gas": offline_gas,
-                "evm_dual_2tx_executed": evm_executed,
-                "evm_gross_profit_wei": evm_gross,
-                "evm_combined_gas_used": evm_gas,
-                "evm_net_profit_wei": evm_net,
-                "evm_ekubo_share_bps": evm_ek_bps,
-                "evm_zero_wei_residuals": evm_zero_res,
-                "evm_pool_disjointness_verified": evm_disjoint,
-                "evm_same_block_verified": evm_same_blk,
-                "net_profit_diff_wei": net_diff,
-                "abs_diff_wei": abs_diff,
-                "abs_diff_bps_of_surge": abs_bps_surge,
-                "abs_diff_bps_of_evm_profit": abs_bps_evm,
-                "ekubo_share_diff_bps": offline_ek_bps - evm_ek_bps,
-                "gas_diff": offline_gas - evm_gas,
-                "within_drift_threshold": within_threshold,
-            }
-        )
+        check_entry: dict[str, Any] = {
+            "block_number": drill_blk,
+            "block_hash": drill_hash,
+            "surge_deposit_eth_wei": surge_deposit_eth_wei,
+            "effective_base_fee_wei": effective_bf,
+            "source_bundle_sha256": str(sample["source_bundle_sha256"]),
+            "source_drill_sha256": drill_sha,
+            "source_drill_file_sha256": fsha,
+            "evm_hardfork": str(prov["hardfork"]),
+            "evm_anvil_backend": str(prov["anvil_backend"]),
+            "drill_surge_id": str(matched_surge["surge_id"]),
+            "drill_exchange_rate_wad": drill_rate,
+            "exchange_rate_matched": drill_rate == int(sample["exchange_rate_wad"]),
+            "offline_selected_plan": offline_selected_plan,
+            "offline_net_profit_wei": offline_net,
+            "offline_ekubo_share_bps": offline_ek_bps,
+            "offline_sequential_2tx_gas": offline_gas,
+            "evm_dual_2tx_executed": evm_executed,
+            "evm_gross_profit_wei": evm_gross,
+            "evm_combined_gas_used": evm_gas,
+            "evm_net_profit_wei": evm_net,
+            "evm_ekubo_share_bps": evm_ek_bps,
+            "evm_zero_wei_residuals": evm_zero_res,
+            "evm_pool_disjointness_verified": evm_disjoint,
+            "evm_same_block_verified": evm_same_blk,
+            "net_profit_diff_wei": net_diff,
+            "abs_diff_wei": abs_diff,
+            "abs_diff_bps_of_surge": abs_bps_surge,
+            "abs_diff_bps_of_evm_profit": abs_bps_evm,
+            "ekubo_share_diff_bps": offline_ek_bps - evm_ek_bps,
+            "gas_diff": offline_gas - evm_gas,
+            "within_drift_threshold": within_threshold,
+        }
+
+        if is_selected_route:
+            evm_selected_plan, metrics_by_plan = _select_evm_winner_plan(
+                matched_surge["strategies"],
+                effective_base_fee_wei=effective_bf,
+            )
+            winner_agreement = bool(offline_selected_plan == evm_selected_plan)
+            sel_offline_net = int(sample["selected_net_profit_wei"])
+            sel_offline_gas = int(sample["total_estimated_gas"])
+            sel_offline_calldata = int(sample["total_calldata_bytes"])
+            if offline_selected_plan in metrics_by_plan:
+                sel_evm_exec, sel_evm_gross, sel_evm_gas, sel_evm_net = metrics_by_plan[
+                    offline_selected_plan
+                ]
+            else:
+                sel_evm_exec, sel_evm_gross, sel_evm_gas, sel_evm_net = False, 0, 0, 0
+
+            sel_net_diff = sel_offline_net - sel_evm_net
+            sel_abs_diff = abs(sel_net_diff)
+            sel_abs_bps_surge = compute_parity_drift_bps(sel_abs_diff, surge_deposit_eth_wei)
+            sel_abs_bps_evm: int | None = (
+                compute_parity_drift_bps(sel_abs_diff, sel_evm_net) if sel_evm_net > 0 else None
+            )
+            if sel_evm_net > 0 and sel_abs_bps_evm is not None:
+                sel_within_threshold = bool(
+                    sel_abs_bps_surge <= max_anvil_parity_drift_bps
+                    and sel_abs_bps_evm <= max_anvil_parity_drift_bps
+                )
+            else:
+                sel_within_threshold = bool(
+                    sel_abs_diff == 0 and sel_abs_bps_surge <= max_anvil_parity_drift_bps
+                )
+
+            check_entry.update(
+                {
+                    "evm_selected_plan": evm_selected_plan,
+                    "winner_agreement": winner_agreement,
+                    "selected_route_offline_net_profit_wei": sel_offline_net,
+                    "selected_route_offline_gas": sel_offline_gas,
+                    "selected_route_offline_calldata_bytes": sel_offline_calldata,
+                    "selected_route_evm_executed": sel_evm_exec,
+                    "selected_route_evm_gross_profit_wei": sel_evm_gross,
+                    "selected_route_evm_gas_used": sel_evm_gas,
+                    "selected_route_evm_net_profit_wei": sel_evm_net,
+                    "selected_route_net_profit_diff_wei": sel_net_diff,
+                    "selected_route_abs_diff_wei": sel_abs_diff,
+                    "selected_route_abs_diff_bps_of_surge": sel_abs_bps_surge,
+                    "selected_route_abs_diff_bps_of_evm_profit": sel_abs_bps_evm,
+                    "selected_route_gas_diff": sel_offline_gas - sel_evm_gas,
+                    "selected_route_within_drift_threshold": sel_within_threshold,
+                }
+            )
+
+        matched_checks.append(check_entry)
 
     matched_count = len(matched_checks)
     if matched_count == 0:
@@ -770,7 +983,13 @@ def _evaluate_osaka_parity_checks(
         max_abs_bps_surge: int | None = None
         max_abs_bps_evm: int | None = None
     else:
-        all_within = all(bool(c["within_drift_threshold"]) for c in matched_checks)
+        if is_selected_route:
+            all_within = all(
+                bool(c["selected_route_within_drift_threshold"]) and bool(c["winner_agreement"])
+                for c in matched_checks
+            )
+        else:
+            all_within = all(bool(c["within_drift_threshold"]) for c in matched_checks)
         parity_status = PARITY_STATUS_VERIFIED if all_within else PARITY_STATUS_EXCEEDED
         max_abs_diff_wei = max(int(c["abs_diff_wei"]) for c in matched_checks)
         max_abs_bps_surge = max(int(c["abs_diff_bps_of_surge"]) for c in matched_checks)
@@ -794,6 +1013,36 @@ def _evaluate_osaka_parity_checks(
         "max_observed_abs_diff_bps_of_evm_profit": max_abs_bps_evm,
         "matched_checks": matched_checks,
     }
+    if is_selected_route:
+        if matched_count == 0:
+            winner_agreed_count = 0
+            all_winner_agreed = True
+            max_sel_abs_wei: int | None = None
+            max_sel_bps_surge: int | None = None
+            max_sel_bps_evm: int | None = None
+        else:
+            winner_agreed_count = sum(1 for c in matched_checks if c["winner_agreement"] is True)
+            all_winner_agreed = winner_agreed_count == matched_count
+            max_sel_abs_wei = max(int(c["selected_route_abs_diff_wei"]) for c in matched_checks)
+            max_sel_bps_surge = max(
+                int(c["selected_route_abs_diff_bps_of_surge"]) for c in matched_checks
+            )
+            sel_evm_bps_vals = [
+                int(c["selected_route_abs_diff_bps_of_evm_profit"])
+                for c in matched_checks
+                if c["selected_route_abs_diff_bps_of_evm_profit"] is not None
+            ]
+            max_sel_bps_evm = max(sel_evm_bps_vals) if sel_evm_bps_vals else None
+        parity_summary.update(
+            {
+                "parity_scope": PARITY_SCOPE_SELECTED_ROUTE,
+                "all_matched_winner_agreed": all_winner_agreed,
+                "winner_agreement_count": winner_agreed_count,
+                "max_observed_selected_route_abs_diff_wei": max_sel_abs_wei,
+                "max_observed_selected_route_abs_diff_bps_of_surge": max_sel_bps_surge,
+                "max_observed_selected_route_abs_diff_bps_of_evm_profit": max_sel_bps_evm,
+            }
+        )
     return (
         parity_summary,
         drill_shas,
@@ -825,6 +1074,7 @@ def aggregate_dual_deep_2tx_shadow_bundles(
     *,
     osaka_drills: Sequence[Mapping[str, Any]] = (),
     max_anvil_parity_drift_bps: int = DEFAULT_MAX_ANVIL_PARITY_DRIFT_BPS,
+    parity_scope: str = DEFAULT_PARITY_SCOPE,
     source_bundle_file_sha256s: Sequence[str] | None = None,
     source_osaka_drill_file_sha256s: Sequence[str] | None = None,
     monitor_capture_mode: str | None = None,
@@ -838,6 +1088,10 @@ def aggregate_dual_deep_2tx_shadow_bundles(
         osaka_drills, Sequence
     ):
         raise TypeError("osaka_drills must be a sequence of verified Osaka drill mappings")
+    if type(parity_scope) is not str or parity_scope not in VALID_PARITY_SCOPES:
+        raise ValueError(
+            f"parity_scope must be one of {sorted(VALID_PARITY_SCOPES)}, got {parity_scope!r}"
+        )
 
     n_bundles = len(bundles)
     if n_bundles < MIN_SAMPLES or n_bundles > MAX_SAMPLES:
@@ -1081,6 +1335,7 @@ def aggregate_dual_deep_2tx_shadow_bundles(
         osaka_drills=osaka_drills,
         drill_file_shas=validated_drill_fshas,
         max_anvil_parity_drift_bps=checked_max_drift_bps,
+        parity_scope=parity_scope,
     )
 
     # 6. Provenance, window_summary & canonical report sealing.
@@ -1344,6 +1599,127 @@ def _verify_latency_bucket(
     return True
 
 
+def _verify_selected_route_check_fields(
+    chk: Mapping[str, Any],
+    *,
+    sample: Mapping[str, Any],
+    expected_surge_wei: int,
+    max_drift_bps: int,
+) -> bool:
+    evm_plan = chk["evm_selected_plan"]
+    offline_plan = chk["offline_selected_plan"]
+    winner_agreement = chk["winner_agreement"]
+    sel_off_net = chk["selected_route_offline_net_profit_wei"]
+    sel_off_gas = chk["selected_route_offline_gas"]
+    sel_off_cd = chk["selected_route_offline_calldata_bytes"]
+    sel_evm_exec = chk["selected_route_evm_executed"]
+    sel_evm_gross = chk["selected_route_evm_gross_profit_wei"]
+    sel_evm_gas = chk["selected_route_evm_gas_used"]
+    sel_evm_net = chk["selected_route_evm_net_profit_wei"]
+    sel_net_diff = chk["selected_route_net_profit_diff_wei"]
+    sel_abs_diff = chk["selected_route_abs_diff_wei"]
+    sel_bps_surge = chk["selected_route_abs_diff_bps_of_surge"]
+    sel_bps_evm = chk["selected_route_abs_diff_bps_of_evm_profit"]
+    sel_gas_diff = chk["selected_route_gas_diff"]
+    sel_within = chk["selected_route_within_drift_threshold"]
+
+    if (
+        type(evm_plan) is not str
+        or evm_plan not in _VALID_EVM_SELECTED_PLANS
+        or type(winner_agreement) is not bool
+        or winner_agreement is not (offline_plan == evm_plan)
+        or type(sel_off_net) is not int
+        or sel_off_net != sample["selected_net_profit_wei"]
+        or type(sel_off_gas) is not int
+        or sel_off_gas != sample["total_estimated_gas"]
+        or type(sel_off_cd) is not int
+        or sel_off_cd != sample["total_calldata_bytes"]
+        or type(sel_evm_exec) is not bool
+        or not _is_nonneg_int(sel_evm_gross)
+        or not _is_nonneg_int(sel_evm_gas)
+        or type(sel_evm_net) is not int
+        or type(sel_net_diff) is not int
+        or not _is_nonneg_int(sel_abs_diff)
+        or not _is_nonneg_int(sel_bps_surge)
+        or type(sel_gas_diff) is not int
+        or type(sel_within) is not bool
+    ):
+        return False
+
+    if offline_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+        if (
+            sel_evm_exec is not chk["evm_dual_2tx_executed"]
+            or sel_evm_gross != chk["evm_gross_profit_wei"]
+            or sel_evm_gas != chk["evm_combined_gas_used"]
+            or sel_evm_net != chk["evm_net_profit_wei"]
+        ):
+            return False
+    elif offline_plan not in _OFFLINE_TO_DRILL_STRATEGY and sel_evm_exec is not False:
+        return False
+
+    if sel_evm_exec:
+        if offline_plan in (STRATEGY_EKUBO_DIRECT_ONLY, STRATEGY_WSTETH_TWO_HOP_ONLY) and (
+            sel_evm_gross <= 0 or sel_evm_gas < MIN_TX_GAS
+        ):
+            return False
+        exp_sel_evm_net = sel_evm_gross - sel_evm_gas * chk["effective_base_fee_wei"]
+    else:
+        if sel_evm_gross != 0 or sel_evm_gas != 0:
+            return False
+        exp_sel_evm_net = 0
+
+    if sel_evm_net != exp_sel_evm_net:
+        return False
+
+    if evm_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+        if chk["evm_dual_2tx_executed"] is not True or chk["evm_net_profit_wei"] <= 0:
+            return False
+        if (
+            offline_plan in (STRATEGY_EKUBO_DIRECT_ONLY, STRATEGY_WSTETH_TWO_HOP_ONLY)
+            and sel_evm_exec
+            and chk["evm_net_profit_wei"] <= exp_sel_evm_net
+        ):
+            return False
+    elif evm_plan == WINNER_NONE_PROFITABLE:
+        if chk["evm_dual_2tx_executed"] is True and chk["evm_net_profit_wei"] > 0:
+            return False
+        if sel_evm_exec and exp_sel_evm_net > 0:
+            return False
+
+    if winner_agreement and offline_plan in _OFFLINE_TO_DRILL_STRATEGY:
+        if not sel_evm_exec or exp_sel_evm_net <= 0:
+            return False
+        if (
+            offline_plan in (STRATEGY_EKUBO_DIRECT_ONLY, STRATEGY_WSTETH_TWO_HOP_ONLY)
+            and chk["evm_dual_2tx_executed"] is True
+            and exp_sel_evm_net < chk["evm_net_profit_wei"]
+        ):
+            return False
+
+    exp_sel_diff = sel_off_net - exp_sel_evm_net
+    exp_sel_abs = abs(exp_sel_diff)
+    exp_sel_bps_surge = compute_parity_drift_bps(exp_sel_abs, expected_surge_wei)
+    exp_sel_bps_evm = (
+        compute_parity_drift_bps(exp_sel_abs, exp_sel_evm_net) if exp_sel_evm_net > 0 else None
+    )
+    if exp_sel_evm_net > 0 and exp_sel_bps_evm is not None:
+        exp_sel_within = bool(
+            exp_sel_bps_surge <= max_drift_bps and exp_sel_bps_evm <= max_drift_bps
+        )
+    else:
+        exp_sel_within = bool(exp_sel_abs == 0 and exp_sel_bps_surge <= max_drift_bps)
+
+    return bool(
+        sel_net_diff == exp_sel_diff
+        and sel_abs_diff == exp_sel_abs
+        and sel_bps_surge == exp_sel_bps_surge
+        and sel_bps_evm == exp_sel_bps_evm
+        and (sel_bps_evm is None or type(sel_bps_evm) is int)
+        and sel_gas_diff == sel_off_gas - sel_evm_gas
+        and sel_within is exp_sel_within
+    )
+
+
 def _verify_parity_section(
     parity: object,
     *,
@@ -1351,8 +1727,21 @@ def _verify_parity_section(
     expected_surge_wei: int,
     prov: Mapping[str, Any],
 ) -> bool:
-    if not isinstance(parity, Mapping) or set(parity.keys()) != _PARITY_SUMMARY_KEYS:
+    if not isinstance(parity, Mapping):
         return False
+    parity_keys = set(parity.keys())
+    if parity_keys == _PARITY_SUMMARY_KEYS:
+        is_selected_route = False
+    elif parity_keys == _PARITY_SUMMARY_KEYS_SELECTED_ROUTE:
+        if parity["parity_scope"] != PARITY_SCOPE_SELECTED_ROUTE:
+            return False
+        is_selected_route = True
+    else:
+        return False
+    expected_check_keys = (
+        _PARITY_CHECK_KEYS_SELECTED_ROUTE if is_selected_route else _PARITY_CHECK_KEYS
+    )
+
     supplied = parity["supplied_drill_count"]
     matched_cnt = parity["matched_block_count"]
     unmatched_cnt = parity["unmatched_drill_count"]
@@ -1384,7 +1773,7 @@ def _verify_parity_section(
     seen_matched_blocks: list[int] = []
     drill_sha_set = set(prov["source_osaka_drill_sha256s"])
     for chk in checks:
-        if not isinstance(chk, Mapping) or set(chk.keys()) != _PARITY_CHECK_KEYS:
+        if not isinstance(chk, Mapping) or set(chk.keys()) != expected_check_keys:
             return False
         blk_num = chk["block_number"]
         if not _is_pos_int(blk_num) or blk_num not in samples_by_block:
@@ -1469,22 +1858,39 @@ def _verify_parity_section(
         ):
             return False
 
+        if is_selected_route and not _verify_selected_route_check_fields(
+            chk,
+            sample=sample,
+            expected_surge_wei=expected_surge_wei,
+            max_drift_bps=max_drift_bps,
+        ):
+            return False
+
     if seen_matched_blocks != sorted(set(seen_matched_blocks)):
         return False
     if set(seen_matched_blocks).intersection(unmatched_blks):
         return False
 
     if matched_cnt == 0:
-        return bool(
+        base_ok = bool(
             all_within is True
             and status == PARITY_STATUS_NOT_EVALUATED
             and parity["max_observed_abs_diff_wei"] is None
             and parity["max_observed_abs_diff_bps_of_surge"] is None
             and parity["max_observed_abs_diff_bps_of_evm_profit"] is None
         )
+        if not is_selected_route:
+            return base_ok
+        return bool(
+            base_ok
+            and parity["all_matched_winner_agreed"] is True
+            and type(parity["winner_agreement_count"]) is int
+            and parity["winner_agreement_count"] == 0
+            and parity["max_observed_selected_route_abs_diff_wei"] is None
+            and parity["max_observed_selected_route_abs_diff_bps_of_surge"] is None
+            and parity["max_observed_selected_route_abs_diff_bps_of_evm_profit"] is None
+        )
 
-    exp_all_within = all(c["within_drift_threshold"] is True for c in checks)
-    exp_status = PARITY_STATUS_VERIFIED if exp_all_within else PARITY_STATUS_EXCEEDED
     exp_max_abs = max(c["abs_diff_wei"] for c in checks)
     exp_max_surge = max(c["abs_diff_bps_of_surge"] for c in checks)
     evm_bps_list = [
@@ -1493,12 +1899,51 @@ def _verify_parity_section(
         if c["abs_diff_bps_of_evm_profit"] is not None
     ]
     exp_max_evm = max(evm_bps_list) if evm_bps_list else None
+
+    if not is_selected_route:
+        exp_all_within = all(c["within_drift_threshold"] is True for c in checks)
+        exp_status = PARITY_STATUS_VERIFIED if exp_all_within else PARITY_STATUS_EXCEEDED
+        return bool(
+            all_within is exp_all_within
+            and status == exp_status
+            and parity["max_observed_abs_diff_wei"] == exp_max_abs
+            and parity["max_observed_abs_diff_bps_of_surge"] == exp_max_surge
+            and parity["max_observed_abs_diff_bps_of_evm_profit"] == exp_max_evm
+        )
+
+    exp_winner_cnt = sum(1 for c in checks if c["winner_agreement"] is True)
+    exp_all_winner = exp_winner_cnt == matched_cnt
+    exp_all_within = all(
+        c["selected_route_within_drift_threshold"] is True and c["winner_agreement"] is True
+        for c in checks
+    )
+    exp_status = PARITY_STATUS_VERIFIED if exp_all_within else PARITY_STATUS_EXCEEDED
+    exp_sel_max_abs = max(c["selected_route_abs_diff_wei"] for c in checks)
+    exp_sel_max_surge = max(c["selected_route_abs_diff_bps_of_surge"] for c in checks)
+    sel_evm_bps_list = [
+        c["selected_route_abs_diff_bps_of_evm_profit"]
+        for c in checks
+        if c["selected_route_abs_diff_bps_of_evm_profit"] is not None
+    ]
+    exp_sel_max_evm = max(sel_evm_bps_list) if sel_evm_bps_list else None
+    got_sel_max_evm = parity["max_observed_selected_route_abs_diff_bps_of_evm_profit"]
     return bool(
         all_within is exp_all_within
         and status == exp_status
         and parity["max_observed_abs_diff_wei"] == exp_max_abs
         and parity["max_observed_abs_diff_bps_of_surge"] == exp_max_surge
         and parity["max_observed_abs_diff_bps_of_evm_profit"] == exp_max_evm
+        and parity["all_matched_winner_agreed"] is exp_all_winner
+        and type(parity["winner_agreement_count"]) is int
+        and parity["winner_agreement_count"] == exp_winner_cnt
+        and type(parity["max_observed_selected_route_abs_diff_wei"]) is int
+        and parity["max_observed_selected_route_abs_diff_wei"] == exp_sel_max_abs
+        and type(parity["max_observed_selected_route_abs_diff_bps_of_surge"]) is int
+        and parity["max_observed_selected_route_abs_diff_bps_of_surge"] == exp_sel_max_surge
+        and (
+            (exp_sel_max_evm is None and got_sel_max_evm is None)
+            or (type(got_sel_max_evm) is int and got_sel_max_evm == exp_sel_max_evm)
+        )
     )
 
 
@@ -1926,6 +2371,20 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
                 )
             lines.append("")
 
+    is_selected_route = parity.get("parity_scope") == PARITY_SCOPE_SELECTED_ROUTE
+    selected_route_summary_lines: tuple[str, ...] = (
+        (
+            f"- Parity Scope: `{parity['parity_scope']}`",
+            (
+                f"- Winner Agreement: `{parity['winner_agreement_count']}/"
+                f"{parity['matched_block_count']}` "
+                f"(`all_matched_winner_agreed={parity['all_matched_winner_agreed']}`)"
+            ),
+        )
+        if is_selected_route
+        else ()
+    )
+
     lines.extend(
         [
             "## Safety Invariants",
@@ -1943,6 +2402,7 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
             "## Sampled Unmodified-Bytecode Osaka Anvil EVM Parity",
             "",
             f"- Status: `{parity['parity_status']}`",
+            *selected_route_summary_lines,
             (
                 f"- Drills Supplied / Matched / Unmatched: `{parity['supplied_drill_count']}` / "
                 f"`{parity['matched_block_count']}` / `{parity['unmatched_drill_count']}`"
@@ -1953,29 +2413,66 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
     )
 
     if parity["matched_checks"]:
-        lines.extend(
-            [
-                (
-                    "| Block | Offline Net (ETH) | EVM Net (ETH) | Diff (ETH) | "
-                    "Drift (bps surge / EVM) | Within Bound |"
-                ),
-                "| ---: | ---: | ---: | ---: | ---: | --- |",
-            ]
-        )
-        for chk in parity["matched_checks"]:
-            evm_bps_txt = (
-                "n/a"
-                if chk["abs_diff_bps_of_evm_profit"] is None
-                else f"{chk['abs_diff_bps_of_evm_profit']} bps"
+        if is_selected_route:
+            lines.extend(
+                [
+                    (
+                        "| Block | Offline Plan | EVM Plan | Winner Agreed | Calldata | "
+                        "Selected Offline Net (ETH) | Selected EVM Net (ETH) | "
+                        "Selected Diff (ETH) | Selected Drift (bps surge / EVM) | "
+                        "Gas Diff | Selected Within Bound | Dual 2-tx Within Bound |"
+                    ),
+                    (
+                        "| ---: | --- | --- | --- | ---: | ---: | ---: | "
+                        "---: | ---: | ---: | --- | --- |"
+                    ),
+                ]
             )
-            lines.append(
-                f"| `{chk['block_number']}` | `{_fmt_eth(chk['offline_net_profit_wei'])}` | "
-                f"`{_fmt_eth(chk['evm_net_profit_wei'])}` | "
-                f"`{_fmt_signed_eth(chk['net_profit_diff_wei'])}` | "
-                f"`{chk['abs_diff_bps_of_surge']} bps / {evm_bps_txt}` | "
-                f"`{chk['within_drift_threshold']}` |"
+            for chk in parity["matched_checks"]:
+                sel_evm_bps_txt = (
+                    "n/a"
+                    if chk["selected_route_abs_diff_bps_of_evm_profit"] is None
+                    else f"{chk['selected_route_abs_diff_bps_of_evm_profit']} bps"
+                )
+                gas_diff_val = int(chk["selected_route_gas_diff"])
+                gas_diff_txt = f"+{gas_diff_val}" if gas_diff_val > 0 else str(gas_diff_val)
+                lines.append(
+                    f"| `{chk['block_number']}` | `{chk['offline_selected_plan']}` | "
+                    f"`{chk['evm_selected_plan']}` | `{chk['winner_agreement']}` | "
+                    f"`{chk['selected_route_offline_calldata_bytes']} B` | "
+                    f"`{_fmt_eth(chk['selected_route_offline_net_profit_wei'])}` | "
+                    f"`{_fmt_eth(chk['selected_route_evm_net_profit_wei'])}` | "
+                    f"`{_fmt_signed_eth(chk['selected_route_net_profit_diff_wei'])}` | "
+                    f"`{chk['selected_route_abs_diff_bps_of_surge']} bps / {sel_evm_bps_txt}` | "
+                    f"`{gas_diff_txt}` | "
+                    f"`{chk['selected_route_within_drift_threshold']}` | "
+                    f"`{chk['within_drift_threshold']}` |"
+                )
+            lines.append("")
+        else:
+            lines.extend(
+                [
+                    (
+                        "| Block | Offline Net (ETH) | EVM Net (ETH) | Diff (ETH) | "
+                        "Drift (bps surge / EVM) | Within Bound |"
+                    ),
+                    "| ---: | ---: | ---: | ---: | ---: | --- |",
+                ]
             )
-        lines.append("")
+            for chk in parity["matched_checks"]:
+                evm_bps_txt = (
+                    "n/a"
+                    if chk["abs_diff_bps_of_evm_profit"] is None
+                    else f"{chk['abs_diff_bps_of_evm_profit']} bps"
+                )
+                lines.append(
+                    f"| `{chk['block_number']}` | `{_fmt_eth(chk['offline_net_profit_wei'])}` | "
+                    f"`{_fmt_eth(chk['evm_net_profit_wei'])}` | "
+                    f"`{_fmt_signed_eth(chk['net_profit_diff_wei'])}` | "
+                    f"`{chk['abs_diff_bps_of_surge']} bps / {evm_bps_txt}` | "
+                    f"`{chk['within_drift_threshold']}` |"
+                )
+            lines.append("")
 
     lines.extend(
         [
@@ -2003,6 +2500,7 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
 __all__ = [
     "BPS_DENOM",
     "DEFAULT_MAX_ANVIL_PARITY_DRIFT_BPS",
+    "DEFAULT_PARITY_SCOPE",
     "DISCLAIMER",
     "DRIFT_BPS_FORMULA",
     "GWEI",
@@ -2014,12 +2512,15 @@ __all__ = [
     "MONITOR_CAPTURE_MODE_MIXED",
     "MONITOR_CAPTURE_MODE_OFFLINE",
     "PARITY_DRIFT_BPS_FORMULA",
+    "PARITY_SCOPE_DUAL_2TX",
+    "PARITY_SCOPE_SELECTED_ROUTE",
     "PARITY_STATUS_EXCEEDED",
     "PARITY_STATUS_NOT_EVALUATED",
     "PARITY_STATUS_VERIFIED",
     "PERCENTILE_FORMULA",
     "SHADOW_MONITOR_SCHEMA",
     "VALID_MONITOR_CAPTURE_MODES",
+    "VALID_PARITY_SCOPES",
     "VALID_PARITY_STATUSES",
     "WAD",
     "WIN_RATE_BPS_FORMULA",
@@ -2033,4 +2534,5 @@ __all__ = [
     "seal_dual_deep_2tx_shadow_monitor_report",
     "strict_json_loads",
     "verify_dual_deep_2tx_shadow_monitor_report",
+    "verify_osaka_drill_for_parity_scope",
 ]
