@@ -49,6 +49,7 @@ from .test_server_radar_api import (
     _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
     _valid_reth_inflow_taxonomy,
+    _valid_reth_live_deposit_regime,
     _valid_reth_minipool_oracle,
     _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
@@ -6497,6 +6498,303 @@ for (const bad of badBundles) {
                 "w57Surge": w57_surge_bundle,
                 "w57Quiet": w57_quiet_bundle,
                 "w56Legacy": w56_legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave58_live_deposit_regime_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 58 30th card passes node --check, 0 innerHTML, pure-DOM renders & wipes stale DOM."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full Wave 58 bundle (29th + 30th calibrated dual-2tx 72 ETH live regime).
+    w58_full_report = _v2_report()
+    w58_full_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="live_activity_t2"
+    )
+    w58_full_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="dual_2tx_live_calibrated"
+    )
+    w58_full_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w58-full",
+        w58_full_report,
+        manifest_overrides={
+            "reth_saturn_joint_watch_sha256": w58_full_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+            "reth_live_deposit_regime_sha256": w58_full_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w58_full_dir) as client:
+        w58_full_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Ekubo single-tx live variant (16.336320 ETH).
+    w58_ekubo_report = _v2_report()
+    w58_ekubo_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="ekubo_single_live"
+    )
+    w58_ekubo_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w58-ekubo",
+        w58_ekubo_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w58_ekubo_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w58_ekubo_dir) as client:
+        w58_ekubo_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Zero DepositPool static tick-gas variant.
+    w58_zero_report = _v2_report()
+    w58_zero_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="zero_deposit_pool"
+    )
+    w58_zero_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w58-zero",
+        w58_zero_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w58_zero_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w58_zero_dir) as client:
+        w58_zero_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy Wave 57 bundle omitting 30th artifact.
+    w57_legacy_report = _v2_report()
+    w57_legacy_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="live_activity_t2"
+    )
+    w57_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w58-legacy-w57",
+        w57_legacy_report,
+        manifest_overrides={
+            "reth_saturn_joint_watch_sha256": w57_legacy_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w57_legacy_dir) as client:
+        w57_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Explicit unavailable sentinel section (available: false).
+    w58_unavail_report = _v2_report()
+    w58_unavail_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="live_activity_t2"
+    )
+    w58_unavail_report["reth_live_deposit_regime"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w58_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w58-unavail",
+        w58_unavail_report,
+        manifest_overrides={
+            "reth_saturn_joint_watch_sha256": w58_unavail_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w58_unavail_dir) as client:
+        w58_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w58Full, w58Ekubo, w58Zero, w57Legacy, w58Unavail} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w58Full['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w58Full;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w58Pattern = /Live DepositPool (?:Exact-Size )?Regime/;
+
+// 1. Valid Wave 58 dual_2tx_live_calibrated renders pure-DOM cards, details, and badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(stats, /Live DepositPool Regime \(Block \/ Balance \/ Actionability\)/);
+assert.match(stats, /RocketDepositPool 72\.000000 ETH/);
+assert.match(stats, /blk 26,747,144 @ 0\.200 Gwei/);
+assert.match(stats, /actionability=profitable_dual_deep_2tx/);
+assert.match(stats, /winner=dual_deep_sequential_2tx \(\+/);
+assert.match(stats, /Live DepositPool Regime \(Breakevens \/ 2-Tx Crossover \/ Floors\)/);
+assert.match(stats, /BE overall=.* \/ Ekubo=.* \/ wstETH=.* \/ 2-tx=.* Gwei/);
+assert.match(stats, /crossover=\d+\.\d{3} Gwei \(ref=(?:ekubo_direct_only|wsteth_two_hop_only)\)/);
+assert.match(stats, /min_2tx_ref=\d+\.\d{6} ETH/);
+assert.match(stats, /Live DepositPool Regime \(Tick-Gas \/ Frontier \/ Rust \/ Safety\)/);
+assert.match(stats, /tick_gas=ON \(3,305\/3,305 gas\/tick\)/);
+assert.match(stats, /125 µs/);
+assert.match(stats, /USD 0 · observation_only=true/);
+assert.match(detail, /Live DepositPool Exact-Size Regime \[shadow_only \/ non-direct-gate\]/);
+assert.match(gates, /Live DepositPool Regime \(Live Assessment \/ Actionability\)/);
+assert.match(gates, /profitable_dual_deep_2tx/);
+assert.match(gates, /Live DepositPool Regime \(Breakevens \/ Crossover \/ Tick-Gas\)/);
+
+// 2. Ekubo single-tx live 16.336320 ETH variant renders cleanly.
+bundle = w58Ekubo;
+await loadRadar();
+assert.match(text('reth-stats'), /RocketDepositPool 16\.336320 ETH/);
+assert.match(text('reth-stats'), /actionability=profitable_single_tx_ekubo/);
+assert.match(text('reth-stats'), /winner=ekubo_direct_only/);
+
+// 3. Zero DepositPool static tick-gas variant renders cleanly with n/a crossover.
+bundle = w58Zero;
+await loadRadar();
+assert.match(text('reth-stats'), /RocketDepositPool 0\.000000 ETH/);
+assert.match(text('reth-stats'), /actionability=zero_deposit_pool/);
+assert.match(text('reth-stats'), /tick_gas=OFF \(0\/0 gas\/tick\)/);
+assert.match(text('reth-stats'), /crossover=n\/a/);
+
+// 4. Legacy Wave 57 bundle omits 30th cleanly (no stale DOM), preserving 29th.
+bundle = w57Legacy;
+await loadRadar();
+assert.doesNotMatch(details(), w58Pattern);
+assert.match(
+  text('reth-stats'),
+  /Saturn-1 CL\+EL Joint Rolling Watch \(Tick \/ CL\+EL \/ Verdict\)/,
+);
+
+// 5. Unavailable 30th sentinel renders Not loaded gracefully without error.
+bundle = w58Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Live DepositPool Exact-Size Regime: Not loaded/);
+
+// 6. Fail-closed tamper & 503 matrix on 30th wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => {
+    m.schema = 'oasis.reth-live-deposit-regime.v99';
+  }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => { m.execution_eligible = true; }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => { m.observation_only = false; }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => {
+    m.live_actionability = 'profitable_single_tx_ekubo';
+  }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => {
+    const bumped = BigInt(m.dual_2tx_gain_vs_best_single_wei) + 1n;
+    m.dual_2tx_gain_vs_best_single_wei = bumped.toString();
+  }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => {
+    m.unprofitable_frontier_cell_count += 1;
+  }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => {
+    m.dynamic_tick_gas_enabled = false;
+  }),
+  mutateAllThree(w58Full, 'reth_live_deposit_regime', m => {
+    m.rust_eval_elapsed_us = 125.5;
+  }),
+  mutateOne(w58Full, 'summary', 'reth_live_deposit_regime', m => {
+    m.live_actionability = 'profitable_single_tx_ekubo';
+  }),
+  {...w58Full, [rethBurnPath]: 503},
+];
+for (const bad of badBundles) {
+  bundle = w58Full;
+  await loadRadar();
+  assert.match(text('reth-stats'), w58Pattern);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w58Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w58Full": w58_full_bundle,
+                "w58Ekubo": w58_ekubo_bundle,
+                "w58Zero": w58_zero_bundle,
+                "w57Legacy": w57_legacy_bundle,
+                "w58Unavail": w58_unavail_bundle,
             }
         ),
         capture_output=True,

@@ -53,9 +53,6 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from oasis_agent.fastpath.bridge import FastpathCallError, FastpathUnavailableError
-from oasis_agent.fastpath.reth_dual_deep_multiblock import (
-    verify_input_dual_deep_2tx_drill_report,
-)
 from oasis_agent.fastpath.reth_dual_deep_shadow import (
     CAPTURE_MODE_LIVE_MULTICALL3,
     DEFAULT_DEADLINE_OFFSET_S,
@@ -70,13 +67,18 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
 )
 from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     DEFAULT_MAX_ANVIL_PARITY_DRIFT_BPS,
+    DEFAULT_PARITY_SCOPE,
     MAX_ALLOWED_PARITY_DRIFT_BPS,
     MAX_SAMPLES,
+    PARITY_SCOPE_DUAL_2TX,
+    PARITY_SCOPE_SELECTED_ROUTE,
+    VALID_PARITY_SCOPES,
     StrictJsonError,
     aggregate_dual_deep_2tx_shadow_bundles,
     render_dual_deep_2tx_shadow_monitor_markdown,
     strict_json_loads,
     verify_dual_deep_2tx_shadow_monitor_report,
+    verify_osaka_drill_for_parity_scope,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_BRIBE_SHARE_BPS,
@@ -140,6 +142,10 @@ MAX_POLL_INTERVAL_S: Final[int] = 300
 MAX_POLLS_CAP: Final[int] = 128
 
 LIVE_OSAKA_ANVIL_MODES: Final[tuple[str, ...]] = ("auto", "docker", "host")
+PARITY_SCOPE_CHOICES: Final[tuple[str, ...]] = (
+    PARITY_SCOPE_DUAL_2TX,
+    PARITY_SCOPE_SELECTED_ROUTE,
+)
 DEFAULT_LIVE_OSAKA_ANVIL_MODE: Final[str] = "auto"
 DEFAULT_LIVE_OSAKA_DOCKER_IMAGE: Final[str] = DEFAULT_DOCKER_IMAGE
 DEFAULT_LIVE_OSAKA_BASE_FEES_GWEI: Final[str] = DEFAULT_BASE_FEES_GWEI_STR
@@ -721,6 +727,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--parity-scope",
+        choices=PARITY_SCOPE_CHOICES,
+        default=DEFAULT_PARITY_SCOPE,
+        help=(
+            "Osaka Anvil parity evaluation scope: 'dual_2tx' (default, Wave 54-57 bit-exact "
+            "dual-2tx check) or 'selected_route' (evaluates winner agreement plus offline-vs-EVM "
+            "parity on the selected 1-tx or 2-tx route)."
+        ),
+    )
+    parser.add_argument(
         "--verify-python-parity",
         action="store_true",
         default=False,
@@ -1055,8 +1071,9 @@ def _run_and_verify_live_osaka_drill(
     ledger_res: Path,
     input_resolved: set[Path],
     osaka_drill_runner: LiveOsakaDrillRunner | None,
+    parity_scope: str = DEFAULT_PARITY_SCOPE,
 ) -> tuple[Mapping[str, Any], str, Path]:
-    """Run, exclusively store, and fail-closed verify live Osaka Anvil 2-tx drill on head block."""
+    """Run, exclusively store, and fail-closed verify live Osaka Anvil drill on head block."""
     if latest_live_block in seen_drill_blocks:
         raise ValueError(
             f"duplicate fork_block_number ({latest_live_block}): "
@@ -1091,9 +1108,7 @@ def _run_and_verify_live_osaka_drill(
             f"live Osaka drill runner at block {latest_live_block} did not return a JSON object"
         )
 
-    if not verify_input_dual_deep_2tx_drill_report(
-        live_drill_raw, require_all_invariants_passed=True
-    ):
+    if not verify_osaka_drill_for_parity_scope(live_drill_raw, parity_scope=parity_scope):
         raise RuntimeError(
             f"live Osaka drill at block {latest_live_block} failed fail-closed verification "
             "or invariants"
@@ -1137,9 +1152,7 @@ def _run_and_verify_live_osaka_drill(
         disk_drill, live_drill_file_sha = _load_strict_regular_json(
             live_drill_json_path, "live Osaka drill JSON output"
         )
-        if not verify_input_dual_deep_2tx_drill_report(
-            disk_drill, require_all_invariants_passed=True
-        ):
+        if not verify_osaka_drill_for_parity_scope(disk_drill, parity_scope=parity_scope):
             raise RuntimeError(
                 f"on-disk live Osaka drill failed verification: {live_drill_json_path}"
             )
@@ -1207,6 +1220,11 @@ def _execute_cli_with_metadata(
     if not (0 <= args.max_anvil_parity_drift_bps <= MAX_ALLOWED_PARITY_DRIFT_BPS):
         raise ValueError(
             f"--max-anvil-parity-drift-bps must be in 0..{MAX_ALLOWED_PARITY_DRIFT_BPS}"
+        )
+    parity_scope = getattr(args, "parity_scope", DEFAULT_PARITY_SCOPE)
+    if type(parity_scope) is not str or parity_scope not in VALID_PARITY_SCOPES:
+        raise ValueError(
+            f"--parity-scope must be one of {sorted(VALID_PARITY_SCOPES)}, got {parity_scope!r}"
         )
     if not (0 <= args.poll_interval_s <= MAX_POLL_INTERVAL_S):
         raise ValueError(f"--poll-interval-s must be in 0..{MAX_POLL_INTERVAL_S}")
@@ -1358,14 +1376,14 @@ def _execute_cli_with_metadata(
             f"({ref_existing_surge} wei)"
         )
 
-    # Load & verify every optional retained Osaka 2-tx drill BEFORE any network call.
+    # Load & verify every optional retained Osaka drill BEFORE any network call.
     osaka_drills: list[Mapping[str, Any]] = []
     osaka_drill_fshas: list[str] = []
     seen_drill_blocks: set[int] = set()
     for idx, path in enumerate(existing_drill_paths):
         label = f"--existing-osaka-drill-json[{idx}]"
         doc, fsha = _load_strict_regular_json(path, label)
-        if not verify_input_dual_deep_2tx_drill_report(doc, require_all_invariants_passed=True):
+        if not verify_osaka_drill_for_parity_scope(doc, parity_scope=parity_scope):
             raise ValueError(f"{label} failed Osaka drill verification or invariants: {path}")
         drill_blk = int(doc["fork_provenance"]["fork_block_number"])
         drill_hash = str(doc["fork_provenance"]["fork_block_hash"])
@@ -1607,6 +1625,7 @@ def _execute_cli_with_metadata(
                     ledger_res=ledger_res,
                     input_resolved=input_resolved,
                     osaka_drill_runner=osaka_drill_runner,
+                    parity_scope=parity_scope,
                 )
             )
             seen_drill_blocks.add(latest_live_block)
@@ -1618,6 +1637,7 @@ def _execute_cli_with_metadata(
         all_bundles,
         osaka_drills=osaka_drills,
         max_anvil_parity_drift_bps=args.max_anvil_parity_drift_bps,
+        parity_scope=parity_scope,
         source_bundle_file_sha256s=all_bundle_fshas,
         source_osaka_drill_file_sha256s=osaka_drill_fshas if osaka_drills else None,
         head_query_requests_used=head_query_requests_used,
@@ -1707,49 +1727,50 @@ def main(
     lt = report["latency_telemetry"]
     si = report["safety_invariants"]
     parity = report["osaka_anvil_parity"]
-    print(
-        canonical_json(
-            {
-                "schema": report["schema"],
-                "output_json": str(args.output_json),
-                "output_md": None if args.output_md is None else str(args.output_md),
-                "monitor_capture_mode": report["provenance"]["monitor_capture_mode"],
-                "sample_count": ws["sample_count"],
-                "min_block_number": ws["min_block_number"],
-                "max_block_number": ws["max_block_number"],
-                "block_span": ws["block_span"],
-                "total_capture_requests_used": ws["total_capture_requests_used"],
-                "dual_2tx_selected_count": ws["dual_2tx_selected_count"],
-                "dual_2tx_win_rate_bps": ws["dual_2tx_win_rate_bps"],
-                "net_profit_drift_bps": dm["net_profit_wei"]["drift_bps"],
-                "ekubo_share_drift_bps": dm["ekubo_share_bps"]["drift_bps"],
-                "exchange_rate_regime_count": dm["exchange_rate_wad"]["regime_count"],
-                "hotpath_only_sample_count": lt["hotpath_only_samples"]["sample_count"],
-                "hotpath_total_compute_p50_us": (
-                    None
-                    if lt["hotpath_only_samples"]["total_compute_us"] is None
-                    else lt["hotpath_only_samples"]["total_compute_us"]["p50"]
-                ),
-                "all_safety_invariants_passed": si["all_safety_invariants_passed"],
-                "osaka_parity_status": parity["parity_status"],
-                "osaka_matched_blocks": parity["matched_block_count"],
-                "live_osaka_verified_block": live_osaka_verified_block,
-                "live_osaka_drill_json": (
-                    None if live_osaka_drill_json_path is None else str(live_osaka_drill_json_path)
-                ),
-                "report_sha256": report["report_sha256"],
-                "shadow_only": report["shadow_only"],
-                "unsigned_only": report["unsigned_only"],
-                "raw_signed_tx_present": report["raw_signed_tx_present"],
-                "broadcast_attempted": report["broadcast_attempted"],
-                "rpc_cost_usd_micros": report["rpc_cost_usd_micros"],
-                "execution_eligible": report["execution_eligible"],
-                "release_permitted": report["release_permitted"],
-                "promotion_evaluated": report["promotion_evaluated"],
-                "counts_toward_direct_5bps_gate": report["counts_toward_direct_5bps_gate"],
-            }
-        ).decode("utf-8")
-    )
+    stdout_payload: dict[str, Any] = {
+        "schema": report["schema"],
+        "output_json": str(args.output_json),
+        "output_md": None if args.output_md is None else str(args.output_md),
+        "monitor_capture_mode": report["provenance"]["monitor_capture_mode"],
+        "sample_count": ws["sample_count"],
+        "min_block_number": ws["min_block_number"],
+        "max_block_number": ws["max_block_number"],
+        "block_span": ws["block_span"],
+        "total_capture_requests_used": ws["total_capture_requests_used"],
+        "dual_2tx_selected_count": ws["dual_2tx_selected_count"],
+        "dual_2tx_win_rate_bps": ws["dual_2tx_win_rate_bps"],
+        "net_profit_drift_bps": dm["net_profit_wei"]["drift_bps"],
+        "ekubo_share_drift_bps": dm["ekubo_share_bps"]["drift_bps"],
+        "exchange_rate_regime_count": dm["exchange_rate_wad"]["regime_count"],
+        "hotpath_only_sample_count": lt["hotpath_only_samples"]["sample_count"],
+        "hotpath_total_compute_p50_us": (
+            None
+            if lt["hotpath_only_samples"]["total_compute_us"] is None
+            else lt["hotpath_only_samples"]["total_compute_us"]["p50"]
+        ),
+        "all_safety_invariants_passed": si["all_safety_invariants_passed"],
+        "osaka_parity_status": parity["parity_status"],
+        "osaka_matched_blocks": parity["matched_block_count"],
+        "live_osaka_verified_block": live_osaka_verified_block,
+        "live_osaka_drill_json": (
+            None if live_osaka_drill_json_path is None else str(live_osaka_drill_json_path)
+        ),
+        "report_sha256": report["report_sha256"],
+        "shadow_only": report["shadow_only"],
+        "unsigned_only": report["unsigned_only"],
+        "raw_signed_tx_present": report["raw_signed_tx_present"],
+        "broadcast_attempted": report["broadcast_attempted"],
+        "rpc_cost_usd_micros": report["rpc_cost_usd_micros"],
+        "execution_eligible": report["execution_eligible"],
+        "release_permitted": report["release_permitted"],
+        "promotion_evaluated": report["promotion_evaluated"],
+        "counts_toward_direct_5bps_gate": report["counts_toward_direct_5bps_gate"],
+    }
+    if parity.get("parity_scope") == PARITY_SCOPE_SELECTED_ROUTE:
+        stdout_payload["osaka_parity_scope"] = PARITY_SCOPE_SELECTED_ROUTE
+        stdout_payload["osaka_all_matched_winner_agreed"] = parity["all_matched_winner_agreed"]
+        stdout_payload["osaka_winner_agreement_count"] = parity["winner_agreement_count"]
+    print(canonical_json(stdout_payload).decode("utf-8"))
     return 0
 
 
@@ -1768,6 +1789,7 @@ __all__ = [
     "MAX_POLL_INTERVAL_S",
     "MIN_LIVE_OSAKA_TIMEOUT_S",
     "MIN_MONITOR_MAX_REQUESTS",
+    "PARITY_SCOPE_CHOICES",
     "TOTAL_CALLS_PER_BLOCK",
     "WSTETH_POOLS_CALLS_PER_BLOCK",
     "LiveMonitorFault",

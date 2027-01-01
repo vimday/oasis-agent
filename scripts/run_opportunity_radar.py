@@ -132,6 +132,12 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     verify_dual_deep_whale_report,
 )
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    REPORT_SCHEMA as _LIVE_DEPOSIT_REGIME_SCHEMA,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    verify_live_deposit_regime_report,
+)
 from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     EL_BALANCE_WATCH_SCHEMA as _SATURN_EL_BALANCE_WATCH_SCHEMA,
 )
@@ -11715,6 +11721,114 @@ def _ingest_reth_saturn_joint_watch(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_live_deposit_regime(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth live deposit regime"
+    )
+    _require_nested_non_authority(doc, "reth live deposit regime", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth live deposit regime")
+    label = "reth_live_deposit_regime"
+    if doc.get("schema") != _LIVE_DEPOSIT_REGIME_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_LIVE_DEPOSIT_REGIME_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_live_deposit_regime_report(doc):
+        raise ValueError(f"{label} failed fail-closed live deposit regime verification")
+
+    prov = doc["provenance"]
+    blk = doc["block_binding"]
+    params = doc["parameters"]
+    gas = doc["gas_model"]
+    assess = doc["live_deposit_pool_assessment"]
+    summary = doc["summary"]
+    tel = doc["telemetry"]
+
+    return {
+        "available": True,
+        "schema": _LIVE_DEPOSIT_REGIME_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "capture_mode": str(prov["capture_mode"]),
+        "compute_backend": str(prov["compute_backend"]),
+        "python_parity_verified": bool(prov["python_parity_verified"]),
+        "deposit_pool_source": str(prov["deposit_pool_source"]),
+        "deposit_pool_address": str(prov["deposit_pool_address"]),
+        "capture_requests_used": int(prov["capture_requests_used"]),
+        "rpc_cost_usd_micros": 0,
+        "block_number": int(blk["block_number"]),
+        "block_hash": str(blk["block_hash"]),
+        "block_timestamp": (
+            None if blk["block_timestamp"] is None else int(blk["block_timestamp"])
+        ),
+        "effective_base_fee_wei": str(blk["effective_base_fee_wei"]),
+        "pinned_base_fee_wei": (
+            None if blk["pinned_base_fee_wei"] is None else str(blk["pinned_base_fee_wei"])
+        ),
+        "exchange_rate_wad": str(blk["exchange_rate_wad"]),
+        "same_block_verified": bool(blk["same_block_verified"]),
+        "dynamic_tick_gas_enabled": bool(params["dynamic_tick_gas_enabled"]),
+        "ekubo_per_crossed_tick_gas": int(gas["ekubo_per_crossed_tick_gas"]),
+        "wsteth_per_crossed_tick_gas": int(gas["wsteth_per_crossed_tick_gas"]),
+        "ekubo_0d_gas": int(gas["ekubo_0d_gas"]),
+        "wsteth_two_hop_0d_gas": int(gas["wsteth_two_hop_0d_gas"]),
+        "sequential_2tx_gas": int(gas["sequential_2tx_gas"]),
+        "live_deposit_pool_wei": str(assess["live_deposit_pool_wei"]),
+        "max_burnable_reth_wei": str(assess["max_burnable_reth_wei"]),
+        "live_actionability": str(assess["live_actionability"]),
+        "live_winner": str(assess["live_winner"]),
+        "live_net_profit_wei": str(assess["live_net_profit_wei"]),
+        "best_single_tx_route": str(assess["best_single_tx_route"]),
+        "best_single_tx_net_profit_wei": str(assess["best_single_tx_net_profit_wei"]),
+        "dual_2tx_net_profit_wei": str(assess["dual_2tx_net_profit_wei"]),
+        "dual_2tx_gain_vs_best_single_wei": str(assess["dual_2tx_gain_vs_best_single_wei"]),
+        "ekubo_breakeven_base_fee_wei": str(assess["ekubo_breakeven_base_fee_wei"]),
+        "wsteth_breakeven_base_fee_wei": str(assess["wsteth_breakeven_base_fee_wei"]),
+        "dual_2tx_breakeven_base_fee_wei": str(assess["dual_2tx_breakeven_base_fee_wei"]),
+        "breakeven_base_fee_wei": str(assess["breakeven_base_fee_wei"]),
+        "crossover_reference_single_route": (
+            None
+            if assess["crossover_reference_single_route"] is None
+            else str(assess["crossover_reference_single_route"])
+        ),
+        "dual_vs_single_crossover_base_fee_wei": (
+            None
+            if assess["dual_vs_single_crossover_base_fee_wei"] is None
+            else str(assess["dual_vs_single_crossover_base_fee_wei"])
+        ),
+        "smallest_profitable_reference_deposit_wei": (
+            None
+            if assess["smallest_profitable_reference_deposit_wei"] is None
+            else str(assess["smallest_profitable_reference_deposit_wei"])
+        ),
+        "smallest_dual_2tx_winning_reference_deposit_wei": (
+            None
+            if assess["smallest_dual_2tx_winning_reference_deposit_wei"] is None
+            else str(assess["smallest_dual_2tx_winning_reference_deposit_wei"])
+        ),
+        "deposit_size_count": int(summary["deposit_size_count"]),
+        "reference_deposit_count": int(summary["reference_deposit_count"]),
+        "base_fee_count": int(summary["base_fee_count"]),
+        "frontier_cell_count": int(summary["frontier_cell_count"]),
+        "dual_2tx_winning_frontier_cell_count": int(
+            summary["dual_2tx_winning_frontier_cell_count"]
+        ),
+        "ekubo_winning_frontier_cell_count": int(summary["ekubo_winning_frontier_cell_count"]),
+        "wsteth_winning_frontier_cell_count": int(summary["wsteth_winning_frontier_cell_count"]),
+        "unprofitable_frontier_cell_count": int(summary["unprofitable_frontier_cell_count"]),
+        "rust_eval_elapsed_us": int(tel["rust_eval_elapsed_us"]),
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -11758,6 +11872,7 @@ def run_radar(
     reth_saturn_unlock_watcher_json: Path | None = None,
     reth_saturn_el_balance_watch_json: Path | None = None,
     reth_saturn_joint_watch_json: Path | None = None,
+    reth_live_deposit_regime_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -11909,6 +12024,11 @@ def run_radar(
         if reth_saturn_joint_watch_json is not None
         else None
     )
+    reth_live_deposit_regime_report = (
+        _ingest_reth_live_deposit_regime(reth_live_deposit_regime_json)
+        if reth_live_deposit_regime_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -12011,6 +12131,8 @@ def run_radar(
         report["reth_saturn_el_balance_watch"] = reth_saturn_el_balance_watch_report
     if reth_saturn_joint_watch_report is not None:
         report["reth_saturn_joint_watch"] = reth_saturn_joint_watch_report
+    if reth_live_deposit_regime_report is not None:
+        report["reth_live_deposit_regime"] = reth_live_deposit_regime_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -12109,6 +12231,10 @@ def run_radar(
         ]
     if reth_saturn_joint_watch_report is not None:
         manifest["reth_saturn_joint_watch_sha256"] = reth_saturn_joint_watch_report["report_sha256"]
+    if reth_live_deposit_regime_report is not None:
+        manifest["reth_live_deposit_regime_sha256"] = reth_live_deposit_regime_report[
+            "report_sha256"
+        ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -12393,6 +12519,16 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-saturn-joint-watch.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-live-deposit-regime-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only Rocket Pool Live DepositPool exact-size regime & "
+            "breakeven base-fee frontier report JSON "
+            "(oasis.reth-live-deposit-regime.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -12438,6 +12574,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_unlock_watcher_json=args.reth_saturn_unlock_watcher_json,
             reth_saturn_el_balance_watch_json=args.reth_saturn_el_balance_watch_json,
             reth_saturn_joint_watch_json=args.reth_saturn_joint_watch_json,
+            reth_live_deposit_regime_json=args.reth_live_deposit_regime_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
