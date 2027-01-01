@@ -23,6 +23,9 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     ETHEREUM_MAINNET_CHAIN_ID,
 )
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    verify_input_dual_deep_2tx_drill_report,
+)
 from oasis_agent.fastpath.reth_wsteth_hop import ERC20_TRANSFER_TOPIC0
 from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
 from scripts import run_reth_dual_deep_2tx_osaka_drill as drill_mod
@@ -1300,3 +1303,134 @@ def test_cli_main_writes_verified_json_and_markdown_and_refuses_overwrite(
         STRATEGY_WSTETH_TWO_HOP_1TX,
         STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
     }
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 61: Zero Min-Leg Floor & Forwarded Shadow-Parity Parameter Alignment
+# ---------------------------------------------------------------------------
+
+
+def test_min_dual_leg_zero_and_shadow_parity_params_validation_and_e2e() -> None:
+    """Drill accepts min_dual_leg_reth_wei=0 (effective 1 wei), grid<=100, slippage & tick-gas."""
+    # 1. Standalone CLI default remains 0.1 rETH, while explicit 0 & parity flags parse cleanly.
+    parser = build_arg_parser()
+    defaults = parser.parse_args(["--out", "reports/default.json"])
+    assert defaults.min_dual_leg_reth_wei == DEFAULT_MIN_DUAL_LEG_RETH_WEI == 10**17
+    assert defaults.slippage_bps == 0
+    assert defaults.ekubo_per_crossed_tick_gas == 0
+    assert defaults.wsteth_per_crossed_tick_gas == 0
+
+    custom_zero = parser.parse_args(
+        [
+            "--min-dual-leg-reth-wei",
+            "0",
+            "--sizing-grid-steps",
+            "80",
+            "--slippage-bps",
+            "25",
+            "--ekubo-per-crossed-tick-gas",
+            "3305",
+            "--wsteth-per-crossed-tick-gas",
+            "3305",
+            "--out",
+            "reports/zero_floor.json",
+        ]
+    )
+    assert custom_zero.min_dual_leg_reth_wei == 0
+    assert custom_zero.sizing_grid_steps == 80
+    assert custom_zero.slippage_bps == 25
+    assert custom_zero.ekubo_per_crossed_tick_gas == 3_305
+    assert custom_zero.wsteth_per_crossed_tick_gas == 3_305
+
+    # 2. Parameter validation accepts 0 floor, grid 4..100, slippage 0..500, tick gas >= 0.
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_759_050,
+        "surge_deposits_eth": "16,24,28",
+        "base_fees_gwei": "0.05,0.2",
+        "bribe_wei": 100_000_000_000_000,
+        "bribe_share_bps": 9_000,
+        "execution_base_fee_wei": 200_000_000,
+        "sizing_grid_steps": 80,
+        "min_dual_leg_reth_wei": 0,
+        "slippage_bps": 25,
+        "ekubo_per_crossed_tick_gas": 3_305,
+        "wsteth_per_crossed_tick_gas": 3_305,
+    }
+    validated = validate_dual_deep_2tx_params(**base_kwargs)
+    assert validated["min_dual_leg_reth_wei"] == 0
+    assert validated["sizing_grid_steps"] == 80
+    assert validated["slippage_bps"] == 25
+    assert validated["ekubo_per_crossed_tick_gas"] == 3_305
+    assert validated["wsteth_per_crossed_tick_gas"] == 3_305
+
+    with pytest.raises(ValueError, match="min_dual_leg_reth_wei"):
+        validate_dual_deep_2tx_params(**{**base_kwargs, "min_dual_leg_reth_wei": -1})
+    with pytest.raises(ValueError, match="slippage_bps"):
+        validate_dual_deep_2tx_params(**{**base_kwargs, "slippage_bps": 501})
+    with pytest.raises(ValueError, match="sizing_grid_steps"):
+        validate_dual_deep_2tx_params(**{**base_kwargs, "sizing_grid_steps": 101})
+    with pytest.raises(TypeError, match="strict int"):
+        validate_dual_deep_2tx_params(**{**base_kwargs, "ekubo_per_crossed_tick_gas": True})
+
+    # 3. Optimizer with min_leg_reth_wei=0 allows sub-0.1 rETH leg without failing on 1-wei dust.
+    def _dust_sensitive_ek(q: int) -> AtomicVenueQuote:
+        redeemed = (q * _EXCHANGE_RATE_WAD) // WAD
+        spread = 0 if q < 10**12 else (q * 250) // 10_000 - (q * q * 5) // (10_000 * WAD)
+        return AtomicVenueQuote(
+            feasible=True,
+            positive_spread=spread > 0,
+            reth_out_wei=q,
+            eth_in_wei=redeemed - spread,
+            eth_redeemed_wei=redeemed,
+            gross_spread_wei=spread,
+        )
+
+    def _dust_sensitive_ws(q: int) -> AtomicVenueQuote:
+        redeemed = (q * _EXCHANGE_RATE_WAD) // WAD
+        spread = 0 if q < 10**12 else (q * 200) // 10_000 - (q * q * 4) // (10_000 * WAD)
+        return AtomicVenueQuote(
+            feasible=True,
+            positive_spread=spread > 0,
+            reth_out_wei=q,
+            eth_in_wei=redeemed - spread,
+            eth_redeemed_wei=redeemed,
+            gross_spread_wei=spread,
+        )
+
+    plan_zero_floor = optimize_dual_deep_split_exact_out(
+        quote_ekubo=_dust_sensitive_ek,
+        quote_twohop=_dust_sensitive_ws,
+        max_reth_wei=2 * 10**17,  # 0.2 rETH total -> 0.1 rETH floor leaves only 1 split point
+        min_leg_reth_wei=0,
+        grid_steps=10,
+        ekubo_single_best=_dust_sensitive_ek(2 * 10**17),
+        twohop_single_best=_dust_sensitive_ws(2 * 10**17),
+    )
+    assert plan_zero_floor.feasible is True
+    assert plan_zero_floor.q_ek_split_wei >= 1
+    assert plan_zero_floor.q_ws_split_wei >= 1
+    assert plan_zero_floor.q_ek_split_wei + plan_zero_floor.q_ws_split_wei <= 2 * 10**17
+
+    # 4. E2E mocked Osaka fork with min_dual_leg_reth_wei=0 + 16,24,28 ETH crossover passes BOTH
+    #    drill verifier AND multiblock/monitor input verifier ("1" effective floor, NOT 0.1 rETH).
+    provider = _FakeDualDeep2txOsakaProvider(ekubo_enabled=True, twohop_enabled=True)
+    w3 = _make_mock_w3(provider)
+    report_zero = run_dual_deep_2tx_osaka_drill_on_w3(
+        w3,
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        artifacts_dir=_ARTIFACTS_DIR,
+        surge_deposits_eth="16,24,28",
+        sizing_grid_steps=12,
+        min_dual_leg_reth_wei=0,
+        slippage_bps=25,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+    )
+    assert report_zero["fork_provenance"]["min_dual_leg_reth_wei"] == "1"
+    assert report_zero["fork_provenance"]["sizing_grid_steps"] == 12
+    assert verify_dual_deep_2tx_osaka_drill_report(report_zero) is True
+    assert verify_input_dual_deep_2tx_drill_report(report_zero) is True

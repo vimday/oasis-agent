@@ -63,6 +63,7 @@ PbsExecutorMode = Literal[
     "atomic_split_univ4_univ3",
     "atomic_tri_split",
     "atomic_wsteth_two_hop",
+    "dual_deep_sequential_2tx",
 ]
 
 ALLOWED_SIMULATION_METHODS: Final[frozenset[str]] = frozenset({"eth_callBundle", "mev_simBundle"})
@@ -75,6 +76,7 @@ ALLOWED_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
         "atomic_split_univ4_univ3",
         "atomic_tri_split",
         "atomic_wsteth_two_hop",
+        "dual_deep_sequential_2tx",
     }
 )
 ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
@@ -85,6 +87,7 @@ ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
         "atomic_split_univ4_univ3",
         "atomic_tri_split",
         "atomic_wsteth_two_hop",
+        "dual_deep_sequential_2tx",
     }
 )
 # Nested Ekubo.lock() -> UniV4.unlock() -> single rETH.burn() split executor mode.
@@ -95,6 +98,27 @@ SPLIT_UNIV4_UNIV3_EXECUTOR_MODE: Final[str] = "atomic_split_univ4_univ3"
 TRI_SPLIT_EXECUTOR_MODE: Final[str] = "atomic_tri_split"
 # Nested Ekubo.lock() -> UniV4.unlock() ETH -> wstETH -> rETH two-hop burn executor mode.
 WSTETH_TWO_HOP_EXECUTOR_MODE: Final[str] = "atomic_wsteth_two_hop"
+# Sequential non-splitting 2-tx bundle (tx0 Ekubo Direct 100B + tx1 wstETH Two-Hop 164B).
+DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE: Final[str] = "dual_deep_sequential_2tx"
+
+# Non-splitting 2-tx sequential PBS bundle spec schema and primary-source invariants
+# (BuilderNet v1.3+ / Titan / Beaverbuild: revertingTxHashes=[] AND droppingTxHashes=[]).
+UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA: Final[str] = "oasis.pbs-unsigned-sequential-2tx-spec.v1"
+SEQUENTIAL_2TX_TX_ORDER: Final[tuple[str, str]] = ("ekubo_direct", "wsteth_two_hop")
+SEQUENTIAL_2TX_NONCE_OFFSETS: Final[tuple[int, int]] = (0, 1)
+DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS: Final[tuple[str, ...]] = (
+    "buildernet",
+    "titan",
+    "beaverbuild",
+    "flashbots",
+)
+REFUND_ALIGNMENT_FINAL_TX: Final[str] = (
+    "final_tx_bribe_aligned_with_titan_refund_index_and_beaverbuild_default_final_tx"
+)
+REFUND_ALIGNMENT_ZERO_BRIBE: Final[str] = "zero_bribe_bundle_no_coinbase_payment"
+REFUND_ALIGNMENT_SOLVENT_SPLIT: Final[str] = (
+    "solvent_split_bribe_requires_explicit_refund_index_and_refund_tx_hashes_both_txs"
+)
 
 # Pure-integer Solidity bounds & canonical ABI signature for `executeAtomicBurnWstethTwoHop`.
 WSTETH_TWO_HOP_MAX_MINIPOOLS: Final[int] = 8
@@ -243,6 +267,7 @@ ALLOWED_PROBE_METHODS: Final[frozenset[str]] = frozenset({"HEAD", "eth_chainId"}
 _BUILDER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _RAW_TX_HEX_RE: Final[re.Pattern[str]] = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
 _HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
+_SHA256_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _PROBE_USER_AGENT: Final[str] = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
@@ -452,6 +477,11 @@ DEFAULT_PBS_BUILDER_CATALOG: Final[tuple[PbsBuilderEndpoint, ...]] = (
         rpc_url="https://relay.flashbots.net",
         protocol="mev_simBundle",
     ),
+    PbsBuilderEndpoint(
+        name="buildernet",
+        rpc_url="https://rpc.buildernet.org",
+        protocol="mev_simBundle",
+    ),
 )
 
 DEFAULT_PBS_BUILDERS_BY_NAME: Final[Mapping[str, PbsBuilderEndpoint]] = MappingProxyType(
@@ -569,6 +599,652 @@ class PbsBundleEnvelope:
         if release_permitted is not False:
             raise ValueError("release_permitted must be False")
         _validate_executor_mode(self.executor_mode, "executor_mode")
+
+
+def _validate_sha256_lower(value: object, name: str) -> str:
+    if type(value) is not str or _SHA256_LOWER_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} must be a 64-character lowercase hex SHA-256 digest")
+    return value
+
+
+def _contains_float(value: object) -> bool:
+    if type(value) is float:
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_float(k) or _contains_float(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_float(item) for item in value)
+    return False
+
+
+def _refund_alignment_note(tx1_bribe_wei: int, tx2_bribe_wei: int) -> str:
+    if tx1_bribe_wei == 0 and tx2_bribe_wei > 0:
+        return REFUND_ALIGNMENT_FINAL_TX
+    if tx1_bribe_wei == 0 and tx2_bribe_wei == 0:
+        return REFUND_ALIGNMENT_ZERO_BRIBE
+    return REFUND_ALIGNMENT_SOLVENT_SPLIT
+
+
+def _build_unsigned_sequential_2tx_eth_call_preview(
+    *,
+    state_block_number: int,
+    target_block_number: int,
+    timestamp: int,
+    tx1_calldata_sha256: str,
+    tx2_calldata_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "method": "eth_callBundle",
+        "tx_placeholders": [
+            f"unsigned_tx0:{tx1_calldata_sha256}",
+            f"unsigned_tx1:{tx2_calldata_sha256}",
+        ],
+        "blockNumber": hex(target_block_number),
+        "stateBlockNumber": hex(state_block_number),
+        "timestamp": timestamp,
+        "revertingTxHashes": [],
+        "droppingTxHashes": [],
+    }
+
+
+def _build_unsigned_sequential_2tx_mev_sim_preview(
+    *,
+    target_block_number: int,
+    tx1_calldata_sha256: str,
+    tx2_calldata_sha256: str,
+    builder_targets: Sequence[str],
+) -> dict[str, Any]:
+    return {
+        "method": "mev_simBundle",
+        "version": "v0.1",
+        "inclusion": {
+            "block": hex(target_block_number),
+            "maxBlock": hex(target_block_number),
+        },
+        "body": [
+            {
+                "tx_placeholder": f"unsigned_tx0:{tx1_calldata_sha256}",
+                "canRevert": False,
+            },
+            {
+                "tx_placeholder": f"unsigned_tx1:{tx2_calldata_sha256}",
+                "canRevert": False,
+            },
+        ],
+        "privacy": {
+            "hints": [],
+            "builders": list(builder_targets),
+        },
+    }
+
+
+_UNSIGNED_SEQ_2TX_SPEC_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "chain_id",
+        "executor_mode",
+        "tx_count",
+        "tx_order",
+        "nonce_offsets",
+        "state_block_number",
+        "target_block_number",
+        "timestamp",
+        "tx1_calldata_sha256",
+        "tx2_calldata_sha256",
+        "reverting_tx_hashes",
+        "dropping_tx_hashes",
+        "can_revert_flags",
+        "allow_partial_inclusion",
+        "strict_sequential_nonce_order",
+        "tx1_bribe_wei",
+        "tx2_bribe_wei",
+        "combined_bribe_wei",
+        "final_tx_bribe_share_bps",
+        "bribe_concentrated_on_final_tx",
+        "builder_refund_alignment_note",
+        "builder_targets",
+        "eth_call_bundle_preview",
+        "mev_sim_bundle_preview",
+        "shadow_only",
+        "unsigned_only",
+        "raw_signed_tx_present",
+        "broadcast_attempted",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+        "spec_sha256",
+    }
+)
+_UNSIGNED_SEQ_2TX_ETH_CALL_PREVIEW_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "method",
+        "tx_placeholders",
+        "blockNumber",
+        "stateBlockNumber",
+        "timestamp",
+        "revertingTxHashes",
+        "droppingTxHashes",
+    }
+)
+_UNSIGNED_SEQ_2TX_MEV_SIM_PREVIEW_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "method",
+        "version",
+        "inclusion",
+        "body",
+        "privacy",
+    }
+)
+_UNSIGNED_SEQ_2TX_MEV_SIM_INCLUSION_KEYS: Final[frozenset[str]] = frozenset({"block", "maxBlock"})
+_UNSIGNED_SEQ_2TX_MEV_SIM_BODY_ITEM_KEYS: Final[frozenset[str]] = frozenset(
+    {"tx_placeholder", "canRevert"}
+)
+_UNSIGNED_SEQ_2TX_MEV_SIM_PRIVACY_KEYS: Final[frozenset[str]] = frozenset({"hints", "builders"})
+
+
+@dataclass(frozen=True, slots=True)
+class UnsignedSequential2TxPbsBundleSpec:
+    """Unsigned, non-splitting 2-tx sequential PBS bundle specification.
+
+    Explicitly separate from signed ``PbsBundleEnvelope`` so signed raw-tx validators
+    and payload builders NEVER accept unsigned specs. Enforces BuilderNet v1.3+ / Titan /
+    Beaverbuild non-splitting invariants (both ``revertingTxHashes == []`` and
+    ``droppingTxHashes == []``, ``canRevert == [False, False]``,
+    ``allow_partial_inclusion == False``, ``strict_sequential_nonce_order == True``).
+    """
+
+    state_block_number: int
+    target_block_number: int
+    timestamp: int
+    tx1_calldata_sha256: str
+    tx2_calldata_sha256: str
+    tx1_bribe_wei: int
+    tx2_bribe_wei: int
+    combined_bribe_wei: int
+    final_tx_bribe_share_bps: int
+    bribe_concentrated_on_final_tx: bool
+    builder_refund_alignment_note: str
+    builder_targets: tuple[str, ...] = DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS
+    chain_id: int = ETHEREUM_MAINNET_CHAIN_ID
+    schema: str = UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA
+    executor_mode: str = DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE
+    tx_count: int = 2
+    tx_order: tuple[str, str] = SEQUENTIAL_2TX_TX_ORDER
+    nonce_offsets: tuple[int, int] = SEQUENTIAL_2TX_NONCE_OFFSETS
+    reverting_tx_hashes: tuple[str, ...] = ()
+    dropping_tx_hashes: tuple[str, ...] = ()
+    can_revert_flags: tuple[bool, bool] = (False, False)
+    allow_partial_inclusion: bool = False
+    strict_sequential_nonce_order: bool = True
+    shadow_only: bool = True
+    unsigned_only: bool = True
+    raw_signed_tx_present: bool = False
+    broadcast_attempted: bool = False
+    execution_eligible: bool = False
+    release_permitted: bool = False
+    promotion_evaluated: bool = False
+    counts_toward_direct_5bps_gate: bool = False
+    spec_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if type(self.schema) is not str or self.schema != UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA:
+            raise ValueError(
+                f"schema must be {UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA!r}, got {self.schema!r}"
+            )
+        chain_id = _check_strict_int(self.chain_id, "chain_id", positive=True)
+        if chain_id != ETHEREUM_MAINNET_CHAIN_ID:
+            raise ValueError(
+                f"chain_id must be {ETHEREUM_MAINNET_CHAIN_ID} (Ethereum mainnet), got {chain_id}"
+            )
+        if (
+            type(self.executor_mode) is not str
+            or self.executor_mode != DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE
+        ):
+            raise ValueError(
+                f"executor_mode must be {DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE!r}, "
+                f"got {self.executor_mode!r}"
+            )
+        tx_count = _check_strict_int(self.tx_count, "tx_count", positive=True)
+        if tx_count != 2:
+            raise ValueError(f"tx_count must be 2, got {tx_count}")
+        if type(self.tx_order) is not tuple or self.tx_order != SEQUENTIAL_2TX_TX_ORDER:
+            raise ValueError(f"tx_order must be {SEQUENTIAL_2TX_TX_ORDER!r}, got {self.tx_order!r}")
+        if (
+            type(self.nonce_offsets) is not tuple
+            or len(self.nonce_offsets) != 2
+            or type(self.nonce_offsets[0]) is not int
+            or type(self.nonce_offsets[1]) is not int
+            or self.nonce_offsets != SEQUENTIAL_2TX_NONCE_OFFSETS
+        ):
+            raise ValueError(
+                f"nonce_offsets must be {SEQUENTIAL_2TX_NONCE_OFFSETS!r}, "
+                f"got {self.nonce_offsets!r}"
+            )
+
+        state_blk = _check_strict_int(self.state_block_number, "state_block_number", positive=True)
+        target_blk = _check_strict_int(
+            self.target_block_number, "target_block_number", positive=True
+        )
+        if target_blk != state_blk + 1:
+            raise ValueError(
+                f"target_block_number ({target_blk}) must equal state_block_number + 1 "
+                f"({state_blk + 1})"
+            )
+        _check_strict_int(self.timestamp, "timestamp", positive=True)
+        _validate_sha256_lower(self.tx1_calldata_sha256, "tx1_calldata_sha256")
+        _validate_sha256_lower(self.tx2_calldata_sha256, "tx2_calldata_sha256")
+
+        if type(self.reverting_tx_hashes) is not tuple or len(self.reverting_tx_hashes) != 0:
+            raise ValueError(
+                "reverting_tx_hashes must be empty () (Titan/Beaverbuild non-splitting invariant)"
+            )
+        if type(self.dropping_tx_hashes) is not tuple or len(self.dropping_tx_hashes) != 0:
+            raise ValueError(
+                "dropping_tx_hashes must be empty () (BuilderNet/Titan non-splitting invariant)"
+            )
+        if (
+            type(self.can_revert_flags) is not tuple
+            or len(self.can_revert_flags) != 2
+            or self.can_revert_flags[0] is not False
+            or self.can_revert_flags[1] is not False
+        ):
+            raise ValueError("can_revert_flags must be (False, False)")
+        if _check_strict_bool(self.allow_partial_inclusion, "allow_partial_inclusion") is not False:
+            raise ValueError("allow_partial_inclusion must be False")
+        if (
+            _check_strict_bool(self.strict_sequential_nonce_order, "strict_sequential_nonce_order")
+            is not True
+        ):
+            raise ValueError("strict_sequential_nonce_order must be True")
+
+        tx1_bribe = _check_strict_int(self.tx1_bribe_wei, "tx1_bribe_wei", non_negative=True)
+        tx2_bribe = _check_strict_int(self.tx2_bribe_wei, "tx2_bribe_wei", non_negative=True)
+        combined = _check_strict_int(
+            self.combined_bribe_wei, "combined_bribe_wei", non_negative=True
+        )
+        if combined != tx1_bribe + tx2_bribe:
+            raise ValueError(
+                f"combined_bribe_wei ({combined}) must equal tx1_bribe_wei + tx2_bribe_wei "
+                f"({tx1_bribe + tx2_bribe})"
+            )
+        expected_share = (tx2_bribe * BPS_SCALE) // combined if combined > 0 else 0
+        share_bps = _check_strict_int(
+            self.final_tx_bribe_share_bps, "final_tx_bribe_share_bps", non_negative=True
+        )
+        if share_bps != expected_share:
+            raise ValueError(f"final_tx_bribe_share_bps ({share_bps}) must equal {expected_share}")
+        concentrated = _check_strict_bool(
+            self.bribe_concentrated_on_final_tx, "bribe_concentrated_on_final_tx"
+        )
+        expected_concentrated = tx1_bribe == 0 and tx2_bribe > 0
+        if concentrated is not expected_concentrated:
+            raise ValueError(
+                f"bribe_concentrated_on_final_tx ({concentrated}) must equal "
+                f"{expected_concentrated}"
+            )
+        expected_note = _refund_alignment_note(tx1_bribe, tx2_bribe)
+        if (
+            type(self.builder_refund_alignment_note) is not str
+            or self.builder_refund_alignment_note != expected_note
+        ):
+            raise ValueError(
+                f"builder_refund_alignment_note must be {expected_note!r}, "
+                f"got {self.builder_refund_alignment_note!r}"
+            )
+
+        if type(self.builder_targets) is not tuple or len(self.builder_targets) == 0:
+            raise ValueError("builder_targets must be a non-empty tuple of builder names")
+        normalized_targets = tuple(
+            _validate_builder_name(target, f"builder_targets[{idx}]")
+            for idx, target in enumerate(self.builder_targets)
+        )
+        if len(set(normalized_targets)) != len(normalized_targets):
+            raise ValueError("builder_targets must not contain duplicates")
+        object.__setattr__(self, "builder_targets", normalized_targets)
+
+        if _check_strict_bool(self.shadow_only, "shadow_only") is not True:
+            raise ValueError("shadow_only must be True")
+        if _check_strict_bool(self.unsigned_only, "unsigned_only") is not True:
+            raise ValueError("unsigned_only must be True")
+        if _check_strict_bool(self.raw_signed_tx_present, "raw_signed_tx_present") is not False:
+            raise ValueError("raw_signed_tx_present must be False")
+        if _check_strict_bool(self.broadcast_attempted, "broadcast_attempted") is not False:
+            raise ValueError("broadcast_attempted must be False")
+        if _check_strict_bool(self.execution_eligible, "execution_eligible") is not False:
+            raise ValueError("execution_eligible must be False")
+        if _check_strict_bool(self.release_permitted, "release_permitted") is not False:
+            raise ValueError("release_permitted must be False")
+        if _check_strict_bool(self.promotion_evaluated, "promotion_evaluated") is not False:
+            raise ValueError("promotion_evaluated must be False")
+        if (
+            _check_strict_bool(
+                self.counts_toward_direct_5bps_gate, "counts_toward_direct_5bps_gate"
+            )
+            is not False
+        ):
+            raise ValueError("counts_toward_direct_5bps_gate must be False")
+
+        computed_sha = sha256_hex(canonical_json(self._body_dict()))
+        if self.spec_sha256 == "":
+            object.__setattr__(self, "spec_sha256", computed_sha)
+        else:
+            _validate_sha256_lower(self.spec_sha256, "spec_sha256")
+            if self.spec_sha256 != computed_sha:
+                raise ValueError("spec_sha256 does not match canonical spec body digest")
+
+    @property
+    def eth_call_bundle_preview(self) -> dict[str, Any]:
+        return _build_unsigned_sequential_2tx_eth_call_preview(
+            state_block_number=self.state_block_number,
+            target_block_number=self.target_block_number,
+            timestamp=self.timestamp,
+            tx1_calldata_sha256=self.tx1_calldata_sha256,
+            tx2_calldata_sha256=self.tx2_calldata_sha256,
+        )
+
+    @property
+    def mev_sim_bundle_preview(self) -> dict[str, Any]:
+        return _build_unsigned_sequential_2tx_mev_sim_preview(
+            target_block_number=self.target_block_number,
+            tx1_calldata_sha256=self.tx1_calldata_sha256,
+            tx2_calldata_sha256=self.tx2_calldata_sha256,
+            builder_targets=self.builder_targets,
+        )
+
+    def _body_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "chain_id": self.chain_id,
+            "executor_mode": self.executor_mode,
+            "tx_count": self.tx_count,
+            "tx_order": list(self.tx_order),
+            "nonce_offsets": list(self.nonce_offsets),
+            "state_block_number": self.state_block_number,
+            "target_block_number": self.target_block_number,
+            "timestamp": self.timestamp,
+            "tx1_calldata_sha256": self.tx1_calldata_sha256,
+            "tx2_calldata_sha256": self.tx2_calldata_sha256,
+            "reverting_tx_hashes": [],
+            "dropping_tx_hashes": [],
+            "can_revert_flags": [False, False],
+            "allow_partial_inclusion": False,
+            "strict_sequential_nonce_order": True,
+            "tx1_bribe_wei": self.tx1_bribe_wei,
+            "tx2_bribe_wei": self.tx2_bribe_wei,
+            "combined_bribe_wei": self.combined_bribe_wei,
+            "final_tx_bribe_share_bps": self.final_tx_bribe_share_bps,
+            "bribe_concentrated_on_final_tx": self.bribe_concentrated_on_final_tx,
+            "builder_refund_alignment_note": self.builder_refund_alignment_note,
+            "builder_targets": list(self.builder_targets),
+            "eth_call_bundle_preview": self.eth_call_bundle_preview,
+            "mev_sim_bundle_preview": self.mev_sim_bundle_preview,
+            "shadow_only": True,
+            "unsigned_only": True,
+            "raw_signed_tx_present": False,
+            "broadcast_attempted": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self._body_dict(), "spec_sha256": self.spec_sha256}
+
+
+def build_unsigned_sequential_2tx_pbs_bundle_spec(
+    *,
+    state_block_number: int,
+    timestamp: int,
+    tx1_calldata_sha256: str,
+    tx2_calldata_sha256: str,
+    tx1_bribe_wei: int,
+    tx2_bribe_wei: int,
+    target_block_number: int | None = None,
+    builder_targets: Sequence[str] = DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS,
+    chain_id: int = ETHEREUM_MAINNET_CHAIN_ID,
+) -> UnsignedSequential2TxPbsBundleSpec:
+    """Construct a verified unsigned non-splitting 2-tx sequential PBS bundle spec."""
+    state_blk = _check_strict_int(state_block_number, "state_block_number", positive=True)
+    target_blk = (
+        state_blk + 1
+        if target_block_number is None
+        else _check_strict_int(target_block_number, "target_block_number", positive=True)
+    )
+    ts = _check_strict_int(timestamp, "timestamp", positive=True)
+    sha1 = _validate_sha256_lower(tx1_calldata_sha256, "tx1_calldata_sha256")
+    sha2 = _validate_sha256_lower(tx2_calldata_sha256, "tx2_calldata_sha256")
+    bribe1 = _check_strict_int(tx1_bribe_wei, "tx1_bribe_wei", non_negative=True)
+    bribe2 = _check_strict_int(tx2_bribe_wei, "tx2_bribe_wei", non_negative=True)
+    if isinstance(builder_targets, (str, bytes)):
+        raise TypeError("builder_targets must be a sequence of builder names, not str/bytes")
+    targets_tuple = tuple(builder_targets)
+
+    combined = bribe1 + bribe2
+    final_share_bps = (bribe2 * BPS_SCALE) // combined if combined > 0 else 0
+    concentrated = bribe1 == 0 and bribe2 > 0
+    alignment_note = _refund_alignment_note(bribe1, bribe2)
+
+    spec = UnsignedSequential2TxPbsBundleSpec(
+        state_block_number=state_blk,
+        target_block_number=target_blk,
+        timestamp=ts,
+        tx1_calldata_sha256=sha1,
+        tx2_calldata_sha256=sha2,
+        tx1_bribe_wei=bribe1,
+        tx2_bribe_wei=bribe2,
+        combined_bribe_wei=combined,
+        final_tx_bribe_share_bps=final_share_bps,
+        bribe_concentrated_on_final_tx=concentrated,
+        builder_refund_alignment_note=alignment_note,
+        builder_targets=targets_tuple,
+        chain_id=chain_id,
+    )
+    if not verify_unsigned_sequential_2tx_pbs_bundle_spec(spec.to_dict()):
+        raise RuntimeError("internal self-verification failed for unsigned sequential 2-tx spec")
+    return spec
+
+
+def verify_unsigned_sequential_2tx_pbs_bundle_spec(spec_dict: object) -> bool:
+    """Fail-closed verifier for ``oasis.pbs-unsigned-sequential-2tx-spec.v1`` dicts."""
+    if not isinstance(spec_dict, Mapping) or _contains_float(spec_dict):
+        return False
+    if set(spec_dict.keys()) != _UNSIGNED_SEQ_2TX_SPEC_KEYS:
+        return False
+
+    digest = spec_dict["spec_sha256"]
+    if type(digest) is not str or _SHA256_LOWER_RE.fullmatch(digest) is None:
+        return False
+    body = {k: v for k, v in spec_dict.items() if k != "spec_sha256"}
+    if sha256_hex(canonical_json(body)) != digest:
+        return False
+
+    if (
+        spec_dict["schema"] != UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA
+        or type(spec_dict["chain_id"]) is not int
+        or spec_dict["chain_id"] != ETHEREUM_MAINNET_CHAIN_ID
+        or spec_dict["executor_mode"] != DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE
+        or type(spec_dict["tx_count"]) is not int
+        or spec_dict["tx_count"] != 2
+    ):
+        return False
+
+    tx_order = spec_dict["tx_order"]
+    nonce_offsets = spec_dict["nonce_offsets"]
+    if (
+        type(tx_order) is not list
+        or tx_order != list(SEQUENTIAL_2TX_TX_ORDER)
+        or type(nonce_offsets) is not list
+        or len(nonce_offsets) != 2
+        or type(nonce_offsets[0]) is not int
+        or type(nonce_offsets[1]) is not int
+        or nonce_offsets != list(SEQUENTIAL_2TX_NONCE_OFFSETS)
+    ):
+        return False
+
+    state_blk = spec_dict["state_block_number"]
+    target_blk = spec_dict["target_block_number"]
+    ts = spec_dict["timestamp"]
+    if (
+        type(state_blk) is not int
+        or state_blk <= 0
+        or type(target_blk) is not int
+        or target_blk != state_blk + 1
+        or type(ts) is not int
+        or ts <= 0
+    ):
+        return False
+
+    sha1 = spec_dict["tx1_calldata_sha256"]
+    sha2 = spec_dict["tx2_calldata_sha256"]
+    if (
+        type(sha1) is not str
+        or _SHA256_LOWER_RE.fullmatch(sha1) is None
+        or type(sha2) is not str
+        or _SHA256_LOWER_RE.fullmatch(sha2) is None
+    ):
+        return False
+
+    rev_hashes = spec_dict["reverting_tx_hashes"]
+    drop_hashes = spec_dict["dropping_tx_hashes"]
+    can_revert = spec_dict["can_revert_flags"]
+    if (
+        type(rev_hashes) is not list
+        or len(rev_hashes) != 0
+        or type(drop_hashes) is not list
+        or len(drop_hashes) != 0
+        or type(can_revert) is not list
+        or len(can_revert) != 2
+        or can_revert[0] is not False
+        or can_revert[1] is not False
+        or spec_dict["allow_partial_inclusion"] is not False
+        or spec_dict["strict_sequential_nonce_order"] is not True
+    ):
+        return False
+
+    if (
+        spec_dict["shadow_only"] is not True
+        or spec_dict["unsigned_only"] is not True
+        or spec_dict["raw_signed_tx_present"] is not False
+        or spec_dict["broadcast_attempted"] is not False
+        or spec_dict["execution_eligible"] is not False
+        or spec_dict["release_permitted"] is not False
+        or spec_dict["promotion_evaluated"] is not False
+        or spec_dict["counts_toward_direct_5bps_gate"] is not False
+    ):
+        return False
+
+    tx1_bribe = spec_dict["tx1_bribe_wei"]
+    tx2_bribe = spec_dict["tx2_bribe_wei"]
+    combined = spec_dict["combined_bribe_wei"]
+    final_share = spec_dict["final_tx_bribe_share_bps"]
+    if (
+        type(tx1_bribe) is not int
+        or tx1_bribe < 0
+        or type(tx2_bribe) is not int
+        or tx2_bribe < 0
+        or type(combined) is not int
+        or combined != tx1_bribe + tx2_bribe
+        or type(final_share) is not int
+    ):
+        return False
+    expected_share = (tx2_bribe * BPS_SCALE) // combined if combined > 0 else 0
+    expected_concentrated = tx1_bribe == 0 and tx2_bribe > 0
+    if (
+        final_share != expected_share
+        or spec_dict["bribe_concentrated_on_final_tx"] is not expected_concentrated
+        or spec_dict["builder_refund_alignment_note"]
+        != _refund_alignment_note(tx1_bribe, tx2_bribe)
+    ):
+        return False
+
+    builders = spec_dict["builder_targets"]
+    if type(builders) is not list or len(builders) == 0:
+        return False
+    if any(type(b) is not str or _BUILDER_NAME_RE.fullmatch(b) is None for b in builders):
+        return False
+    if len(set(builders)) != len(builders):
+        return False
+
+    # Verify eth_call_bundle_preview (unsigned placeholder-only simulation template).
+    eth_prev = spec_dict["eth_call_bundle_preview"]
+    if (
+        not isinstance(eth_prev, Mapping)
+        or set(eth_prev.keys()) != _UNSIGNED_SEQ_2TX_ETH_CALL_PREVIEW_KEYS
+    ):
+        return False
+    eth_method = eth_prev["method"]
+    if (
+        type(eth_method) is not str
+        or eth_method != "eth_callBundle"
+        or eth_method not in ALLOWED_SIMULATION_METHODS
+        or eth_method in FORBIDDEN_SUBMISSION_METHODS
+    ):
+        return False
+    expected_placeholders = [f"unsigned_tx0:{sha1}", f"unsigned_tx1:{sha2}"]
+    if (
+        type(eth_prev["tx_placeholders"]) is not list
+        or eth_prev["tx_placeholders"] != expected_placeholders
+        or eth_prev["blockNumber"] != hex(target_blk)
+        or eth_prev["stateBlockNumber"] != hex(state_blk)
+        or type(eth_prev["timestamp"]) is not int
+        or eth_prev["timestamp"] != ts
+        or type(eth_prev["revertingTxHashes"]) is not list
+        or len(eth_prev["revertingTxHashes"]) != 0
+        or type(eth_prev["droppingTxHashes"]) is not list
+        or len(eth_prev["droppingTxHashes"]) != 0
+    ):
+        return False
+
+    # Verify mev_sim_bundle_preview (unsigned placeholder-only simulation template).
+    mev_prev = spec_dict["mev_sim_bundle_preview"]
+    if (
+        not isinstance(mev_prev, Mapping)
+        or set(mev_prev.keys()) != _UNSIGNED_SEQ_2TX_MEV_SIM_PREVIEW_KEYS
+    ):
+        return False
+    mev_method = mev_prev["method"]
+    if (
+        type(mev_method) is not str
+        or mev_method != "mev_simBundle"
+        or mev_method not in ALLOWED_SIMULATION_METHODS
+        or mev_method in FORBIDDEN_SUBMISSION_METHODS
+        or mev_prev["version"] != "v0.1"
+    ):
+        return False
+
+    inclusion = mev_prev["inclusion"]
+    if (
+        not isinstance(inclusion, Mapping)
+        or set(inclusion.keys()) != _UNSIGNED_SEQ_2TX_MEV_SIM_INCLUSION_KEYS
+        or inclusion["block"] != hex(target_blk)
+        or inclusion["maxBlock"] != hex(target_blk)
+    ):
+        return False
+
+    mev_body = mev_prev["body"]
+    if type(mev_body) is not list or len(mev_body) != 2:
+        return False
+    for idx, expected_ph in enumerate(expected_placeholders):
+        entry = mev_body[idx]
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry.keys()) != _UNSIGNED_SEQ_2TX_MEV_SIM_BODY_ITEM_KEYS
+            or entry["tx_placeholder"] != expected_ph
+            or entry["canRevert"] is not False
+        ):
+            return False
+
+    privacy = mev_prev["privacy"]
+    return (
+        isinstance(privacy, Mapping)
+        and set(privacy.keys()) == _UNSIGNED_SEQ_2TX_MEV_SIM_PRIVACY_KEYS
+        and type(privacy["hints"]) is list
+        and len(privacy["hints"]) == 0
+        and type(privacy["builders"]) is list
+        and privacy["builders"] == builders
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3042,9 +3718,11 @@ __all__ = [
     "DEFAULT_MAX_SLOT_WINDOW_S",
     "DEFAULT_PBS_BUILDERS_BY_NAME",
     "DEFAULT_PBS_BUILDER_CATALOG",
+    "DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS",
     "DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG",
     "DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE",
     "DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING",
+    "DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE",
     "ETHEREUM_MAINNET_CHAIN_ID",
     "FORBIDDEN_SUBMISSION_METHODS",
     "INVENTORY_BURN_PACKED2_CALLDATA_BYTES",
@@ -3062,9 +3740,15 @@ __all__ = [
     "INVENTORY_PACKED_MAX_UINT64",
     "INVENTORY_PACKED_MAX_UINT96",
     "PPM_SCALE",
+    "REFUND_ALIGNMENT_FINAL_TX",
+    "REFUND_ALIGNMENT_SOLVENT_SPLIT",
+    "REFUND_ALIGNMENT_ZERO_BRIBE",
+    "SEQUENTIAL_2TX_NONCE_OFFSETS",
+    "SEQUENTIAL_2TX_TX_ORDER",
     "SPLIT_EXECUTOR_MODE",
     "SPLIT_UNIV4_UNIV3_EXECUTOR_MODE",
     "TRI_SPLIT_EXECUTOR_MODE",
+    "UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA",
     "WSTETH_TWO_HOP_EKUBO_MAX_SKIP_AHEAD",
     "WSTETH_TWO_HOP_EXECUTOR_MODE",
     "WSTETH_TWO_HOP_FUNCTION_SELECTOR",
@@ -3092,12 +3776,14 @@ __all__ = [
     "PbsBundlePolicy",
     "PbsExecutorMode",
     "PbsSimulationProtocol",
+    "UnsignedSequential2TxPbsBundleSpec",
     "WstethTwoHopBurnIntent",
     "build_atomic_ekubo_packed_bundle_envelope",
     "build_atomic_wsteth_two_hop_packed_bundle_envelope",
     "build_eth_call_bundle_payload",
     "build_inventory_packed_bundle_envelope",
     "build_mev_sim_bundle_payload",
+    "build_unsigned_sequential_2tx_pbs_bundle_spec",
     "build_wsteth_two_hop_bundle_envelope",
     "encode_atomic_ekubo_burn_packed_calldata",
     "encode_atomic_wsteth_two_hop_packed_calldata",
@@ -3113,4 +3799,5 @@ __all__ = [
     "summarize_simulation_payload_redacted",
     "validate_builder_rpc_url",
     "validate_pbs_bundle_envelope",
+    "verify_unsigned_sequential_2tx_pbs_bundle_spec",
 ]

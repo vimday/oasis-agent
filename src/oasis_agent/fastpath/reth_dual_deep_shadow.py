@@ -70,10 +70,12 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
     AtomicEkuboBurnPackedIntent,
     AtomicWstethTwoHopBurnPackedIntent,
+    build_unsigned_sequential_2tx_pbs_bundle_spec,
     encode_atomic_ekubo_burn_packed_calldata,
     encode_atomic_wsteth_two_hop_packed_calldata,
     pack_atomic_ekubo_burn_words,
     pack_atomic_wsteth_two_hop_words,
+    verify_unsigned_sequential_2tx_pbs_bundle_spec,
 )
 from oasis_agent.fastpath.reth_burn_arbiter import (
     AntiSelfBidLedger,
@@ -420,6 +422,9 @@ _SHADOW_BUNDLE_KEYS: Final[frozenset[str]] = frozenset(
         "shadow_only",
         *_AUTHORITY_FLAG_KEYS,
     }
+)
+_SHADOW_BUNDLE_KEYS_WITH_PBS_SPEC: Final[frozenset[str]] = _SHADOW_BUNDLE_KEYS | frozenset(
+    {"pbs_bundle_spec"}
 )
 _EKUBO_TX_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -1659,6 +1664,7 @@ def build_dual_deep_2tx_shadow_bundle(
     capture_mode: str = CAPTURE_MODE_OFFLINE,
     capture_requests_used: int = 0,
     capture_rpc_url_redacted: str | None = None,
+    include_pbs_bundle_spec: bool = False,
     perf_counter_ns: Callable[[], int] = time.perf_counter_ns,
 ) -> dict[str, Any]:
     """Build a sealed, read-only, zero-key 2-tx dual-deep shadow bundle report."""
@@ -1706,6 +1712,7 @@ def build_dual_deep_2tx_shadow_bundle(
     _strict_bool(allow_python_fallback, "allow_python_fallback")
     _strict_bool(verify_input_sha256, "verify_input_sha256")
     _strict_bool(verify_python_parity, "verify_python_parity")
+    checked_include_pbs_spec = _strict_bool(include_pbs_bundle_spec, "include_pbs_bundle_spec")
 
     if capture_mode not in VALID_CAPTURE_MODES:
         raise ValueError(f"capture_mode must be one of {sorted(VALID_CAPTURE_MODES)}")
@@ -2003,6 +2010,15 @@ def build_dual_deep_2tx_shadow_bundle(
         "shadow_only": True,
         **_authority_flags(),
     }
+    if checked_include_pbs_spec and selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+        shadow_bundle["pbs_bundle_spec"] = build_unsigned_sequential_2tx_pbs_bundle_spec(
+            state_block_number=block_number,
+            timestamp=int(block_binding["reference_timestamp"]),
+            tx1_calldata_sha256=str(transactions[0]["calldata_sha256"]),
+            tx2_calldata_sha256=str(transactions[1]["calldata_sha256"]),
+            tx1_bribe_wei=int(transactions[0]["bribe_wei"]),
+            tx2_bribe_wei=int(transactions[1]["bribe_wei"]),
+        ).to_dict()
     calldata_encode_us = max(0, (perf_counter_ns() - calldata_start_ns) // 1_000)
 
     total_compute_us = max(
@@ -2629,7 +2645,13 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
 
     # 6. shadow_bundle & full calldata decode/re-encode verification
     bundle = payload["shadow_bundle"]
-    if not isinstance(bundle, Mapping) or set(bundle.keys()) != _SHADOW_BUNDLE_KEYS:
+    if not isinstance(bundle, Mapping):
+        return False
+    bundle_keys = set(bundle.keys())
+    if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+        if bundle_keys not in (_SHADOW_BUNDLE_KEYS, _SHADOW_BUNDLE_KEYS_WITH_PBS_SPEC):
+            return False
+    elif bundle_keys != _SHADOW_BUNDLE_KEYS:
         return False
     if (
         bundle["selected_plan"] != selected_plan
@@ -2703,6 +2725,22 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             return False
         if txs[0]["bribe_wei"] + txs[1]["bribe_wei"] != bundle["policy_max_bribe_wei"]:
             return False
+        if "pbs_bundle_spec" in bundle:
+            pbs_spec = bundle["pbs_bundle_spec"]
+            if not verify_unsigned_sequential_2tx_pbs_bundle_spec(pbs_spec):
+                return False
+            if (
+                pbs_spec["chain_id"] != blk["chain_id"]
+                or pbs_spec["state_block_number"] != blk["block_number"]
+                or pbs_spec["target_block_number"] != blk["block_number"] + 1
+                or pbs_spec["timestamp"] != blk["reference_timestamp"]
+                or pbs_spec["tx1_calldata_sha256"] != txs[0]["calldata_sha256"]
+                or pbs_spec["tx2_calldata_sha256"] != txs[1]["calldata_sha256"]
+                or pbs_spec["tx1_bribe_wei"] != txs[0]["bribe_wei"]
+                or pbs_spec["tx2_bribe_wei"] != txs[1]["bribe_wei"]
+                or pbs_spec["combined_bribe_wei"] != bundle["total_bribe_wei"]
+            ):
+                return False
     elif selected_plan == STRATEGY_EKUBO_DIRECT_ONLY:
         if (
             bundle["tx_count"] != 1
@@ -2975,6 +3013,20 @@ def render_dual_deep_2tx_shadow_bundle_markdown(report: Mapping[str, Any]) -> st
         ),
         f"| Total Calldata Bytes | `{bundle['total_calldata_bytes']} B` |",
         f"| Bundle Calldata SHA-256 | `{bundle['bundle_calldata_sha256']}` |",
+        *(
+            (
+                (
+                    f"| PBS Bundle Spec (Non-Splitting) | "
+                    f"`{bundle['pbs_bundle_spec']['schema']}` "
+                    f"(`spec_sha256={bundle['pbs_bundle_spec']['spec_sha256'][:16]}...`, "
+                    f"`revertingTxHashes=[]`, `droppingTxHashes=[]`, "
+                    f"`canRevert=[False, False]`, "
+                    f"`{bundle['pbs_bundle_spec']['builder_refund_alignment_note']}`) |"
+                ),
+            )
+            if "pbs_bundle_spec" in bundle
+            else ()
+        ),
         f"| Skip Reason | `{bundle['skip_reason']}` |",
         "",
     ]

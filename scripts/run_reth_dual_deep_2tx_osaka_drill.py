@@ -69,8 +69,15 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     ETHEREUM_MAINNET_CHAIN_ID,
 )
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    DEFAULT_SLIPPAGE_BPS,
+    MAX_SLIPPAGE_BPS,
+    MIN_SLIPPAGE_BPS,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    MAX_PER_CROSSED_TICK_GAS,
+    MAX_SPLIT_GRID_STEPS,
     parse_surge_deposits_eth,
 )
 from oasis_agent.fastpath.reth_whale_exit_split import parse_decimal_sweep
@@ -157,6 +164,7 @@ MAX_SURGE_COUNT: Final[int] = 16
 MAX_SURGE_DEPOSIT_ETH_WEI: Final[int] = 10_000 * WAD
 DEFAULT_MIN_DUAL_LEG_RETH_WEI: Final[int] = 10**17  # 0.1 rETH
 DEFAULT_COUNTERFACTUAL_1TX_GAS_ESTIMATE: Final[int] = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS
+MAX_DRILL_SIZING_GRID_STEPS: Final[int] = max(MAX_SIZING_GRID_STEPS, MAX_SPLIT_GRID_STEPS)
 
 STRATEGY_EKUBO_DIRECT_1TX: Final[str] = "ekubo_direct_only_1tx"
 STRATEGY_WSTETH_TWO_HOP_1TX: Final[str] = "wsteth_two_hop_only_1tx"
@@ -430,6 +438,9 @@ def validate_dual_deep_2tx_params(
     min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     counterfactual_1tx_gas_estimate: int = DEFAULT_COUNTERFACTUAL_1TX_GAS_ESTIMATE,
     startup_timeout_s: int = DEFAULT_STARTUP_TIMEOUT_S,
+    slippage_bps: int = DEFAULT_SLIPPAGE_BPS,
+    ekubo_per_crossed_tick_gas: int = 0,
+    wsteth_per_crossed_tick_gas: int = 0,
 ) -> dict[str, Any]:
     """Fail-closed validation of all 2-tx dual-deep Osaka drill parameters before starting Anvil."""
     if anvil_backend not in ("local", "docker"):
@@ -466,12 +477,12 @@ def validate_dual_deep_2tx_params(
         sizing_grid_steps,
         "sizing_grid_steps",
         low=MIN_SIZING_GRID_STEPS,
-        high=MAX_SIZING_GRID_STEPS,
+        high=MAX_DRILL_SIZING_GRID_STEPS,
     )
     min_leg = _require_strict_int(
         min_dual_leg_reth_wei,
         "min_dual_leg_reth_wei",
-        low=1,
+        low=0,
         high=_MAX_UINT96,
     )
     cf_1tx_gas = _require_strict_int(
@@ -480,6 +491,24 @@ def validate_dual_deep_2tx_params(
         low=_MIN_TX_GAS,
     )
     timeout_s = _require_strict_int(startup_timeout_s, "startup_timeout_s", low=1, high=600)
+    checked_slippage = _require_strict_int(
+        slippage_bps,
+        "slippage_bps",
+        low=MIN_SLIPPAGE_BPS,
+        high=MAX_SLIPPAGE_BPS,
+    )
+    checked_ek_tick_gas = _require_strict_int(
+        ekubo_per_crossed_tick_gas,
+        "ekubo_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    checked_ws_tick_gas = _require_strict_int(
+        wsteth_per_crossed_tick_gas,
+        "wsteth_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
 
     return {
         "anvil_backend": anvil_backend,
@@ -495,6 +524,9 @@ def validate_dual_deep_2tx_params(
         "min_dual_leg_reth_wei": min_leg,
         "counterfactual_1tx_gas_estimate": cf_1tx_gas,
         "startup_timeout_s": timeout_s,
+        "slippage_bps": checked_slippage,
+        "ekubo_per_crossed_tick_gas": checked_ek_tick_gas,
+        "wsteth_per_crossed_tick_gas": checked_ws_tick_gas,
     }
 
 
@@ -574,16 +606,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SIZING_GRID_STEPS,
         help=(
             f"Per-venue grid points probed via live eth_call ({MIN_SIZING_GRID_STEPS}.."
-            f"{MAX_SIZING_GRID_STEPS}, default: {DEFAULT_SIZING_GRID_STEPS})"
+            f"{MAX_DRILL_SIZING_GRID_STEPS}, default: {DEFAULT_SIZING_GRID_STEPS})"
         ),
     )
     parser.add_argument(
         "--min-dual-leg-reth-wei",
-        type=_pos_int_arg,
+        type=_nonneg_int_arg,
         default=DEFAULT_MIN_DUAL_LEG_RETH_WEI,
         help=(
-            "Minimum strictly-positive per-leg rETH size for 2-tx dual-deep split "
-            f"(default: {DEFAULT_MIN_DUAL_LEG_RETH_WEI} = 0.1 rETH)"
+            "Minimum per-leg rETH size in wei for 2-tx dual-deep split (0 disables floor -> "
+            f"1 wei effective minimum; default: {DEFAULT_MIN_DUAL_LEG_RETH_WEI} = 0.1 rETH)"
+        ),
+    )
+    parser.add_argument(
+        "--slippage-bps",
+        type=_nonneg_int_arg,
+        default=DEFAULT_SLIPPAGE_BPS,
+        help=(
+            f"Optional slippage tolerance in bps applied to wstETH max_eth_owed_wei "
+            f"({MIN_SLIPPAGE_BPS}..{MAX_SLIPPAGE_BPS}, default: {DEFAULT_SLIPPAGE_BPS})"
+        ),
+    )
+    parser.add_argument(
+        "--ekubo-per-crossed-tick-gas",
+        type=_nonneg_int_arg,
+        default=0,
+        help=(
+            "Optional shadow-parity Ekubo per-crossed-tick gas calibration metadata "
+            f"(0..{MAX_PER_CROSSED_TICK_GAS}, default: 0; Anvil measures real EVM gas)"
+        ),
+    )
+    parser.add_argument(
+        "--wsteth-per-crossed-tick-gas",
+        type=_nonneg_int_arg,
+        default=0,
+        help=(
+            "Optional shadow-parity wstETH per-crossed-tick gas calibration metadata "
+            f"(0..{MAX_PER_CROSSED_TICK_GAS}, default: 0; Anvil measures real EVM gas)"
         ),
     )
     parser.add_argument(
@@ -637,8 +696,8 @@ def optimize_dual_deep_split_exact_out(
     """
     max_q = _require_strict_int(max_reth_wei, "max_reth_wei", low=1)
     steps = _require_strict_int(grid_steps, "grid_steps", low=MIN_SIZING_GRID_STEPS)
-    raw_min_leg = _require_strict_int(min_leg_reth_wei, "min_leg_reth_wei", low=1)
-    eff_min_leg = min(raw_min_leg, max_q // 4)
+    raw_min_leg = _require_strict_int(min_leg_reth_wei, "min_leg_reth_wei", low=0)
+    eff_min_leg = min(raw_min_leg, max_q // 4) if raw_min_leg > 0 else 1
     if eff_min_leg < 1 or 2 * eff_min_leg > max_q:
         return DualSplitPlan(
             feasible=False,
@@ -673,8 +732,21 @@ def optimize_dual_deep_split_exact_out(
         ws_cache[q] = res
         return res
 
-    ek_min_q = _ek(eff_min_leg)
-    ws_min_q = _ws(eff_min_leg)
+    if raw_min_leg > 0:
+        ek_min_q = _ek(eff_min_leg)
+        ws_min_q = _ws(eff_min_leg)
+    else:
+        probe_q = max(1, min(10**15, max_q // 4))
+        ek_min_q = (
+            ekubo_single_best
+            if (ekubo_single_best.feasible and ekubo_single_best.positive_spread)
+            else _ek(probe_q)
+        )
+        ws_min_q = (
+            twohop_single_best
+            if (twohop_single_best.feasible and twohop_single_best.positive_spread)
+            else _ws(probe_q)
+        )
     if not (
         ek_min_q.feasible
         and ek_min_q.positive_spread
@@ -1920,6 +1992,9 @@ def run_dual_deep_2tx_osaka_drill_on_w3(
     min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     counterfactual_1tx_gas_estimate: int = DEFAULT_COUNTERFACTUAL_1TX_GAS_ESTIMATE,
     use_access_list: bool = True,
+    slippage_bps: int = DEFAULT_SLIPPAGE_BPS,
+    ekubo_per_crossed_tick_gas: int = 0,
+    wsteth_per_crossed_tick_gas: int = 0,
 ) -> dict[str, Any]:
     """Run the multi-surge 2-tx dual-deep whale Osaka drill on an active loopback Anvil Web3."""
     validated = validate_dual_deep_2tx_params(
@@ -1936,6 +2011,9 @@ def run_dual_deep_2tx_osaka_drill_on_w3(
         min_dual_leg_reth_wei=min_dual_leg_reth_wei,
         counterfactual_1tx_gas_estimate=counterfactual_1tx_gas_estimate,
         startup_timeout_s=1,
+        slippage_bps=slippage_bps,
+        ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+        wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
     )
 
     _assert_loopback_w3_provider(w3)
@@ -2191,8 +2269,18 @@ def run_dual_deep_2tx_osaka_drill_on_w3(
     exec_bf: int = validated["execution_base_fee_wei"]
     grid_steps: int = validated["sizing_grid_steps"]
     min_dual_leg: int = validated["min_dual_leg_reth_wei"]
+    effective_min_dual_leg: int = min_dual_leg if min_dual_leg > 0 else 1
     cf_1tx_gas: int = validated["counterfactual_1tx_gas_estimate"]
     bribe_share_bps_val: int = validated["bribe_share_bps"]
+    slippage_bps_val: int = validated["slippage_bps"]
+
+    def _apply_slippage(eth_in_wei: int) -> int:
+        if slippage_bps_val == 0:
+            return eth_in_wei
+        return min(
+            _MAX_UINT96,
+            (eth_in_wei * (BPS_DENOM + slippage_bps_val) + BPS_DENOM - 1) // BPS_DENOM,
+        )
 
     all_raw_txs: list[str] = []
     per_surge_results: list[dict[str, Any]] = []
@@ -2345,7 +2433,7 @@ def run_dual_deep_2tx_osaka_drill_on_w3(
                 reth_out_wei=ws_best.reth_out_wei,
                 ekubo_sqrt_ratio_limit=sqrt_ratio_limit,
                 bribe_wei=ws_bribe,
-                max_eth_owed_wei=ws_best.eth_in_wei,
+                max_eth_owed_wei=_apply_slippage(ws_best.eth_in_wei),
                 min_reth_out_wei=ws_best.reth_out_wei,
                 deadline=deadline,
                 univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
@@ -2427,7 +2515,7 @@ def run_dual_deep_2tx_osaka_drill_on_w3(
                 reth_out_wei=dual_plan.q_ws_split_wei,
                 ekubo_sqrt_ratio_limit=sqrt_ratio_limit,
                 bribe_wei=tx2_bribe,
-                max_eth_owed_wei=ws_leg_q.eth_in_wei,
+                max_eth_owed_wei=_apply_slippage(ws_leg_q.eth_in_wei),
                 min_reth_out_wei=dual_plan.q_ws_split_wei,
                 deadline=deadline,
                 univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
@@ -2552,7 +2640,7 @@ def run_dual_deep_2tx_osaka_drill_on_w3(
             "bribe_wei": str(requested_bribe),
             "bribe_share_bps": bribe_share_bps_val,
             "sizing_grid_steps": grid_steps,
-            "min_dual_leg_reth_wei": str(min_dual_leg),
+            "min_dual_leg_reth_wei": str(effective_min_dual_leg),
             "counterfactual_1tx_gas_estimate": cf_1tx_gas,
             "counterfactual_only": True,
         },
@@ -3217,6 +3305,9 @@ def run_dual_deep_2tx_osaka_drill(
     counterfactual_1tx_gas_estimate: int = DEFAULT_COUNTERFACTUAL_1TX_GAS_ESTIMATE,
     startup_timeout_s: int = DEFAULT_STARTUP_TIMEOUT_S,
     use_access_list: bool = True,
+    slippage_bps: int = DEFAULT_SLIPPAGE_BPS,
+    ekubo_per_crossed_tick_gas: int = 0,
+    wsteth_per_crossed_tick_gas: int = 0,
 ) -> dict[str, Any]:
     """Validate inputs, preflight exclusive outputs, run loopback Osaka Anvil 2-tx drill."""
     _preflight_exclusive_output(out_path, "--out")
@@ -3239,6 +3330,9 @@ def run_dual_deep_2tx_osaka_drill(
         min_dual_leg_reth_wei=min_dual_leg_reth_wei,
         counterfactual_1tx_gas_estimate=counterfactual_1tx_gas_estimate,
         startup_timeout_s=startup_timeout_s,
+        slippage_bps=slippage_bps,
+        ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+        wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
     )
 
     backend = resolve_anvil_backend(validated["anvil_backend"])
@@ -3282,6 +3376,9 @@ def run_dual_deep_2tx_osaka_drill(
             min_dual_leg_reth_wei=validated["min_dual_leg_reth_wei"],
             counterfactual_1tx_gas_estimate=validated["counterfactual_1tx_gas_estimate"],
             use_access_list=use_access_list,
+            slippage_bps=validated["slippage_bps"],
+            ekubo_per_crossed_tick_gas=validated["ekubo_per_crossed_tick_gas"],
+            wsteth_per_crossed_tick_gas=validated["wsteth_per_crossed_tick_gas"],
         )
     finally:
         commands.stop_anvil(proc, container_name)
@@ -3323,6 +3420,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             counterfactual_1tx_gas_estimate=args.counterfactual_1tx_gas,
             startup_timeout_s=args.startup_timeout_s,
             use_access_list=not args.no_access_list,
+            slippage_bps=args.slippage_bps,
+            ekubo_per_crossed_tick_gas=args.ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas=args.wsteth_per_crossed_tick_gas,
         )
     except (
         FileExistsError,
