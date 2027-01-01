@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import build_burnable_collateral_audit
 from oasis_agent.models.common import sha256_hex
 from scripts import run_opportunity_radar as radar_cli
 from scripts.check_dashboard import dashboard_sources
@@ -55,6 +56,7 @@ from .test_server_radar_api import (
     _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
     _valid_reth_saturn_el_balance_watch,
+    _valid_reth_saturn_el_balance_watch_with_audit,
     _valid_reth_saturn_exit_unlocks,
     _valid_reth_saturn_joint_watch,
     _valid_reth_saturn_scan,
@@ -7125,6 +7127,461 @@ for (const bad of badBundles) {
                 "w59Zero": w59_zero_bundle,
                 "w58Legacy": w58_legacy_bundle,
                 "w59Unavail": w59_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave60_saturn_el_and_joint_watch_burnable_audit_badges_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 60 pure-DOM RocketStorage & queue-lock badges on 28th+29th with 0 innerHTML & wipe."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Enriched 28th EL watch with 1 wei queue-locked surge & legacy stale phantom.
+    w60_el_1wei_report = _v2_report()
+    w60_el_1wei_report["reth_saturn_el_balance_watch"] = (
+        _valid_reth_saturn_el_balance_watch_with_audit(scenario="queue_locked_1wei")
+    )
+    w60_el_1wei_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w60-el-1wei",
+        w60_el_1wei_report,
+        manifest_overrides={
+            "reth_saturn_el_balance_watch_sha256": w60_el_1wei_report[
+                "reth_saturn_el_balance_watch"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w60_el_1wei_dir) as client:
+        w60_el_1wei_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Enriched 28th EL watch with sub-10**12 wei (730,182,629,195 wei) & null optional fields.
+    w60_el_submicro_report = _v2_report()
+    w60_el_submicro_report["reth_saturn_el_balance_watch"] = (
+        _valid_reth_saturn_el_balance_watch_with_audit(scenario="sub_micro_eth_730gwei")
+    )
+    w60_el_submicro_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w60-el-submicro",
+        w60_el_submicro_report,
+        manifest_overrides={
+            "reth_saturn_el_balance_watch_sha256": w60_el_submicro_report[
+                "reth_saturn_el_balance_watch"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w60_el_submicro_dir) as client:
+        w60_el_submicro_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Enriched 28th EL watch with real immediate burnable surge (>= 5 ETH burnable).
+    w60_el_surge_report = _v2_report()
+    w60_el_surge_report["reth_saturn_el_balance_watch"] = (
+        _valid_reth_saturn_el_balance_watch_with_audit(scenario="real_burnable_surge")
+    )
+    w60_el_surge_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w60-el-real-surge",
+        w60_el_surge_report,
+        manifest_overrides={
+            "reth_saturn_el_balance_watch_sha256": w60_el_surge_report[
+                "reth_saturn_el_balance_watch"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w60_el_surge_dir) as client:
+        w60_el_surge_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. 29th joint watch base bundle (dp_bal = 6 ETH, surge_thresh = 5 ETH, surge = True)
+    #    plus Track-1-contract canonical 19-key burnable_collateral_audit payloads.
+    w60_joint_base_sec = _valid_reth_saturn_joint_watch(variant="live_dp_surge_t2")
+    w60_joint_report = _v2_report()
+    w60_joint_report["reth_saturn_joint_watch"] = w60_joint_base_sec
+    w60_joint_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w60-joint-base",
+        w60_joint_report,
+        manifest_overrides={
+            "reth_saturn_joint_watch_sha256": w60_joint_base_sec["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w60_joint_dir) as client:
+        w60_joint_base_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    resolved_dp = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    jw_dp_bal = int(str(w60_joint_base_sec["el_snapshot"]["deposit_pool_balance_wei"]), 10)
+    jw_surge_thresh = int(
+        str(w60_joint_base_sec["parameters"]["el_deposit_pool_surge_threshold_wei"]), 10
+    )
+    joint_audit_1wei = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=resolved_dp,
+        deposit_pool_balance_wei=jw_dp_bal,
+        deposit_pool_excess_balance_wei=0,
+        reth_contract_eth_balance_wei=1,
+        reth_total_collateral_wei=1,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=jw_surge_thresh,
+        deposit_pool_node_balance_wei=2_808 * 10**18,
+        legacy_deposit_pool_excess_balance_wei=jw_dp_bal,
+    )
+    joint_audit_real_surge = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=resolved_dp,
+        deposit_pool_balance_wei=jw_dp_bal,
+        deposit_pool_excess_balance_wei=5_500_000_000_000_000_000,
+        reth_contract_eth_balance_wei=500_000_000_000_000_000,
+        reth_total_collateral_wei=6_000_000_000_000_000_000,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=jw_surge_thresh,
+        deposit_pool_node_balance_wei=500_000_000_000_000_000,
+        legacy_deposit_pool_excess_balance_wei=5_500_000_000_000_000_000,
+    )
+
+    # 5. Legacy 28th + 29th bundle WITHOUT burnable_collateral_audit (zero regression).
+    w60_legacy_report = _v2_report()
+    w60_legacy_report["reth_saturn_el_balance_watch"] = _valid_reth_saturn_el_balance_watch(
+        variant="dp_surge_live"
+    )
+    w60_legacy_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="live_activity_t2"
+    )
+    w60_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w60-legacy",
+        w60_legacy_report,
+        manifest_overrides={
+            "reth_saturn_el_balance_watch_sha256": w60_legacy_report[
+                "reth_saturn_el_balance_watch"
+            ]["report_sha256"],
+            "reth_saturn_joint_watch_sha256": w60_legacy_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w60_legacy_dir) as client:
+        w60_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {
+  w60El1Wei,
+  w60ElSubMicro,
+  w60ElRealSurge,
+  w60JointBase,
+  jointAudit1Wei,
+  jointAuditRealSurge,
+  w60Legacy,
+} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w60El1Wei['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w60El1Wei;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const auditPattern = /RocketStorage \/ Burnable Audit/;
+
+// 1. 28th EL watch WITH burnable_collateral_audit (1 wei queue-locked surge + legacy phantom).
+await loadRadar();
+assert.match(
+  text('reth-stats'),
+  /Saturn-1 EL Balance & DepositPool Watch \(RocketStorage \/ Burnable Audit\)/,
+);
+assert.match(text('reth-stats'), /RocketStorage dp=0xce152942… \(upgraded=true\)/);
+assert.match(text('reth-stats'), /burnable=1 wei \(0-wei conservation=true\)/);
+assert.match(text('reth-stats'), /queue_locked=24\.336320 ETH \/ 24\.336320 ETH/);
+assert.match(text('reth-stats'), /node_queue=2808\.000000 ETH/);
+assert.match(text('reth-stats'), /WARN: queue_locked_surge/);
+assert.match(text('reth-stats'), /WARN: legacy_stale_phantom/);
+assert.doesNotMatch(text('reth-stats'), /burnable=0\.000000 ETH/);
+assert.match(
+  text('reth-detail'),
+  /Saturn-1 EL Balance & DepositPool Watch Burnable Audit: RocketStorage dp=0xce152942…/,
+);
+assert.match(
+  text('reth-gates'),
+  /Saturn-1 EL Balance &amp; DepositPool Watch \(RocketStorage \/ Burnable Audit\)/,
+);
+assert.match(text('reth-gates'), /RocketStorage=0xce152942…/);
+assert.match(text('reth-gates'), /dp_upgraded=true/);
+assert.match(text('reth-gates'), /burnable=1 wei/);
+assert.match(text('reth-gates'), /queue_locked=24\.336320 ETH/);
+assert.match(text('reth-gates'), /node_queue=2808\.000000 ETH/);
+assert.match(text('reth-gates'), /WARN: queue_locked_surge/);
+assert.match(text('reth-gates'), /WARN: legacy_stale_phantom/);
+assert.doesNotMatch(text('reth-gates'), /OK: immediate_burnable_surge/);
+
+// 2. 28th EL watch WITH sub-10**12 wei (730,182,629,195 wei) renders exact wei & omits null fields.
+bundle = w60ElSubMicro;
+await loadRadar();
+assert.match(text('reth-stats'), /burnable=730,182,629,195 wei/);
+assert.doesNotMatch(text('reth-stats'), /burnable=0\.000000 ETH/);
+assert.doesNotMatch(text('reth-stats'), /node_queue=/);
+assert.doesNotMatch(text('reth-stats'), /WARN: legacy_stale_phantom/);
+assert.match(text('reth-gates'), /burnable=730,182,629,195 wei/);
+assert.match(text('reth-gates'), /WARN: queue_locked_surge/);
+
+// 3. 28th EL watch WITH real immediate burnable surge renders OK: immediate_burnable_surge.
+bundle = w60ElRealSurge;
+await loadRadar();
+assert.match(text('reth-stats'), /burnable=12\.000000 ETH/);
+assert.match(text('reth-stats'), /OK: immediate_burnable_surge/);
+assert.doesNotMatch(text('reth-stats'), /WARN: queue_locked_surge/);
+assert.doesNotMatch(text('reth-stats'), /WARN: legacy_stale_phantom/);
+assert.match(text('reth-gates'), /OK: immediate_burnable_surge/);
+
+// 4. 29th Joint Watch WITH burnable_collateral_audit (7-call live: 4 CL + 3 EL, 1 wei locked).
+const w60Joint1Wei = mutateAllThree(w60JointBase, 'reth_saturn_joint_watch', m => {
+  m.provenance.el_requests_used = 3;
+  m.provenance.total_requests_used = m.provenance.beacon_requests_used + 3;
+  m.el_snapshot.source_el_requests_used = 3;
+  m.burnable_collateral_audit = structuredClone(jointAudit1Wei);
+});
+bundle = w60Joint1Wei;
+await loadRadar();
+assert.match(
+  text('reth-stats'),
+  /Saturn-1 CL\+EL Joint Rolling Watch \(RocketStorage \/ Burnable Audit\)/,
+);
+assert.match(text('reth-stats'), /RocketStorage dp=0xce152942… \(upgraded=true\)/);
+assert.match(text('reth-stats'), /burnable=1 wei \(0-wei conservation=true\)/);
+assert.match(text('reth-stats'), /queue_locked=6\.000000 ETH \/ 6\.000000 ETH/);
+assert.match(text('reth-stats'), /node_queue=2808\.000000 ETH/);
+assert.match(text('reth-stats'), /WARN: queue_locked_surge/);
+assert.match(text('reth-stats'), /WARN: legacy_stale_phantom/);
+assert.match(
+  text('reth-detail'),
+  /Saturn-1 CL\+EL Joint Rolling Watch Burnable Audit: RocketStorage dp=0xce152942…/,
+);
+assert.match(
+  text('reth-gates'),
+  /Saturn-1 CL\+EL Joint Rolling Watch \(RocketStorage \/ Burnable Audit\)/,
+);
+assert.match(text('reth-gates'), /RocketStorage=0xce152942…/);
+assert.match(text('reth-gates'), /dp_upgraded=true/);
+assert.match(text('reth-gates'), /burnable=1 wei/);
+assert.match(text('reth-gates'), /WARN: queue_locked_surge/);
+assert.match(text('reth-gates'), /WARN: legacy_stale_phantom/);
+assert.doesNotMatch(text('reth-gates'), /OK: immediate_burnable_surge/);
+
+// 5. 29th Joint Watch WITH real immediate burnable surge (7-call live: 4 CL + 3 EL).
+const w60JointRealSurge = mutateAllThree(w60JointBase, 'reth_saturn_joint_watch', m => {
+  m.provenance.el_requests_used = 3;
+  m.provenance.total_requests_used = m.provenance.beacon_requests_used + 3;
+  m.el_snapshot.source_el_requests_used = 3;
+  m.burnable_collateral_audit = structuredClone(jointAuditRealSurge);
+});
+bundle = w60JointRealSurge;
+await loadRadar();
+assert.match(text('reth-stats'), /burnable=6\.000000 ETH/);
+assert.match(text('reth-stats'), /OK: immediate_burnable_surge/);
+assert.doesNotMatch(text('reth-stats'), /WARN: queue_locked_surge/);
+assert.doesNotMatch(text('reth-gates'), /WARN: legacy_stale_phantom/);
+
+// 6. Legacy 28th + 29th bundle WITHOUT burnable_collateral_audit renders with no stale badges.
+bundle = w60Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Saturn-1 EL Balance & DepositPool Watch \(EL Block \/ Verdict\)/);
+assert.match(
+  text('reth-stats'),
+  /Saturn-1 CL\+EL Joint Rolling Watch \(Tick \/ CL\+EL \/ Verdict\)/,
+);
+assert.doesNotMatch(details(), auditPattern);
+assert.doesNotMatch(details(), /WARN: queue_locked_surge/);
+assert.doesNotMatch(details(), /OK: immediate_burnable_surge/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 7. Fail-closed tamper & 503 matrix on 28th burnable_collateral_audit wipes ALL stale DOM!
+const badElBundles = [
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.reth_total_collateral_wei = '999';
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.deposit_pool_surge_is_queue_locked = false;
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.immediate_burnable_surge_detected = true;
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.legacy_excess_phantom_wei = '0';
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.legacy_stale_address_phantom_detected = false;
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.resolved_deposit_pool_address =
+      '0x1111111111111111111111111111111111111111';
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.rocket_deposit_pool_key_bytes32 = '0x' + '1'.repeat(64);
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.extra = '1';
+  }),
+  mutateAllThree(w60El1Wei, 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.deposit_pool_balance_wei = 1.5;
+  }),
+  mutateOne(w60El1Wei, 'summary', 'reth_saturn_el_balance_watch', m => {
+    m.burnable_collateral_audit.deposit_pool_surge_is_queue_locked = false;
+  }),
+  {...w60El1Wei, [rethBurnPath]: 503},
+];
+for (const bad of badElBundles) {
+  bundle = w60El1Wei;
+  await loadRadar();
+  assert.match(text('reth-stats'), auditPattern);
+  assert.match(text('reth-gates'), /WARN: queue_locked_surge/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), auditPattern);
+  assert.doesNotMatch(details(), /WARN: queue_locked_surge/);
+  assert.doesNotMatch(details(), /0xce152942/);
+}
+
+// 8. Fail-closed tamper & 503 matrix on 29th burnable_collateral_audit wipes ALL stale DOM!
+const badJointBundles = [
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.provenance.el_requests_used = 2;
+    m.provenance.total_requests_used = m.provenance.beacon_requests_used + 2;
+    m.el_snapshot.source_el_requests_used = 2;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.reth_total_collateral_wei = '999';
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.immediately_burnable_eth_wei = '2';
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.queue_locked_deposit_pool_wei = '1';
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.conservation_verified = false;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.deposit_pool_surge_is_queue_locked = false;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.immediate_burnable_surge_detected = true;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.legacy_excess_phantom_wei = '1';
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.legacy_stale_address_phantom_detected = false;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.resolved_deposit_pool_address =
+      '0x0000000000000000000000000000000000000000';
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.deposit_pool_upgraded_from_legacy = false;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    delete m.burnable_collateral_audit.conservation_verified;
+  }),
+  mutateAllThree(w60Joint1Wei, 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.reth_contract_eth_balance_wei = 1.5;
+  }),
+  mutateOne(w60Joint1Wei, 'reth-burn', 'reth_saturn_joint_watch', m => {
+    m.burnable_collateral_audit.deposit_pool_surge_is_queue_locked = false;
+  }),
+  {...w60Joint1Wei, [rethBurnPath]: 503},
+];
+for (const bad of badJointBundles) {
+  bundle = w60Joint1Wei;
+  await loadRadar();
+  assert.match(text('reth-stats'), auditPattern);
+  assert.match(text('reth-gates'), /WARN: queue_locked_surge/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), auditPattern);
+  assert.doesNotMatch(details(), /WARN: queue_locked_surge/);
+  assert.doesNotMatch(details(), /0xce152942/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w60El1Wei": w60_el_1wei_bundle,
+                "w60ElSubMicro": w60_el_submicro_bundle,
+                "w60ElRealSurge": w60_el_surge_bundle,
+                "w60JointBase": w60_joint_base_bundle,
+                "jointAudit1Wei": joint_audit_1wei,
+                "jointAuditRealSurge": joint_audit_real_surge,
+                "w60Legacy": w60_legacy_bundle,
             }
         ),
         capture_output=True,

@@ -1805,6 +1805,12 @@ const saturnElWatchSectionKeysWithAudit = [
   ...saturnElWatchSectionKeys,
   "burnable_collateral_audit",
 ];
+const saturnRocketStorageAddress = "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46";
+const saturnRocketDepositPoolKeyBytes32 =
+  "0x65dd923ddfc8d8ae6088f80077201d2403cbd565f0ba25e09841e2799ec90bb2";
+const saturnLegacyDepositPoolAddress = "0xdd3f50f8a6cafbe9b31a427582963f465e745af8";
+const saturnRethTokenAddress = "0xae78736cd615f374d3085123a210448e74fc6393";
+const saturnAuditUint256Max = (1n << 256n) - 1n;
 const saturnElWatchBurnableAuditKeys = [
   "rocket_storage_address",
   "rocket_deposit_pool_key_bytes32",
@@ -2008,6 +2014,10 @@ const saturnJointWatchSectionKeys = [
   "promotion_evaluated",
   "counts_toward_direct_5bps_gate",
   "report_sha256",
+];
+const saturnJointWatchSectionKeysWithAudit = [
+  ...saturnJointWatchSectionKeys,
+  "burnable_collateral_audit",
 ];
 const saturnJointWatchProvenanceKeys = [
   "chain_id",
@@ -2507,6 +2517,14 @@ function formatWeiToEth6(weiStr) {
     .toString()
     .padStart(6, "0");
   return `${whole.toString()}.${frac}`;
+}
+
+function formatWeiExactOrEth6(weiStr) {
+  const wei = BigInt(weiStr);
+  if (wei < 1_000_000_000_000n) {
+    return `${fmtInt(wei.toString())} wei`;
+  }
+  return `${formatWeiToEth6(weiStr)} ETH`;
 }
 
 function formatSignedWeiToEth6(weiStr) {
@@ -8739,6 +8757,115 @@ function isValidSaturnUnlockWatcher(section) {
   );
 }
 
+function isValidBurnableCollateralAudit(
+  audit,
+  currDp,
+  expectedSurge,
+  surgeThresh,
+  expectedResolvedAddr = null,
+) {
+  if (
+    !hasExactKeys(audit, saturnElWatchBurnableAuditKeys) ||
+    audit.rocket_storage_address !== saturnRocketStorageAddress ||
+    audit.rocket_deposit_pool_key_bytes32 !== saturnRocketDepositPoolKeyBytes32 ||
+    typeof audit.resolved_deposit_pool_address !== "string" ||
+    !lowerAddrPattern.test(audit.resolved_deposit_pool_address) ||
+    audit.resolved_deposit_pool_address === depositProbeZeroAddr ||
+    (expectedResolvedAddr !== null &&
+      expectedResolvedAddr !== undefined &&
+      audit.resolved_deposit_pool_address !== expectedResolvedAddr) ||
+    audit.legacy_deposit_pool_address !== saturnLegacyDepositPoolAddress ||
+    typeof audit.deposit_pool_upgraded_from_legacy !== "boolean" ||
+    audit.reth_token_address !== saturnRethTokenAddress ||
+    !isUintStr(audit.deposit_pool_balance_wei) ||
+    !isUintStr(audit.deposit_pool_excess_balance_wei) ||
+    (audit.deposit_pool_node_balance_wei !== null &&
+      !isUintStr(audit.deposit_pool_node_balance_wei)) ||
+    !isUintStr(audit.queue_locked_deposit_pool_wei) ||
+    !isUintStr(audit.reth_contract_eth_balance_wei) ||
+    !isUintStr(audit.reth_total_collateral_wei) ||
+    !isUintStr(audit.immediately_burnable_eth_wei) ||
+    audit.conservation_verified !== true ||
+    (audit.legacy_deposit_pool_excess_balance_wei !== null &&
+      !isUintStr(audit.legacy_deposit_pool_excess_balance_wei)) ||
+    (audit.legacy_excess_phantom_wei !== null && !isUintStr(audit.legacy_excess_phantom_wei)) ||
+    typeof audit.legacy_stale_address_phantom_detected !== "boolean" ||
+    typeof audit.deposit_pool_surge_is_queue_locked !== "boolean" ||
+    typeof audit.immediate_burnable_surge_detected !== "boolean"
+  ) {
+    return false;
+  }
+
+  const upgraded = audit.resolved_deposit_pool_address !== audit.legacy_deposit_pool_address;
+  if (audit.deposit_pool_upgraded_from_legacy !== upgraded) {
+    return false;
+  }
+
+  const auditDp = BigInt(audit.deposit_pool_balance_wei);
+  const auditExcess = BigInt(audit.deposit_pool_excess_balance_wei);
+  const auditLocked = BigInt(audit.queue_locked_deposit_pool_wei);
+  const auditRethBal = BigInt(audit.reth_contract_eth_balance_wei);
+  const auditTotalColl = BigInt(audit.reth_total_collateral_wei);
+  const auditImm = BigInt(audit.immediately_burnable_eth_wei);
+  if (
+    auditDp > saturnAuditUint256Max ||
+    auditExcess > saturnAuditUint256Max ||
+    auditLocked > saturnAuditUint256Max ||
+    auditRethBal > saturnAuditUint256Max ||
+    auditTotalColl > saturnAuditUint256Max ||
+    auditImm > saturnAuditUint256Max ||
+    (audit.deposit_pool_node_balance_wei !== null &&
+      BigInt(audit.deposit_pool_node_balance_wei) > saturnAuditUint256Max)
+  ) {
+    return false;
+  }
+
+  if (
+    auditDp !== currDp ||
+    auditExcess > auditDp ||
+    auditLocked !== auditDp - auditExcess ||
+    auditTotalColl !== auditRethBal + auditExcess ||
+    auditImm !== auditTotalColl
+  ) {
+    return false;
+  }
+
+  if (audit.legacy_deposit_pool_excess_balance_wei === null) {
+    if (
+      audit.legacy_excess_phantom_wei !== null ||
+      audit.legacy_stale_address_phantom_detected !== false
+    ) {
+      return false;
+    }
+  } else {
+    if (audit.legacy_excess_phantom_wei === null) {
+      return false;
+    }
+    const legacyExcess = BigInt(audit.legacy_deposit_pool_excess_balance_wei);
+    const legacyPhantom = BigInt(audit.legacy_excess_phantom_wei);
+    if (legacyExcess > saturnAuditUint256Max || legacyPhantom > saturnAuditUint256Max) {
+      return false;
+    }
+    if (!upgraded && legacyExcess !== auditExcess) {
+      return false;
+    }
+    const expectedPhantom = legacyExcess > auditExcess ? legacyExcess - auditExcess : 0n;
+    const expectedStalePhantom = upgraded && expectedPhantom > 0n;
+    if (
+      legacyPhantom !== expectedPhantom ||
+      audit.legacy_stale_address_phantom_detected !== expectedStalePhantom
+    ) {
+      return false;
+    }
+  }
+
+  return (
+    audit.deposit_pool_surge_is_queue_locked ===
+      (expectedSurge && auditImm < surgeThresh && auditLocked > 0n) &&
+    audit.immediate_burnable_surge_detected === (auditImm >= surgeThresh)
+  );
+}
+
 function isValidSaturnElBalanceWatch(section) {
   if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
   if (hasUnlockedNestedAuthority(section)) return false;
@@ -8759,7 +8886,8 @@ function isValidSaturnElBalanceWatch(section) {
       section.el_watch_verdict == null &&
       section.material_activity_detected == null &&
       section.summary == null &&
-      section.megapools == null;
+      section.megapools == null &&
+      section.burnable_collateral_audit == null;
   }
   const hasBurnableAudit = Object.hasOwn(section, "burnable_collateral_audit");
   if (
@@ -8826,8 +8954,9 @@ function isValidSaturnElBalanceWatch(section) {
   if (prov.capture_mode === "offline_snapshot") {
     if (prov.el_requests_used !== 0 || prov.rpc_url_redacted !== null) return false;
   } else {
+    const minLiveElRequests = hasBurnableAudit ? 3 : 2;
     if (
-      prov.el_requests_used < 2 ||
+      prov.el_requests_used < minLiveElRequests ||
       prov.el_requests_used > 6 ||
       typeof prov.rpc_url_redacted !== "string" ||
       !prov.rpc_url_redacted.startsWith("https://")
@@ -9196,48 +9325,14 @@ function isValidSaturnElBalanceWatch(section) {
   if (hasBurnableAudit) {
     const audit = section.burnable_collateral_audit;
     if (
-      !hasExactKeys(audit, saturnElWatchBurnableAuditKeys) ||
-      audit.rocket_storage_address !== "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46" ||
-      typeof audit.rocket_deposit_pool_key_bytes32 !== "string" ||
-      !lowerHash32Pattern.test(audit.rocket_deposit_pool_key_bytes32) ||
-      audit.resolved_deposit_pool_address !== prov.deposit_pool_address ||
-      audit.legacy_deposit_pool_address !== "0xdd3f50f8a6cafbe9b31a427582963f465e745af8" ||
-      audit.deposit_pool_upgraded_from_legacy !==
-        (audit.resolved_deposit_pool_address !== audit.legacy_deposit_pool_address) ||
-      audit.reth_token_address !== "0xae78736cd615f374d3085123a210448e74fc6393" ||
-      !isUintStr(audit.deposit_pool_balance_wei) ||
-      !isUintStr(audit.deposit_pool_excess_balance_wei) ||
-      (audit.deposit_pool_node_balance_wei !== null &&
-        !isUintStr(audit.deposit_pool_node_balance_wei)) ||
-      !isUintStr(audit.queue_locked_deposit_pool_wei) ||
-      !isUintStr(audit.reth_contract_eth_balance_wei) ||
-      !isUintStr(audit.reth_total_collateral_wei) ||
-      !isUintStr(audit.immediately_burnable_eth_wei) ||
-      audit.conservation_verified !== true ||
-      (audit.legacy_deposit_pool_excess_balance_wei !== null &&
-        !isUintStr(audit.legacy_deposit_pool_excess_balance_wei)) ||
-      (audit.legacy_excess_phantom_wei !== null && !isUintStr(audit.legacy_excess_phantom_wei)) ||
-      typeof audit.legacy_stale_address_phantom_detected !== "boolean" ||
-      typeof audit.deposit_pool_surge_is_queue_locked !== "boolean" ||
-      typeof audit.immediate_burnable_surge_detected !== "boolean"
-    ) {
-      return false;
-    }
-    const auditDp = BigInt(audit.deposit_pool_balance_wei);
-    const auditExcess = BigInt(audit.deposit_pool_excess_balance_wei);
-    const auditLocked = BigInt(audit.queue_locked_deposit_pool_wei);
-    const auditRethBal = BigInt(audit.reth_contract_eth_balance_wei);
-    const auditTotalColl = BigInt(audit.reth_total_collateral_wei);
-    const auditImm = BigInt(audit.immediately_burnable_eth_wei);
-    if (
-      auditDp !== currDp ||
-      auditExcess > auditDp ||
-      auditLocked !== auditDp - auditExcess ||
-      auditTotalColl !== auditRethBal + auditExcess ||
-      auditImm !== auditTotalColl ||
-      audit.deposit_pool_surge_is_queue_locked !==
-        (expectedSurge && auditImm < surgeThresh && auditLocked > 0n) ||
-      audit.immediate_burnable_surge_detected !== (auditImm >= surgeThresh)
+      !isValidBurnableCollateralAudit(
+        audit,
+        currDp,
+        expectedSurge,
+        surgeThresh,
+        prov.deposit_pool_address,
+      ) ||
+      currEl.deposit_pool_excess_wei !== audit.deposit_pool_excess_balance_wei
     ) {
       return false;
     }
@@ -9318,10 +9413,14 @@ function isValidSaturnJointWatch(section) {
       section.joint_verdict == null &&
       section.material_activity_detected == null &&
       section.summary == null &&
-      section.megapools == null;
+      section.megapools == null &&
+      section.burnable_collateral_audit == null;
   }
+  const hasBurnableAudit = Object.hasOwn(section, "burnable_collateral_audit");
   if (
-    !hasExactKeys(section, saturnJointWatchSectionKeys) ||
+    !(hasBurnableAudit
+      ? hasExactKeys(section, saturnJointWatchSectionKeysWithAudit)
+      : hasExactKeys(section, saturnJointWatchSectionKeys)) ||
     section.schema !== "oasis.reth-saturn-joint-watch.v1" ||
     typeof section.disclaimer !== "string" ||
     section.disclaimer.trim() === "" ||
@@ -9406,12 +9505,13 @@ function isValidSaturnJointWatch(section) {
     return false;
   }
   if (prov.capture_mode === "live_joint_refresh") {
+    const minLiveElRequests = hasBurnableAudit ? 3 : 2;
     if (
       prov.cl_capture_mode !== "live_beacon_refresh" ||
       prov.el_capture_mode !== "live_el_probe" ||
       prov.beacon_requests_used < 1 ||
       prov.beacon_requests_used > 6 ||
-      prov.el_requests_used < 2 ||
+      prov.el_requests_used < minLiveElRequests ||
       prov.el_requests_used > 6 ||
       !isRedactedHttpsUrl(prov.beacon_url_redacted) ||
       !isRedactedHttpsUrl(prov.el_rpc_url_redacted)
@@ -9705,6 +9805,19 @@ function isValidSaturnJointWatch(section) {
   if (
     elSnap.deposit_pool_surge_detected !== expectedDpSurge ||
     elSnap.el_watch_verdict !== expectedElVerdict
+  ) {
+    return false;
+  }
+
+  if (
+    hasBurnableAudit &&
+    !isValidBurnableCollateralAudit(
+      section.burnable_collateral_audit,
+      currDp,
+      expectedDpSurge,
+      surgeThresh,
+      null,
+    )
   ) {
     return false;
   }
@@ -11096,6 +11209,55 @@ function formatAttributionBucketDetail(bucket) {
   return `receipts=${fmtInt(bucket.total_receipts)} · reth_burned_wei=${fmtInt(bucket.total_reth_burned_wei)} · ${classes}`;
 }
 
+function formatBurnableCollateralAuditText(audit) {
+  const parts = [
+    `RocketStorage dp=${short(audit.resolved_deposit_pool_address, 10)} (upgraded=${audit.deposit_pool_upgraded_from_legacy})`,
+    `burnable=${formatWeiExactOrEth6(audit.immediately_burnable_eth_wei)} (0-wei conservation=${audit.conservation_verified})`,
+    `queue_locked=${formatWeiExactOrEth6(audit.queue_locked_deposit_pool_wei)} / ${formatWeiExactOrEth6(audit.deposit_pool_balance_wei)} (excess=${formatWeiExactOrEth6(audit.deposit_pool_excess_balance_wei)})`,
+  ];
+  if (audit.deposit_pool_node_balance_wei !== null) {
+    parts.push(`node_queue=${formatWeiExactOrEth6(audit.deposit_pool_node_balance_wei)}`);
+  }
+  if (audit.legacy_excess_phantom_wei !== null) {
+    parts.push(`legacy_phantom=${formatWeiExactOrEth6(audit.legacy_excess_phantom_wei)}`);
+  }
+  const flags = [];
+  if (audit.deposit_pool_surge_is_queue_locked) flags.push("WARN: queue_locked_surge");
+  if (audit.immediate_burnable_surge_detected) flags.push("OK: immediate_burnable_surge");
+  if (audit.legacy_stale_address_phantom_detected) flags.push("WARN: legacy_stale_phantom");
+  if (flags.length > 0) {
+    parts.push(flags.join(" · "));
+  } else {
+    parts.push("queue_locked_surge=false · immediate_burnable_surge=false");
+  }
+  return parts.join(" · ");
+}
+
+function formatBurnableCollateralAuditBadges(audit) {
+  const badges = [
+    badgeHtml(`RocketStorage=${short(audit.resolved_deposit_pool_address, 10)}`),
+  ];
+  if (audit.deposit_pool_upgraded_from_legacy) {
+    badges.push(badgeHtml("dp_upgraded=true"));
+  }
+  badges.push(badgeHtml(`burnable=${formatWeiExactOrEth6(audit.immediately_burnable_eth_wei)}`));
+  badges.push(badgeHtml(`queue_locked=${formatWeiExactOrEth6(audit.queue_locked_deposit_pool_wei)}`));
+  if (audit.deposit_pool_node_balance_wei !== null) {
+    badges.push(badgeHtml(`node_queue=${formatWeiExactOrEth6(audit.deposit_pool_node_balance_wei)}`));
+  }
+  if (audit.deposit_pool_surge_is_queue_locked) {
+    badges.push(badgeHtml("WARN: queue_locked_surge"));
+  }
+  if (audit.immediate_burnable_surge_detected) {
+    badges.push(badgeHtml("OK: immediate_burnable_surge"));
+  }
+  if (audit.legacy_stale_address_phantom_detected) {
+    badges.push(badgeHtml("WARN: legacy_stale_phantom"));
+  }
+  badges.push(badgeHtml(`0-wei conservation=${audit.conservation_verified}`));
+  return badges;
+}
+
 function renderRethBurn(rethBurn) {
   const mp = rethBurn.reth_minipool_oracle ?? null;
   const wf = rethBurn.reth_wsteth_forward ?? null;
@@ -11772,6 +11934,12 @@ function renderRethBurn(rethBurn) {
         value: `CL ${clJoinText} · el_requests_used=${fmtInt(prov.el_requests_used)} (${prov.capture_mode}) · USD 0 · observation_only=${sebw.observation_only}`,
       },
     );
+    if (Object.hasOwn(sebw, "burnable_collateral_audit") && sebw.burnable_collateral_audit) {
+      statsCards.push({
+        label: "Saturn-1 EL Balance & DepositPool Watch (RocketStorage / Burnable Audit)",
+        value: formatBurnableCollateralAuditText(sebw.burnable_collateral_audit),
+      });
+    }
   }
   if (sjw?.available) {
     const prov = sjw.provenance;
@@ -11802,6 +11970,12 @@ function renderRethBurn(rethBurn) {
         value: `earliest ${earliestText} · next_check=${s.next_recommended_check_utc} (${formatCountdownSeconds(s.next_recommended_check_seconds)}) · total_requests_used=${fmtInt(prov.total_requests_used)} (${fmtInt(prov.beacon_requests_used)} CL + ${fmtInt(prov.el_requests_used)} EL, ${prov.capture_mode}) · USD 0 · observation_only=${sjw.observation_only}`,
       },
     );
+    if (Object.hasOwn(sjw, "burnable_collateral_audit") && sjw.burnable_collateral_audit) {
+      statsCards.push({
+        label: "Saturn-1 CL+EL Joint Rolling Watch (RocketStorage / Burnable Audit)",
+        value: formatBurnableCollateralAuditText(sjw.burnable_collateral_audit),
+      });
+    }
   }
   if (ldr?.available) {
     const crossoverText = ldr.dual_vs_single_crossover_base_fee_wei !== null
@@ -13411,6 +13585,18 @@ function renderRethBurn(rethBurn) {
           esc(sebwBalText),
         ],
       );
+      if (Object.hasOwn(sebw, "burnable_collateral_audit") && sebw.burnable_collateral_audit) {
+        const auditText = formatBurnableCollateralAuditText(sebw.burnable_collateral_audit);
+        detailLines.push(`Saturn-1 EL Balance & DepositPool Watch Burnable Audit: ${auditText}`);
+        tableRows.push([
+          esc("Saturn-1 EL Balance & DepositPool Watch (RocketStorage / Burnable Audit)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            ...formatBurnableCollateralAuditBadges(sebw.burnable_collateral_audit),
+          ].join(" "),
+          esc(auditText),
+        ]);
+      }
     } else if (sebw !== null) {
       detailLines.push("Saturn-1 EL Balance & DepositPool Watch: Not loaded");
       tableRows.push([
@@ -13484,6 +13670,18 @@ function renderRethBurn(rethBurn) {
           esc(sjwBalText),
         ],
       );
+      if (Object.hasOwn(sjw, "burnable_collateral_audit") && sjw.burnable_collateral_audit) {
+        const auditText = formatBurnableCollateralAuditText(sjw.burnable_collateral_audit);
+        detailLines.push(`Saturn-1 CL+EL Joint Rolling Watch Burnable Audit: ${auditText}`);
+        tableRows.push([
+          esc("Saturn-1 CL+EL Joint Rolling Watch (RocketStorage / Burnable Audit)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            ...formatBurnableCollateralAuditBadges(sjw.burnable_collateral_audit),
+          ].join(" "),
+          esc(auditText),
+        ]);
+      }
     } else if (sjw !== null) {
       detailLines.push("Saturn-1 CL+EL Joint Rolling Watch: Not loaded");
       tableRows.push([
