@@ -85,12 +85,14 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
     DEFAULT_BRIBE_SHARE_BPS,
     DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     DEFAULT_SPLIT_GRID_STEPS,
     DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     DUAL_DEEP_2TX_PLAN_SCHEMA,
     EXTERNAL_SINGLE_TX_INCUMBENT,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     MAX_PER_CROSSED_TICK_GAS,
     MAX_SPLIT_GRID_STEPS,
     MIN_SPLIT_GRID_STEPS,
@@ -328,6 +330,24 @@ _PARAMETERS_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = frozenset(
         "ekubo_per_crossed_tick_gas",
         "wsteth_per_crossed_tick_gas",
     }
+)
+_PARAMETERS_KEYS_MIN_DUAL_LEG: Final[frozenset[str]] = frozenset(
+    {
+        *_PARAMETERS_KEYS,
+        "min_dual_leg_reth_wei",
+    }
+)
+_PARAMETERS_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG: Final[frozenset[str]] = frozenset(
+    {
+        *_PARAMETERS_KEYS_DYNAMIC_TICK_GAS,
+        "min_dual_leg_reth_wei",
+    }
+)
+_VALID_PARAMETERS_KEY_SETS: Final[tuple[frozenset[str], ...]] = (
+    _PARAMETERS_KEYS,
+    _PARAMETERS_KEYS_DYNAMIC_TICK_GAS,
+    _PARAMETERS_KEYS_MIN_DUAL_LEG,
+    _PARAMETERS_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG,
 )
 _LEDGER_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -665,6 +685,26 @@ class _PythonFallbackDualDeep2TxBridge:
             low=0,
             high=MAX_PER_CROSSED_TICK_GAS,
         )
+        raw_min_leg = request.get("min_dual_leg_reth_wei", "0")
+        if type(raw_min_leg) is int:
+            min_dual_leg = _strict_int(
+                raw_min_leg,
+                "request.min_dual_leg_reth_wei",
+                low=0,
+                high=MAX_MIN_DUAL_LEG_RETH_WEI,
+            )
+        elif type(raw_min_leg) is str and _NONNEG_DEC_RE.fullmatch(raw_min_leg) is not None:
+            min_dual_leg = _strict_int(
+                int(raw_min_leg, 10),
+                "request.min_dual_leg_reth_wei",
+                low=0,
+                high=MAX_MIN_DUAL_LEG_RETH_WEI,
+            )
+        else:
+            raise ValueError(
+                f"request.min_dual_leg_reth_wei must be int or canonical decimal string, "
+                f"got {raw_min_leg!r}"
+            )
         dynamic_tick_gas = ek_tick_gas > 0 or ws_tick_gas > 0
         py_report = analyze_dual_deep_whale_splits(
             cl_probe=self._cl_probe,
@@ -682,6 +722,7 @@ class _PythonFallbackDualDeep2TxBridge:
             bribe_share_bps=int(request["bribe_share_bps"]),
             split_grid_steps=int(request["split_grid_steps"]),
             min_net_profit_wei=int(request["min_net_profit_wei"], 10),
+            min_dual_leg_reth_wei=min_dual_leg,
             recommend_1tx_savings_threshold_wei=int(
                 request["recommend_1tx_savings_threshold_wei"], 10
             ),
@@ -706,6 +747,8 @@ class _PythonFallbackDualDeep2TxBridge:
         if dynamic_tick_gas:
             params_body["ekubo_per_crossed_tick_gas"] = ek_tick_gas
             params_body["wsteth_per_crossed_tick_gas"] = ws_tick_gas
+        if min_dual_leg > 0:
+            params_body["min_dual_leg_reth_wei"] = str(min_dual_leg)
         body: dict[str, Any] = {
             "schema": RUST_DUAL_DEEP_2TX_SCHEMA,
             "shadow_only": True,
@@ -1606,6 +1649,7 @@ def build_dual_deep_2tx_shadow_bundle(
     wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     reference_timestamp_override: int | None = None,
     verify_input_sha256: bool = True,
     verify_python_parity: bool = False,
@@ -1639,6 +1683,12 @@ def build_dual_deep_2tx_shadow_bundle(
     )
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=1, high=UINT256_MAX
+    )
+    checked_min_dual_leg = _strict_int(
+        min_dual_leg_reth_wei,
+        "min_dual_leg_reth_wei",
+        low=0,
+        high=MAX_MIN_DUAL_LEG_RETH_WEI,
     )
     checked_ek_tick_gas = _strict_int(
         ekubo_per_crossed_tick_gas,
@@ -1745,6 +1795,7 @@ def build_dual_deep_2tx_shadow_bundle(
         bribe_share_bps=checked_bribe_bps,
         split_grid_steps=checked_grid_steps,
         min_net_profit_wei=checked_min_profit,
+        min_dual_leg_reth_wei=checked_min_dual_leg,
         recommend_1tx_savings_threshold_wei=DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
         verify_input_sha256=verify_input_sha256,
         verify_python_parity=verify_python_parity,
@@ -1984,6 +2035,8 @@ def build_dual_deep_2tx_shadow_bundle(
     if dynamic_tick_gas:
         parameters_doc["ekubo_per_crossed_tick_gas"] = checked_ek_tick_gas
         parameters_doc["wsteth_per_crossed_tick_gas"] = checked_ws_tick_gas
+    if checked_min_dual_leg > 0:
+        parameters_doc["min_dual_leg_reth_wei"] = checked_min_dual_leg
 
     body: dict[str, Any] = {
         "schema": SHADOW_BUNDLE_SCHEMA,
@@ -2370,12 +2423,10 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
     if not isinstance(params, Mapping):
         return False
     param_keys = set(params.keys())
-    if param_keys == _PARAMETERS_KEYS:
-        dynamic_tick_gas = False
-    elif param_keys == _PARAMETERS_KEYS_DYNAMIC_TICK_GAS:
-        dynamic_tick_gas = True
-    else:
+    if param_keys not in _VALID_PARAMETERS_KEY_SETS:
         return False
+    dynamic_tick_gas = "ekubo_per_crossed_tick_gas" in params
+    has_min_dual_leg = "min_dual_leg_reth_wei" in params
     ek_tick_gas = 0
     ws_tick_gas = 0
     if dynamic_tick_gas:
@@ -2391,6 +2442,12 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             return False
         ek_tick_gas = raw_ek_tg
         ws_tick_gas = raw_ws_tg
+    min_dual_leg = 0
+    if has_min_dual_leg:
+        raw_min_leg = params["min_dual_leg_reth_wei"]
+        if type(raw_min_leg) is not int or not (1 <= raw_min_leg <= MAX_MIN_DUAL_LEG_RETH_WEI):
+            return False
+        min_dual_leg = raw_min_leg
     raw_exec = params["executor_address"]
     if type(raw_exec) is not str:
         return False
@@ -2451,6 +2508,27 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
         return False
     if not _is_nonneg_int(plan.get("policy_max_bribe_wei")):
         return False
+    if min_dual_leg > 0:
+        if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+            plan_ek_reth = plan.get("ekubo_reth_wei")
+            plan_ws_reth = plan.get("wsteth_reth_wei")
+            if (
+                type(plan_ek_reth) is not int
+                or type(plan_ws_reth) is not int
+                or plan_ek_reth < min_dual_leg
+                or plan_ws_reth < min_dual_leg
+            ):
+                return False
+        if plan.get("dual_2tx_feasible") is True:
+            dual_ek_reth = plan.get("dual_2tx_ekubo_reth_wei")
+            dual_ws_reth = plan.get("dual_2tx_wsteth_reth_wei")
+            if (
+                type(dual_ek_reth) is not int
+                or type(dual_ws_reth) is not int
+                or dual_ek_reth < min_dual_leg
+                or dual_ws_reth < min_dual_leg
+            ):
+                return False
 
     # 4. provenance
     prov = payload["provenance"]
@@ -2838,6 +2916,16 @@ def render_dual_deep_2tx_shadow_bundle_markdown(report: Mapping[str, Any]) -> st
         "| Metric | Value |",
         "| --- | --- |",
         f"| Surge Deposit | `{_fmt_eth(params['surge_deposit_eth_wei'])} ETH` |",
+        *(
+            (
+                (
+                    f"| Min Dual-Leg Floor | `{_fmt_eth(params['min_dual_leg_reth_wei'])} rETH` "
+                    f"(`{params['min_dual_leg_reth_wei']}` wei) |"
+                ),
+            )
+            if "min_dual_leg_reth_wei" in params
+            else ()
+        ),
         f"| Selected Plan | `{plan['selected_plan']}` (`tx_count={bundle['tx_count']}`) |",
         f"| Selected Net Profit | `{_fmt_eth(plan['selected_net_profit_wei'])} ETH` |",
         f"| Policy Max Bribe | `{_fmt_eth(plan['policy_max_bribe_wei'])} ETH` |",

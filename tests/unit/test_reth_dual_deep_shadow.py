@@ -75,8 +75,11 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
     verify_dual_deep_2tx_shadow_bundle_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     MAX_PER_CROSSED_TICK_GAS,
     OSAKA_WHALE_DRILL_SCHEMA,
+    RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
     STRATEGY_EKUBO_DIRECT_ONLY,
     STRATEGY_WSTETH_TWO_HOP_ONLY,
@@ -2269,4 +2272,292 @@ def test_dynamic_cross_tick_gas_tamper_matrix(rust_bridge: FastpathBridge) -> No
     for name, mutated in tamper_cases:
         assert verify_dual_deep_2tx_shadow_bundle_report(mutated) is False, (
             f"dynamic tick gas tamper case {name!r} unexpectedly passed verification"
+        )
+
+
+def test_min_dual_leg_floor_zero_compat_all_4_combos_wave58_7eth_regression_and_cli(
+    rust_bridge: FastpathBridge,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Default 0 is bit-identical; 4 combos match Rust == Python; 7 ETH dust leg fixed; CLI ok."""
+    probe = _make_cl_probe()
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    drill = _make_osaka_whale_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    # 1. Default omitted vs explicit min_dual_leg_reth_wei=0: 100% bit-for-bit identical.
+    b_omitted = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=109 * WAD,
+        verify_python_parity=True,
+        perf_counter_ns=_make_deterministic_perf_clock(),
+    )
+    b_zero = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=109 * WAD,
+        min_dual_leg_reth_wei=DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+        verify_python_parity=True,
+        perf_counter_ns=_make_deterministic_perf_clock(),
+    )
+    assert "min_dual_leg_reth_wei" not in b_omitted["parameters"]
+    assert canonical_json(b_omitted) == canonical_json(b_zero)
+    assert b_omitted["report_sha256"] == b_zero["report_sha256"]
+    md_omitted = render_dual_deep_2tx_shadow_bundle_markdown(b_omitted)
+    assert md_omitted == render_dual_deep_2tx_shadow_bundle_markdown(b_zero)
+    assert "Min Dual-Leg Floor" not in md_omitted
+
+    # 2. All 4 combinations (tick_gas == 0 vs 3305) x (min_dual_leg == 0 vs 0.1 rETH):
+    #    exact 0-wei Rust == Python fallback parity & valid verification.
+    for ek_tg, ws_tg in ((0, 0), (3_305, 3_305)):
+        for floor_wei in (0, RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI):
+            r_rust = build_dual_deep_2tx_shadow_bundle(
+                cl_probe=probe,
+                wsteth_pools=pools,
+                osaka_whale_drill=drill,
+                bridge=rust_bridge,
+                surge_deposit_eth_wei=109 * WAD,
+                ekubo_per_crossed_tick_gas=ek_tg,
+                wsteth_per_crossed_tick_gas=ws_tg,
+                min_dual_leg_reth_wei=floor_wei,
+                verify_python_parity=True,
+                perf_counter_ns=_make_deterministic_perf_clock(),
+            )
+            r_py = build_dual_deep_2tx_shadow_bundle(
+                cl_probe=probe,
+                wsteth_pools=pools,
+                osaka_whale_drill=drill,
+                bridge=None,
+                allow_python_fallback=True,
+                surge_deposit_eth_wei=109 * WAD,
+                ekubo_per_crossed_tick_gas=ek_tg,
+                wsteth_per_crossed_tick_gas=ws_tg,
+                min_dual_leg_reth_wei=floor_wei,
+                perf_counter_ns=_make_deterministic_perf_clock(),
+            )
+            _assert_no_floats(r_rust)
+            _assert_all_safety_flags(r_rust)
+            assert verify_dual_deep_2tx_shadow_bundle_report(r_rust) is True
+            assert verify_dual_deep_2tx_shadow_bundle_report(r_py) is True
+            assert r_rust["plan"] == r_py["plan"]
+            assert r_rust["shadow_bundle"] == r_py["shadow_bundle"]
+            assert r_rust["parameters"] == r_py["parameters"]
+            if floor_wei == 0:
+                assert "min_dual_leg_reth_wei" not in r_rust["parameters"]
+            else:
+                assert r_rust["parameters"]["min_dual_leg_reth_wei"] == floor_wei
+                assert r_rust["plan"]["ekubo_reth_wei"] >= floor_wei
+                assert r_rust["plan"]["wsteth_reth_wei"] >= floor_wei
+                md_f = render_dual_deep_2tx_shadow_bundle_markdown(r_rust)
+                assert "Min Dual-Leg Floor" in md_f
+                assert "0.100000 rETH" in md_f
+
+    # 3. Wave 58 7 ETH / 0.0765 Gwei dust-leg regression in shadow bundle:
+    #    floor=0 picks degenerate dual_2tx (264 B, wsteth < 0.1 rETH),
+    #    floor=0.1 rETH cleanly picks ekubo_direct_only (100 B).
+    probe_7 = _make_cl_probe(
+        ekubo_liquidity=60_000 * WAD,
+        ekubo_tick=-145_500,
+        base_fee_wei=76_500_000,
+    )
+    pools_7 = _make_wsteth_pools_snapshot(multi_v4=False, v4_tick=720, v4_liq=120 * WAD)
+    b7_no_floor = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_7,
+        wsteth_pools=pools_7,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=7 * WAD,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        min_dual_leg_reth_wei=0,
+        verify_python_parity=True,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(b7_no_floor) is True
+    assert b7_no_floor["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert b7_no_floor["shadow_bundle"]["total_calldata_bytes"] == DUAL_2TX_TOTAL_CALLDATA_BYTES
+    assert b7_no_floor["plan"]["wsteth_reth_wei"] < RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+
+    b7_floor = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_7,
+        wsteth_pools=pools_7,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=7 * WAD,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        verify_python_parity=True,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(b7_floor) is True
+    assert (
+        b7_floor["parameters"]["min_dual_leg_reth_wei"] == RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    )
+    assert b7_floor["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert b7_floor["shadow_bundle"]["tx_count"] == 1
+    assert b7_floor["shadow_bundle"]["total_calldata_bytes"] == ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+
+    # 4. Offline CLI --min-dual-leg-reth-wei flag & fail-closed validation.
+    p_probe = tmp_path / "probe7.json"
+    p_pools = tmp_path / "pools7.json"
+    p_probe.write_bytes(canonical_json(probe_7))
+    p_pools.write_bytes(canonical_json(pools_7))
+    out_j = tmp_path / "shadow7_floor.json"
+    out_m = tmp_path / "shadow7_floor.md"
+    rc = shadow_cli.main(
+        [
+            "--cl-probe-json",
+            str(p_probe),
+            "--wsteth-pools-json",
+            str(p_pools),
+            "--surge-deposit-eth",
+            "7",
+            "--ekubo-per-crossed-tick-gas",
+            "3305",
+            "--wsteth-per-crossed-tick-gas",
+            "3305",
+            "--min-dual-leg-reth-wei",
+            str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI),
+            "--verify-python-parity",
+            "--output-json",
+            str(out_j),
+            "--output-md",
+            str(out_m),
+        ],
+        bridge=rust_bridge,
+    )
+    assert rc == 0
+    capsys.readouterr()
+    cli_doc = loads_strict_json(out_j.read_bytes())
+    assert isinstance(cli_doc, Mapping)
+    assert verify_dual_deep_2tx_shadow_bundle_report(cli_doc) is True
+    assert cli_doc["parameters"]["min_dual_leg_reth_wei"] == RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    assert cli_doc["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert "Min Dual-Leg Floor" in out_m.read_text(encoding="utf-8")
+
+    # Invalid CLI / Namespace values rejected fail-closed.
+    for bad_cli in ("-1", str(MAX_MIN_DUAL_LEG_RETH_WEI + 1), "1.5"):
+        with pytest.raises(SystemExit) as exc_info:
+            shadow_cli.main(
+                [
+                    "--cl-probe-json",
+                    str(p_probe),
+                    "--wsteth-pools-json",
+                    str(p_pools),
+                    "--min-dual-leg-reth-wei",
+                    bad_cli,
+                    "--output-json",
+                    str(tmp_path / f"bad_{bad_cli}.json"),
+                ],
+                bridge=rust_bridge,
+            )
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+    parser = shadow_cli.build_arg_parser()
+    for bad_ns_val in (-1, MAX_MIN_DUAL_LEG_RETH_WEI + 1, True, 1.5, "100"):
+        ns = parser.parse_args(
+            [
+                "--cl-probe-json",
+                str(p_probe),
+                "--wsteth-pools-json",
+                str(p_pools),
+                "--output-json",
+                str(tmp_path / f"bad_ns_{type(bad_ns_val).__name__}_{bad_ns_val}.json"),
+            ]
+        )
+        ns.min_dual_leg_reth_wei = bad_ns_val
+        with pytest.raises(ValueError, match="--min-dual-leg-reth-wei"):
+            shadow_cli.execute_cli(ns, bridge=rust_bridge)
+
+
+def test_min_dual_leg_floor_tamper_matrix(rust_bridge: FastpathBridge) -> None:
+    """Fail-closed tamper matrix rejects 0-present, invalid types/bounds, and floor violations."""
+    probe = _make_cl_probe()
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    drill = _make_osaka_whale_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    clean_def = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=109 * WAD,
+    )
+    clean_floor = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=109 * WAD,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+    )
+    probe_7 = _make_cl_probe(
+        ekubo_liquidity=60_000 * WAD,
+        ekubo_tick=-145_500,
+        base_fee_wei=76_500_000,
+    )
+    pools_7 = _make_wsteth_pools_snapshot(multi_v4=False, v4_tick=720, v4_liq=120 * WAD)
+    clean_single_floor = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_7,
+        wsteth_pools=pools_7,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=7 * WAD,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean_def) is True
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean_floor) is True
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean_single_floor) is True
+
+    tamper_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # 1. Explicit 0 injected into default-0 or floor report.
+    m1 = copy.deepcopy(clean_def)
+    m1["parameters"]["min_dual_leg_reth_wei"] = 0
+    tamper_cases.append(("default_explicit_zero_floor", _reseal_report(m1)))
+
+    m2 = copy.deepcopy(clean_floor)
+    m2["parameters"]["min_dual_leg_reth_wei"] = 0
+    tamper_cases.append(("calibrated_forged_zero_floor", _reseal_report(m2)))
+
+    # 3-7. Invalid types & bounds.
+    for label, bad_val in (
+        ("floor_negative", -1),
+        ("floor_above_max", MAX_MIN_DUAL_LEG_RETH_WEI + 1),
+        ("floor_bool", True),
+        ("floor_float", 100.0),
+        ("floor_string", str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI)),
+    ):
+        mut = copy.deepcopy(clean_floor)
+        mut["parameters"]["min_dual_leg_reth_wei"] = bad_val
+        tamper_cases.append((label, _reseal_report(mut)))
+
+    # 8. Partial tick-gas key combined with min_dual_leg_reth_wei.
+    m8 = copy.deepcopy(clean_floor)
+    del m8["parameters"]["wsteth_per_crossed_tick_gas"]
+    tamper_cases.append(("partial_tick_gas_with_floor", _reseal_report(m8)))
+
+    # 9-10. Forged floor exceeding selected dual_2tx ekubo_reth_wei / wsteth_reth_wei.
+    ek_reth = int(clean_floor["plan"]["ekubo_reth_wei"])
+    ws_reth = int(clean_floor["plan"]["wsteth_reth_wei"])
+    m9 = copy.deepcopy(clean_floor)
+    m9["parameters"]["min_dual_leg_reth_wei"] = ek_reth + 1
+    tamper_cases.append(("dual_ekubo_leg_below_floor", _reseal_report(m9)))
+
+    m10 = copy.deepcopy(clean_floor)
+    m10["parameters"]["min_dual_leg_reth_wei"] = ws_reth + 1
+    tamper_cases.append(("dual_wsteth_leg_below_floor", _reseal_report(m10)))
+
+    # 11. Single-tx winner where dual_2tx_feasible=True but dual_2tx_wsteth_reth_wei < floor.
+    m11 = copy.deepcopy(clean_single_floor)
+    m11["parameters"]["min_dual_leg_reth_wei"] = int(m11["plan"]["dual_2tx_wsteth_reth_wei"]) + 1
+    tamper_cases.append(("single_winner_feasible_dual_leg_below_floor", _reseal_report(m11)))
+
+    for name, mutated in tamper_cases:
+        assert verify_dual_deep_2tx_shadow_bundle_report(mutated) is False, (
+            f"min_dual_leg_reth_wei tamper case {name!r} unexpectedly passed verification"
         )

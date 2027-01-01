@@ -68,6 +68,7 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
     verify_dual_deep_2tx_shadow_bundle_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     MAX_PER_CROSSED_TICK_GAS,
     MIN_TX_GAS,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
@@ -428,6 +429,24 @@ _SAMPLE_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = frozenset(
         "wsteth_per_crossed_tick_gas",
     }
 )
+_SAMPLE_KEYS_MIN_DUAL_LEG: Final[frozenset[str]] = frozenset(
+    {
+        *_SAMPLE_KEYS,
+        "min_dual_leg_reth_wei",
+    }
+)
+_SAMPLE_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG: Final[frozenset[str]] = frozenset(
+    {
+        *_SAMPLE_KEYS_DYNAMIC_TICK_GAS,
+        "min_dual_leg_reth_wei",
+    }
+)
+_VALID_SAMPLE_KEY_SETS: Final[tuple[frozenset[str], ...]] = (
+    _SAMPLE_KEYS,
+    _SAMPLE_KEYS_DYNAMIC_TICK_GAS,
+    _SAMPLE_KEYS_MIN_DUAL_LEG,
+    _SAMPLE_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG,
+)
 
 
 class StrictJsonError(ValueError):
@@ -628,6 +647,7 @@ def _extract_sample_record(
     tx_calldata_shas = [str(tx["calldata_sha256"]) for tx in txs]
     selected_plan = str(plan["selected_plan"])
     dynamic_tick_gas = "ekubo_per_crossed_tick_gas" in params
+    has_min_dual_leg = "min_dual_leg_reth_wei" in params
     effective_sequential_2tx_gas = (
         int(sb["total_estimated_gas"])
         if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
@@ -696,6 +716,8 @@ def _extract_sample_record(
     if dynamic_tick_gas:
         sample["ekubo_per_crossed_tick_gas"] = int(params["ekubo_per_crossed_tick_gas"])
         sample["wsteth_per_crossed_tick_gas"] = int(params["wsteth_per_crossed_tick_gas"])
+    if has_min_dual_leg:
+        sample["min_dual_leg_reth_wei"] = int(params["min_dual_leg_reth_wei"])
     return sample
 
 
@@ -1423,12 +1445,10 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
     if not isinstance(sample, Mapping):
         return False
     sample_keys = set(sample.keys())
-    if sample_keys == _SAMPLE_KEYS:
-        dynamic_tick_gas = False
-    elif sample_keys == _SAMPLE_KEYS_DYNAMIC_TICK_GAS:
-        dynamic_tick_gas = True
-    else:
+    if sample_keys not in _VALID_SAMPLE_KEY_SETS:
         return False
+    dynamic_tick_gas = "ekubo_per_crossed_tick_gas" in sample
+    has_min_dual_leg = "min_dual_leg_reth_wei" in sample
     if dynamic_tick_gas:
         ek_tick_gas = sample["ekubo_per_crossed_tick_gas"]
         ws_tick_gas = sample["wsteth_per_crossed_tick_gas"]
@@ -1440,6 +1460,12 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
             or (ek_tick_gas == 0 and ws_tick_gas == 0)
         ):
             return False
+    min_dual_leg = 0
+    if has_min_dual_leg:
+        raw_min_leg = sample["min_dual_leg_reth_wei"]
+        if type(raw_min_leg) is not int or not (1 <= raw_min_leg <= MAX_MIN_DUAL_LEG_RETH_WEI):
+            return False
+        min_dual_leg = raw_min_leg
     if (
         not _is_pos_int(sample["block_number"])
         or not _is_nonzero_hash32(sample["block_hash"])
@@ -1523,6 +1549,13 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
             or sample["total_estimated_gas"] != sample["sequential_2tx_gas"]
             or sample["selected_net_profit_wei"] != sample["dual_2tx_net_profit_wei"]
             or sample["ekubo_share_bps"] + sample["wsteth_share_bps"] != BPS_DENOM
+            or (
+                min_dual_leg > 0
+                and (
+                    sample["ekubo_reth_wei"] < min_dual_leg
+                    or sample["wsteth_reth_wei"] < min_dual_leg
+                )
+            )
         ):
             return False
     elif selected_plan == STRATEGY_EKUBO_DIRECT_ONLY:
@@ -2276,6 +2309,20 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
         if has_dynamic_tick_cal
         else ()
     )
+    distinct_min_dual_legs = sorted({int(s.get("min_dual_leg_reth_wei", 0)) for s in samples})
+    has_min_dual_leg = any(v > 0 for v in distinct_min_dual_legs)
+    min_dual_leg_line: tuple[str, ...] = (
+        (
+            "- Min Dual-Leg Floor: `"
+            + ", ".join(
+                f"{_fmt_eth(v, frac_digits=4)} rETH ({v} wei)" if v > 0 else "0 rETH (disabled)"
+                for v in distinct_min_dual_legs
+            )
+            + "`",
+        )
+        if has_min_dual_leg
+        else ()
+    )
 
     lines: list[str] = [
         "# Multi-Block Live 2-tx Shadow Rolling-Window Drift Monitor",
@@ -2289,6 +2336,7 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
         ),
         f"- Surge Size: `{_fmt_eth(ws['surge_deposit_eth_wei'], frac_digits=4)} ETH`",
         *tick_cal_line,
+        *min_dual_leg_line,
         (
             f"- RPC Usage & Cost: `{ws['total_capture_requests_used']}` requests "
             f"(`{ws['bundle_capture_requests_used']}` bundle + "
