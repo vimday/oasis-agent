@@ -2323,6 +2323,10 @@ const liveDepositRegimeSectionKeys = [
   "promotion_evaluated",
   "counts_toward_direct_5bps_gate",
 ];
+const liveDepositRegimeSectionKeysWithMinDualLeg = [
+  ...liveDepositRegimeSectionKeys,
+  "min_dual_leg_reth_wei",
+];
 const liveDepositRegimeLowerHash32Pattern = /^0x[0-9a-f]{64}$/;
 const liveDepositRegimeZeroHash32 = "0x" + "0".repeat(64);
 const liveDepositRegimeUint256Max = (1n << 256n) - 1n;
@@ -2425,6 +2429,11 @@ const burnableCollateralRegimeSectionKeys = [
   "promotion_evaluated",
   "counts_toward_direct_5bps_gate",
 ];
+const burnableCollateralRegimeSectionKeysWithMinDualLeg = [
+  ...burnableCollateralRegimeSectionKeys,
+  "min_dual_leg_reth_wei",
+];
+const maxMinDualLegRethWei = 100n * 10n ** 18n;
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -2525,6 +2534,14 @@ function formatWeiExactOrEth6(weiStr) {
     return `${fmtInt(wei.toString())} wei`;
   }
   return `${formatWeiToEth6(weiStr)} ETH`;
+}
+
+function formatWeiExactOrReth6(weiStr) {
+  const wei = BigInt(weiStr);
+  if (wei < 1_000_000_000_000n) {
+    return `${fmtInt(wei.toString())} wei`;
+  }
+  return `${formatWeiToEth6(weiStr)} rETH`;
 }
 
 function formatSignedWeiToEth6(weiStr) {
@@ -10150,11 +10167,35 @@ function isValidLiveDepositRegime(section) {
     return false;
   }
   if (!section.available) {
-    return liveDepositRegimeEmptyNonAuthFields.every(
-      key => section[key] === null || section[key] === undefined,
+    return (
+      liveDepositRegimeEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      ) &&
+      (section.min_dual_leg_reth_wei === null || section.min_dual_leg_reth_wei === undefined)
     );
   }
-  if (!hasExactKeys(section, liveDepositRegimeSectionKeys)) return false;
+  const hasMinDualLeg = Object.hasOwn(section, "min_dual_leg_reth_wei");
+  if (
+    !hasExactKeys(
+      section,
+      hasMinDualLeg ? liveDepositRegimeSectionKeysWithMinDualLeg : liveDepositRegimeSectionKeys,
+    )
+  ) {
+    return false;
+  }
+  let minDualLeg = null;
+  if (hasMinDualLeg) {
+    if (
+      typeof section.min_dual_leg_reth_wei !== "string" ||
+      !posUintStrPattern.test(section.min_dual_leg_reth_wei)
+    ) {
+      return false;
+    }
+    minDualLeg = BigInt(section.min_dual_leg_reth_wei);
+    if (minDualLeg < 1n || minDualLeg > maxMinDualLegRethWei) {
+      return false;
+    }
+  }
   if (
     section.schema !== liveDepositRegimeSchema ||
     typeof section.report_sha256 !== "string" ||
@@ -10248,6 +10289,13 @@ function isValidLiveDepositRegime(section) {
   const maxBurn = BigInt(section.max_burnable_reth_wei);
   if (liveDp > liveDepositRegimeUint256Max || maxBurn > liveDepositRegimeUint256Max) return false;
   if (maxBurn !== (liveDp * liveDepositRegimeWad) / exRate) return false;
+  if (
+    minDualLeg !== null &&
+    section.live_winner === "dual_deep_sequential_2tx" &&
+    maxBurn < 2n * minDualLeg
+  ) {
+    return false;
+  }
   const expAct = classifyLiveDepositRegimeActionability(liveDp, maxBurn, section.live_winner);
   if (section.live_actionability !== expAct) return false;
 
@@ -10412,11 +10460,37 @@ function isValidBurnableCollateralRegime(section) {
     return false;
   }
   if (!section.available) {
-    return burnableCollateralRegimeEmptyNonAuthFields.every(
-      key => section[key] === null || section[key] === undefined,
+    return (
+      burnableCollateralRegimeEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      ) &&
+      (section.min_dual_leg_reth_wei === null || section.min_dual_leg_reth_wei === undefined)
     );
   }
-  if (!hasExactKeys(section, burnableCollateralRegimeSectionKeys)) return false;
+  const hasMinDualLeg = Object.hasOwn(section, "min_dual_leg_reth_wei");
+  if (
+    !hasExactKeys(
+      section,
+      hasMinDualLeg
+        ? burnableCollateralRegimeSectionKeysWithMinDualLeg
+        : burnableCollateralRegimeSectionKeys,
+    )
+  ) {
+    return false;
+  }
+  let minDualLeg = null;
+  if (hasMinDualLeg) {
+    if (
+      typeof section.min_dual_leg_reth_wei !== "string" ||
+      !posUintStrPattern.test(section.min_dual_leg_reth_wei)
+    ) {
+      return false;
+    }
+    minDualLeg = BigInt(section.min_dual_leg_reth_wei);
+    if (minDualLeg < 1n || minDualLeg > maxMinDualLegRethWei) {
+      return false;
+    }
+  }
   if (
     section.schema !== burnableCollateralRegimeSchema ||
     typeof section.report_sha256 !== "string" ||
@@ -10579,6 +10653,13 @@ function isValidBurnableCollateralRegime(section) {
   const maxBurn = BigInt(section.max_burnable_reth_wei);
   if (maxBurn > liveDepositRegimeUint256Max) return false;
   if (maxBurn !== (immBurn * liveDepositRegimeWad) / exRate) return false;
+  if (
+    minDualLeg !== null &&
+    section.live_winner === "dual_deep_sequential_2tx" &&
+    maxBurn < 2n * minDualLeg
+  ) {
+    return false;
+  }
   const expAct = classifyBurnableCollateralActionability(immBurn, maxBurn, section.live_winner);
   if (section.immediate_actionability !== expAct) return false;
 
@@ -10705,6 +10786,13 @@ function isValidBurnableCollateralRegime(section) {
   }
   if (section.naive_deposit_pool_winner === "none_profitable" && naiveNet !== 0n) return false;
   const naiveMaxBurn = (dpBal * liveDepositRegimeWad) / exRate;
+  if (
+    minDualLeg !== null &&
+    section.naive_deposit_pool_winner === "dual_deep_sequential_2tx" &&
+    naiveMaxBurn < 2n * minDualLeg
+  ) {
+    return false;
+  }
   if (
     naiveMaxBurn === 0n &&
     (section.naive_deposit_pool_winner !== "none_profitable" ||
@@ -11990,6 +12078,9 @@ function renderRethBurn(rethBurn) {
     const tickGasText = ldr.dynamic_tick_gas_enabled
       ? `ON (${fmtInt(ldr.ekubo_per_crossed_tick_gas)}/${fmtInt(ldr.wsteth_per_crossed_tick_gas)} gas/tick)`
       : "OFF (0/0 gas/tick)";
+    const ldrMinLegCardSuffix = Object.hasOwn(ldr, "min_dual_leg_reth_wei")
+      ? ` · min_leg=${formatWeiExactOrReth6(ldr.min_dual_leg_reth_wei)}`
+      : "";
     statsCards.push(
       {
         label: "Live DepositPool Regime (Block / Balance / Actionability)",
@@ -11997,7 +12088,7 @@ function renderRethBurn(rethBurn) {
       },
       {
         label: "Live DepositPool Regime (Breakevens / 2-Tx Crossover / Floors)",
-        value: `BE overall=${formatWeiToGwei3(ldr.breakeven_base_fee_wei)} / Ekubo=${formatWeiToGwei3(ldr.ekubo_breakeven_base_fee_wei)} / wstETH=${formatWeiToGwei3(ldr.wsteth_breakeven_base_fee_wei)} / 2-tx=${formatWeiToGwei3(ldr.dual_2tx_breakeven_base_fee_wei)} Gwei · crossover=${crossoverText} · 2-tx gain=${formatSignedWeiToEth6(ldr.dual_2tx_gain_vs_best_single_wei)} ETH · min_prof_ref=${smallProfText} · min_2tx_ref=${smallDualText}`,
+        value: `BE overall=${formatWeiToGwei3(ldr.breakeven_base_fee_wei)} / Ekubo=${formatWeiToGwei3(ldr.ekubo_breakeven_base_fee_wei)} / wstETH=${formatWeiToGwei3(ldr.wsteth_breakeven_base_fee_wei)} / 2-tx=${formatWeiToGwei3(ldr.dual_2tx_breakeven_base_fee_wei)} Gwei · crossover=${crossoverText} · 2-tx gain=${formatSignedWeiToEth6(ldr.dual_2tx_gain_vs_best_single_wei)} ETH · min_prof_ref=${smallProfText} · min_2tx_ref=${smallDualText}${ldrMinLegCardSuffix}`,
       },
       {
         label: "Live DepositPool Regime (Tick-Gas / Frontier / Rust / Safety)",
@@ -12024,6 +12115,9 @@ function renderRethBurn(rethBurn) {
     const tickGasText = bcr.dynamic_tick_gas_enabled
       ? `ON (${fmtInt(bcr.ekubo_per_crossed_tick_gas)}/${fmtInt(bcr.wsteth_per_crossed_tick_gas)} gas/tick)`
       : "OFF (0/0 gas/tick)";
+    const bcrMinLegCardSuffix = Object.hasOwn(bcr, "min_dual_leg_reth_wei")
+      ? ` · min_leg=${formatWeiExactOrReth6(bcr.min_dual_leg_reth_wei)}`
+      : "";
     statsCards.push(
       {
         label: "Burnable Collateral Regime (RocketStorage / 0-Wei Conservation / Queue-Lock)",
@@ -12035,7 +12129,7 @@ function renderRethBurn(rethBurn) {
       },
       {
         label: "Burnable Collateral Regime (Breakevens / Crossover / Megapool Inflow Floors)",
-        value: `BE overall=${formatWeiToGwei3(bcr.breakeven_base_fee_wei)} / Ekubo=${formatWeiToGwei3(bcr.ekubo_breakeven_base_fee_wei)} / wstETH=${formatWeiToGwei3(bcr.wsteth_breakeven_base_fee_wei)} / 2-tx=${formatWeiToGwei3(bcr.dual_2tx_breakeven_base_fee_wei)} Gwei · crossover=${crossoverText} · 2-tx gain=${formatSignedWeiToEth6(bcr.dual_2tx_gain_vs_best_single_wei)} ETH · min_prof_mp=${smallProfText} · min_2tx_mp=${smallDualText}`,
+        value: `BE overall=${formatWeiToGwei3(bcr.breakeven_base_fee_wei)} / Ekubo=${formatWeiToGwei3(bcr.ekubo_breakeven_base_fee_wei)} / wstETH=${formatWeiToGwei3(bcr.wsteth_breakeven_base_fee_wei)} / 2-tx=${formatWeiToGwei3(bcr.dual_2tx_breakeven_base_fee_wei)} Gwei · crossover=${crossoverText} · 2-tx gain=${formatSignedWeiToEth6(bcr.dual_2tx_gain_vs_best_single_wei)} ETH · min_prof_mp=${smallProfText} · min_2tx_mp=${smallDualText}${bcrMinLegCardSuffix}`,
       },
       {
         label: "Burnable Collateral Regime (Tick-Gas / Frontier / Rust / Safety)",
@@ -13710,11 +13804,15 @@ function renderRethBurn(rethBurn) {
         `best_single=${ldr.best_single_tx_route} (${formatSignedWeiToEth6(ldr.best_single_tx_net_profit_wei)} ETH)`,
         `dual_2tx=${formatSignedWeiToEth6(ldr.dual_2tx_net_profit_wei)} ETH (gain=${formatSignedWeiToEth6(ldr.dual_2tx_gain_vs_best_single_wei)} ETH)`,
       ].join(" · ");
+      const ldrMinLegText = Object.hasOwn(ldr, "min_dual_leg_reth_wei")
+        ? `min_leg=${formatWeiExactOrReth6(ldr.min_dual_leg_reth_wei)}`
+        : null;
       const ldrFrontierText = [
         `BE(overall/ek/ws/2tx)=${formatWeiToGwei3(ldr.breakeven_base_fee_wei)}/${formatWeiToGwei3(ldr.ekubo_breakeven_base_fee_wei)}/${formatWeiToGwei3(ldr.wsteth_breakeven_base_fee_wei)}/${formatWeiToGwei3(ldr.dual_2tx_breakeven_base_fee_wei)} Gwei`,
         `crossover=${crossoverDetail}`,
         `min_prof_ref=${smallProfDetail}`,
         `min_2tx_ref=${smallDualDetail}`,
+        ...(ldrMinLegText !== null ? [ldrMinLegText] : []),
         `tick_gas=${ldr.dynamic_tick_gas_enabled} (${fmtInt(ldr.ekubo_per_crossed_tick_gas)}/${fmtInt(ldr.wsteth_per_crossed_tick_gas)} gas/tick)`,
         `frontier=${fmtInt(ldr.deposit_size_count)}x${fmtInt(ldr.base_fee_count)}=${fmtInt(ldr.frontier_cell_count)} (2tx=${fmtInt(ldr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(ldr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(ldr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(ldr.unprofitable_frontier_cell_count)})`,
         `rust=${fmtInt(ldr.rust_eval_elapsed_us)} µs (${ldr.compute_backend}, parity=${ldr.python_parity_verified})`,
@@ -13742,6 +13840,7 @@ function renderRethBurn(rethBurn) {
           [
             badgeHtml(shadowNonDirectBadge),
             badgeHtml(`tick_gas=${ldr.dynamic_tick_gas_enabled}`),
+            ...(ldrMinLegText !== null ? [badgeHtml(ldrMinLegText)] : []),
             badgeHtml(`2tx_cells=${fmtInt(ldr.dual_2tx_winning_frontier_cell_count)}/${fmtInt(ldr.frontier_cell_count)}`),
             badgeHtml(`${fmtInt(ldr.rust_eval_elapsed_us)} µs`),
             badgeHtml("USD 0"),
@@ -13792,11 +13891,15 @@ function renderRethBurn(rethBurn) {
         `phantom_trap=${bcr.phantom_liquidity_trap_detected} (overstatement=+${formatWeiToEth6(bcr.phantom_profit_overstatement_wei)} ETH, naive=${bcr.naive_deposit_pool_winner} ${formatSignedWeiToEth6(bcr.naive_deposit_pool_net_profit_wei)} ETH, naive_BE=${formatWeiToGwei3(bcr.naive_deposit_pool_breakeven_base_fee_wei)} Gwei, naive_xover=${naiveCrossoverDetail})`,
         `legacy_stale_phantom=${bcr.legacy_stale_address_phantom_detected} (legacy_excess=${legacyExcessDetail})`,
       ].join(" · ");
+      const bcrMinLegText = Object.hasOwn(bcr, "min_dual_leg_reth_wei")
+        ? `min_leg=${formatWeiExactOrReth6(bcr.min_dual_leg_reth_wei)}`
+        : null;
       const bcrFrontierText = [
         `BE(overall/ek/ws/2tx)=${formatWeiToGwei3(bcr.breakeven_base_fee_wei)}/${formatWeiToGwei3(bcr.ekubo_breakeven_base_fee_wei)}/${formatWeiToGwei3(bcr.wsteth_breakeven_base_fee_wei)}/${formatWeiToGwei3(bcr.dual_2tx_breakeven_base_fee_wei)} Gwei`,
         `crossover=${crossoverDetail}`,
         `min_prof_mp=${smallProfDetail}`,
         `min_2tx_mp=${smallDualDetail}`,
+        ...(bcrMinLegText !== null ? [bcrMinLegText] : []),
         `tick_gas=${bcr.dynamic_tick_gas_enabled} (${fmtInt(bcr.ekubo_per_crossed_tick_gas)}/${fmtInt(bcr.wsteth_per_crossed_tick_gas)} gas/tick)`,
         `frontier=${fmtInt(bcr.size_count)}x${fmtInt(bcr.base_fee_count)}=${fmtInt(bcr.frontier_cell_count)} (2tx=${fmtInt(bcr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(bcr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(bcr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(bcr.unprofitable_frontier_cell_count)})`,
         `rust=${fmtInt(bcr.rust_eval_elapsed_us)} µs (${bcr.compute_backend}, parity=${bcr.python_parity_verified})`,
@@ -13845,6 +13948,7 @@ function renderRethBurn(rethBurn) {
           [
             badgeHtml(shadowNonDirectBadge),
             badgeHtml(`tick_gas=${bcr.dynamic_tick_gas_enabled}`),
+            ...(bcrMinLegText !== null ? [badgeHtml(bcrMinLegText)] : []),
             badgeHtml(`2tx_cells=${fmtInt(bcr.dual_2tx_winning_frontier_cell_count)}/${fmtInt(bcr.frontier_cell_count)}`),
             badgeHtml(`${fmtInt(bcr.rust_eval_elapsed_us)} µs`),
             badgeHtml("USD 0"),

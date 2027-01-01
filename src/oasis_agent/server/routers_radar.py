@@ -91,6 +91,9 @@ from ..fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from ..fastpath.reth_dual_deep_whale import (
+    MAX_MIN_DUAL_LEG_RETH_WEI,
+)
+from ..fastpath.reth_dual_deep_whale import (
     MAX_PER_CROSSED_TICK_GAS as _LIVE_DEPOSIT_REGIME_MAX_TICK_GAS,
 )
 from ..fastpath.reth_dual_deep_whale import (
@@ -2204,6 +2207,9 @@ _LIVE_DEPOSIT_REGIME_SECTION_KEYS = frozenset(
         "counts_toward_direct_5bps_gate",
     }
 )
+_LIVE_DEPOSIT_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG = _LIVE_DEPOSIT_REGIME_SECTION_KEYS | frozenset(
+    {"min_dual_leg_reth_wei"}
+)
 _BURNABLE_COLLATERAL_REGIME_EMPTY_NON_AUTH_FIELDS = (
     "schema",
     "report_sha256",
@@ -2285,6 +2291,9 @@ _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS = frozenset(
         "promotion_evaluated",
         "counts_toward_direct_5bps_gate",
     }
+)
+_BURNABLE_COLLATERAL_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG = (
+    _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS | frozenset({"min_dual_leg_reth_wei"})
 )
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
@@ -12782,13 +12791,29 @@ def _build_reth_live_deposit_regime(raw: dict[str, Any]) -> dict[str, Any]:
     _require_wave_non_authority(raw, label)
     available = _opt_bool(raw, "available")
     if available is False:
-        if any(raw.get(field) is not None for field in _LIVE_DEPOSIT_REGIME_EMPTY_NON_AUTH_FIELDS):
+        if (
+            any(raw.get(field) is not None for field in _LIVE_DEPOSIT_REGIME_EMPTY_NON_AUTH_FIELDS)
+            or raw.get("min_dual_leg_reth_wei") is not None
+        ):
             raise ValueError("conflicting reth_live_deposit_regime availability")
         return _empty_reth_live_deposit_regime()
     if available is not True:
         raise ValueError(f"{label}.available must be a boolean")
-    if set(raw) != _LIVE_DEPOSIT_REGIME_SECTION_KEYS:
+    if set(raw) not in (
+        _LIVE_DEPOSIT_REGIME_SECTION_KEYS,
+        _LIVE_DEPOSIT_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG,
+    ):
         raise ValueError(f"{label} must carry exact section keys")
+
+    min_dual_leg_s: str | None = None
+    min_dual_leg_wei: int | None = None
+    if "min_dual_leg_reth_wei" in raw:
+        min_dual_leg_s = _req_pos_uint_str(raw, "min_dual_leg_reth_wei", label)
+        min_dual_leg_wei = int(min_dual_leg_s, 10)
+        if min_dual_leg_wei > MAX_MIN_DUAL_LEG_RETH_WEI:
+            raise ValueError(
+                f"{label}.min_dual_leg_reth_wei exceeds maximum {MAX_MIN_DUAL_LEG_RETH_WEI}"
+            )
 
     if raw.get("schema") != _LIVE_DEPOSIT_REGIME_SCHEMA:
         raise ValueError(f"{label}.schema must be {_LIVE_DEPOSIT_REGIME_SCHEMA!r}")
@@ -12892,6 +12917,14 @@ def _build_reth_live_deposit_regime(raw: dict[str, Any]) -> dict[str, Any]:
         or best_single_route not in _LIVE_DEPOSIT_REGIME_SINGLE_ROUTES
     ):
         raise ValueError(f"{label} actionability or route enum invalid")
+    if (
+        min_dual_leg_wei is not None
+        and live_winner == _DUAL_DEEP_SHADOW_PLAN_2TX
+        and max_burn < 2 * min_dual_leg_wei
+    ):
+        raise ValueError(
+            f"{label} dual_2tx winner requires max_burnable_reth_wei >= 2 * min_dual_leg_reth_wei"
+        )
     expected_actionability = _classify_live_deposit_regime_actionability(
         live_deposit_pool_wei=live_dp,
         max_burnable_reth_wei=max_burn,
@@ -13033,7 +13066,7 @@ def _build_reth_live_deposit_regime(raw: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError(f"{label} frontier winner cell counts conflict with live/ref winners")
 
-    return {
+    normalized: dict[str, Any] = {
         "available": True,
         "schema": _LIVE_DEPOSIT_REGIME_SCHEMA,
         "report_sha256": report_sha256,
@@ -13090,6 +13123,9 @@ def _build_reth_live_deposit_regime(raw: dict[str, Any]) -> dict[str, Any]:
         "promotion_evaluated": False,
         "counts_toward_direct_5bps_gate": False,
     }
+    if min_dual_leg_s is not None:
+        normalized["min_dual_leg_reth_wei"] = min_dual_leg_s
+    return normalized
 
 
 def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any]:
@@ -13099,16 +13135,32 @@ def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any
     _require_wave_non_authority(raw, label)
     available = _opt_bool(raw, "available")
     if available is False:
-        if any(
-            raw.get(field) is not None
-            for field in _BURNABLE_COLLATERAL_REGIME_EMPTY_NON_AUTH_FIELDS
+        if (
+            any(
+                raw.get(field) is not None
+                for field in _BURNABLE_COLLATERAL_REGIME_EMPTY_NON_AUTH_FIELDS
+            )
+            or raw.get("min_dual_leg_reth_wei") is not None
         ):
             raise ValueError("conflicting reth_burnable_collateral_regime availability")
         return _empty_reth_burnable_collateral_regime()
     if available is not True:
         raise ValueError(f"{label}.available must be a boolean")
-    if set(raw) != _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS:
+    if set(raw) not in (
+        _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS,
+        _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG,
+    ):
         raise ValueError(f"{label} must carry exact section keys")
+
+    min_dual_leg_s: str | None = None
+    min_dual_leg_wei: int | None = None
+    if "min_dual_leg_reth_wei" in raw:
+        min_dual_leg_s = _req_pos_uint_str(raw, "min_dual_leg_reth_wei", label)
+        min_dual_leg_wei = int(min_dual_leg_s, 10)
+        if min_dual_leg_wei > MAX_MIN_DUAL_LEG_RETH_WEI:
+            raise ValueError(
+                f"{label}.min_dual_leg_reth_wei exceeds maximum {MAX_MIN_DUAL_LEG_RETH_WEI}"
+            )
 
     if raw.get("schema") != _BURNABLE_COLLATERAL_REGIME_SCHEMA:
         raise ValueError(f"{label}.schema must be {_BURNABLE_COLLATERAL_REGIME_SCHEMA!r}")
@@ -13283,6 +13335,14 @@ def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any
         or best_single_route not in _LIVE_DEPOSIT_REGIME_SINGLE_ROUTES
     ):
         raise ValueError(f"{label} immediate actionability or route enum invalid")
+    if (
+        min_dual_leg_wei is not None
+        and live_winner == _DUAL_DEEP_SHADOW_PLAN_2TX
+        and max_burn < 2 * min_dual_leg_wei
+    ):
+        raise ValueError(
+            f"{label} dual_2tx winner requires max_burnable_reth_wei >= 2 * min_dual_leg_reth_wei"
+        )
     expected_actionability = _classify_burnable_collateral_actionability(
         immediately_burnable_eth_wei=imm_burn,
         max_burnable_reth_wei=max_burn,
@@ -13421,6 +13481,15 @@ def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any
     if naive_winner == _DUAL_DEEP_SHADOW_PLAN_NONE and naive_net != 0:
         raise ValueError(f"{label} naive none_profitable winner must carry 0 net profit")
     naive_max_burn = (dp_bal * _DUAL_DEEP_SHADOW_WAD) // exchange_rate_wad
+    if (
+        min_dual_leg_wei is not None
+        and naive_winner == _DUAL_DEEP_SHADOW_PLAN_2TX
+        and naive_max_burn < 2 * min_dual_leg_wei
+    ):
+        raise ValueError(
+            f"{label} naive dual_2tx winner requires naive max burnable "
+            ">= 2 * min_dual_leg_reth_wei"
+        )
     if naive_max_burn == 0 and (
         naive_winner != _DUAL_DEEP_SHADOW_PLAN_NONE
         or naive_net != 0
@@ -13517,7 +13586,7 @@ def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any
             f"{label} frontier winner cell counts conflict with live/naive/ref winners"
         )
 
-    return {
+    normalized: dict[str, Any] = {
         "available": True,
         "schema": _BURNABLE_COLLATERAL_REGIME_SCHEMA,
         "report_sha256": report_sha256,
@@ -13594,6 +13663,9 @@ def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any
         "promotion_evaluated": False,
         "counts_toward_direct_5bps_gate": False,
     }
+    if min_dual_leg_s is not None:
+        normalized["min_dual_leg_reth_wei"] = min_dual_leg_s
+    return normalized
 
 
 def _validate_manifest_reth_digests(
