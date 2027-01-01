@@ -37,6 +37,7 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_BRIBE_SHARE_BPS,
     DEFAULT_EKUBO_0D_GAS,
     DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     DEFAULT_SPLIT_GRID_STEPS,
@@ -44,6 +45,7 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_WSTETH_TWO_HOP_0D_GAS,
     DEPLOYABLE_STRATEGIES,
     GWEI,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     MAX_PER_CROSSED_TICK_GAS,
     MAX_RUST_DUAL_DEEP_BASE_FEES,
     MAX_RUST_DUAL_DEEP_SURGES,
@@ -272,6 +274,10 @@ _PARAMETERS_KEYS: Final[frozenset[str]] = frozenset(
         "wsteth_per_crossed_tick_gas",
         "dynamic_tick_gas_enabled",
     }
+)
+
+_PARAMETERS_KEYS_MIN_DUAL_LEG: Final[frozenset[str]] = _PARAMETERS_KEYS | frozenset(
+    {"min_dual_leg_reth_wei"}
 )
 
 _GAS_MODEL_KEYS: Final[frozenset[str]] = frozenset(
@@ -766,7 +772,7 @@ def _select_crossover_reference_single_route(
 
 
 class _PythonFallbackDualDeep2TxBridge:
-    """Explicit opt-in pure-Python fallback forwarding cross-tick dynamic gas."""
+    """Explicit opt-in pure-Python fallback forwarding cross-tick dynamic gas & dual-leg floor."""
 
     def __init__(
         self,
@@ -787,6 +793,15 @@ class _PythonFallbackDualDeep2TxBridge:
         ek_tick_gas = int(request.get("ekubo_per_crossed_tick_gas", 0))
         ws_tick_gas = int(request.get("wsteth_per_crossed_tick_gas", 0))
         dynamic_tick_gas = ek_tick_gas > 0 or ws_tick_gas > 0
+        min_dual_leg = _parse_nonneg_decimal_or_int(
+            request.get("min_dual_leg_reth_wei", "0"),
+            "request.min_dual_leg_reth_wei",
+        )
+        if min_dual_leg > MAX_MIN_DUAL_LEG_RETH_WEI:
+            raise ValueError(
+                f"request.min_dual_leg_reth_wei must be <= {MAX_MIN_DUAL_LEG_RETH_WEI}, "
+                f"got {min_dual_leg}"
+            )
         py_report = analyze_dual_deep_whale_splits(
             cl_probe=self._cl_probe,
             wsteth_pools=self._wsteth_pools,
@@ -803,6 +818,7 @@ class _PythonFallbackDualDeep2TxBridge:
             bribe_share_bps=int(request["bribe_share_bps"]),
             split_grid_steps=int(request["split_grid_steps"]),
             min_net_profit_wei=int(request["min_net_profit_wei"], 10),
+            min_dual_leg_reth_wei=min_dual_leg,
             recommend_1tx_savings_threshold_wei=int(
                 request["recommend_1tx_savings_threshold_wei"], 10
             ),
@@ -827,6 +843,8 @@ class _PythonFallbackDualDeep2TxBridge:
         if dynamic_tick_gas:
             params_wire["ekubo_per_crossed_tick_gas"] = ek_tick_gas
             params_wire["wsteth_per_crossed_tick_gas"] = ws_tick_gas
+        if min_dual_leg > 0:
+            params_wire["min_dual_leg_reth_wei"] = str(min_dual_leg)
         body: dict[str, Any] = {
             "schema": RUST_DUAL_DEEP_2TX_SCHEMA,
             "shadow_only": True,
@@ -1333,6 +1351,7 @@ def analyze_live_deposit_regime(
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     bridge: RustDualDeep2TxBridge | None = None,
     allow_python_fallback: bool = False,
     verify_input_sha256: bool = True,
@@ -1382,6 +1401,12 @@ def analyze_live_deposit_regime(
     )
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    checked_min_dual_leg = _strict_int(
+        min_dual_leg_reth_wei,
+        "min_dual_leg_reth_wei",
+        low=0,
+        high=MAX_MIN_DUAL_LEG_RETH_WEI,
     )
     checked_1tx_gas = _strict_int(
         atomic_1tx_counterfactual_gas, "atomic_1tx_counterfactual_gas", low=MIN_TX_GAS
@@ -1622,6 +1647,7 @@ def analyze_live_deposit_regime(
         bribe_share_bps=checked_bribe_bps,
         split_grid_steps=checked_grid_steps,
         min_net_profit_wei=checked_min_profit,
+        min_dual_leg_reth_wei=checked_min_dual_leg,
         recommend_1tx_savings_threshold_wei=DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
         verify_input_sha256=verify_input_sha256,
         verify_python_parity=verify_python_parity,
@@ -1729,6 +1755,22 @@ def analyze_live_deposit_regime(
         live_actionability=str(live_assessment["live_actionability"]),
     )
 
+    parameters_doc: dict[str, Any] = {
+        "live_deposit_pool_wei": str(effective_live_dep_wei),
+        "reference_surges_eth_wei": [str(dep) for dep in sorted_ref_surges],
+        "deposit_sweep_eth_wei": [str(dep) for dep in sorted_all_deposits],
+        "reference_base_fees_wei": [str(fee) for fee in sorted_ref_fees],
+        "base_fee_sweep_wei": [str(fee) for fee in sorted_all_fees],
+        "bribe_share_bps": checked_bribe_bps,
+        "split_grid_steps": checked_grid_steps,
+        "min_net_profit_wei": str(checked_min_profit),
+        "ekubo_per_crossed_tick_gas": checked_ek_tick_gas,
+        "wsteth_per_crossed_tick_gas": checked_ws_tick_gas,
+        "dynamic_tick_gas_enabled": dynamic_tick_gas,
+    }
+    if checked_min_dual_leg > 0:
+        parameters_doc["min_dual_leg_reth_wei"] = str(checked_min_dual_leg)
+
     body: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "disclaimer": DISCLAIMER,
@@ -1766,19 +1808,7 @@ def analyze_live_deposit_regime(
             "el_balance_watch_block_delta": el_watch_block_delta,
             "rpc_cost_usd_micros": 0,
         },
-        "parameters": {
-            "live_deposit_pool_wei": str(effective_live_dep_wei),
-            "reference_surges_eth_wei": [str(dep) for dep in sorted_ref_surges],
-            "deposit_sweep_eth_wei": [str(dep) for dep in sorted_all_deposits],
-            "reference_base_fees_wei": [str(fee) for fee in sorted_ref_fees],
-            "base_fee_sweep_wei": [str(fee) for fee in sorted_all_fees],
-            "bribe_share_bps": checked_bribe_bps,
-            "split_grid_steps": checked_grid_steps,
-            "min_net_profit_wei": str(checked_min_profit),
-            "ekubo_per_crossed_tick_gas": checked_ek_tick_gas,
-            "wsteth_per_crossed_tick_gas": checked_ws_tick_gas,
-            "dynamic_tick_gas_enabled": dynamic_tick_gas,
-        },
+        "parameters": parameters_doc,
         "gas_model": {
             "ekubo_0d_gas": ekubo_gas,
             "ekubo_0d_gas_source": ekubo_gas_src,
@@ -1823,6 +1853,7 @@ def _verify_frontier_leg(
     ekubo_per_crossed_tick_gas: int,
     wsteth_per_crossed_tick_gas: int,
     dynamic_tick_gas: bool,
+    min_dual_leg_reth_wei: int = 0,
 ) -> bool:
     is_dual = strategy == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
     expected_keys = _FRONTIER_DUAL_LEG_KEYS if is_dual else _FRONTIER_LEG_KEYS
@@ -1961,6 +1992,15 @@ def _verify_frontier_leg(
         ws_reth = int(leg["wsteth_reth_burned_wei"], 10)
         if ek_reth + ws_reth != reth_burned:
             return False
+        if feasible:
+            if ek_reth < 1 or ws_reth < 1:
+                return False
+            if min_dual_leg_reth_wei > 0 and (
+                max_burnable_reth_wei < 2 * min_dual_leg_reth_wei
+                or ek_reth < min_dual_leg_reth_wei
+                or ws_reth < min_dual_leg_reth_wei
+            ):
+                return False
         if reth_burned == 0:
             exp_ek_bps, exp_ws_bps = 0, 0
         elif ws_reth == 0:
@@ -2150,8 +2190,19 @@ def verify_live_deposit_regime_report(report: object) -> bool:
     has_drill, _ = prov_info
 
     params = report["parameters"]
-    if not isinstance(params, Mapping) or set(params) != _PARAMETERS_KEYS:
+    if not isinstance(params, Mapping) or set(params) not in (
+        _PARAMETERS_KEYS,
+        _PARAMETERS_KEYS_MIN_DUAL_LEG,
+    ):
         return False
+    min_dual_leg_wei = 0
+    if "min_dual_leg_reth_wei" in params:
+        raw_min_dual_leg = params["min_dual_leg_reth_wei"]
+        if not _is_pos_dec_str(raw_min_dual_leg):
+            return False
+        min_dual_leg_wei = int(raw_min_dual_leg, 10)
+        if min_dual_leg_wei > MAX_MIN_DUAL_LEG_RETH_WEI:
+            return False
     if (
         not _is_nonneg_dec_str(params["live_deposit_pool_wei"])
         or not isinstance(params["reference_surges_eth_wei"], list)
@@ -2340,6 +2391,7 @@ def verify_live_deposit_regime_report(report: object) -> bool:
                     ekubo_per_crossed_tick_gas=ek_tick_gas,
                     wsteth_per_crossed_tick_gas=ws_tick_gas,
                     dynamic_tick_gas=dynamic_tick_gas,
+                    min_dual_leg_reth_wei=min_dual_leg_wei,
                 ):
                     return False
 
@@ -2514,6 +2566,17 @@ def render_live_deposit_regime_markdown(report: Mapping[str, Any]) -> str:
             f"| Dynamic Cross-Tick Gas | ekubo `{gas['ekubo_per_crossed_tick_gas']}` gas/tick, "
             f"wstETH `{gas['wsteth_per_crossed_tick_gas']}` gas/tick "
             f"(enabled `{params['dynamic_tick_gas_enabled']}`) |"
+        ),
+        *(
+            (
+                (
+                    f"| Min Dual-Leg Floor | "
+                    f"`{_fmt_wei_eth(params['min_dual_leg_reth_wei'])} rETH` "
+                    f"(`{params['min_dual_leg_reth_wei']}` wei) |"
+                ),
+            )
+            if "min_dual_leg_reth_wei" in params
+            else ()
         ),
         (
             f"| Base 0d Gas Schedule | Ekubo `{gas['ekubo_0d_gas']}`, "
