@@ -1921,3 +1921,1112 @@ def test_tamper_matrix_fail_closed(
 
 def test_tamper_matrix_has_at_least_35_cases() -> None:
     assert len(_tamper_cases()) >= 35
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 60: Opt-in RocketStorage burnable_collateral_audit (7-call live)
+# ---------------------------------------------------------------------------
+
+SATURN1_RESOLVED_DP = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+SATURN1_DP_BAL_WEI = 24_336_320_333_442_741_935
+SATURN1_DP_NODE_WEI = 2_808 * ETH
+SATURN1_RETH_ETH_WEI = 1
+SATURN1_RATE_WAD = 1_178_985_000_000_000_000
+
+
+def _addr_word(address: str) -> str:
+    return "0x" + (b"\x00" * 12 + bytes.fromhex(address[2:])).hex()
+
+
+def _make_mock_rocket_storage_el_http(
+    *,
+    block_number: int,
+    block_hash: str,
+    parent_hash: str,
+    block_timestamp: int,
+    base_fee_wei: int,
+    resolved_deposit_pool_address: str,
+    deposit_pool_balance_wei: int,
+    deposit_pool_excess_balance_wei: int,
+    deposit_pool_node_balance_wei: int | None,
+    reth_contract_eth_balance_wei: int,
+    reth_total_collateral_wei: int,
+    reth_exchange_rate_wad: int,
+    legacy_deposit_pool_excess_balance_wei: int | None,
+    megapool_balances_wei: dict[str, int],
+    http_status_on_call: dict[int, int] | None = None,
+    call_log: list[dict[str, Any]] | None = None,
+) -> el_cli.HttpPost:
+    sorted_addrs = sorted(megapool_balances_wei)
+    expected_rs_data = el_watch.encode_rocket_storage_get_address_calldata(
+        el_watch.ROCKET_DEPOSIT_POOL_KEY_BYTES32
+    )
+    counter = [0]
+
+    def http_post(url: str, body: bytes) -> tuple[int, bytes]:
+        counter[0] += 1
+        idx = counter[0]
+        req = json.loads(body.decode("utf-8"))
+        if call_log is not None:
+            call_log.append(
+                {
+                    "call_idx": idx,
+                    "url": url,
+                    "method": req["method"],
+                    "params": req["params"],
+                }
+            )
+        if http_status_on_call and idx in http_status_on_call:
+            code = http_status_on_call[idx]
+            return code, f'{{"error":"http-{code}"}}'.encode()
+
+        method = req["method"]
+        if method == "eth_getBlockByNumber":
+            assert req["params"] == ["latest", False]
+            return 200, canonical_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "number": hex(block_number),
+                        "hash": block_hash,
+                        "parentHash": parent_hash,
+                        "timestamp": hex(block_timestamp),
+                        "baseFeePerGas": hex(base_fee_wei),
+                    },
+                }
+            )
+        if method == "eth_call":
+            call_obj, block_tag = req["params"]
+            assert block_tag == hex(block_number)
+            target = str(call_obj["to"]).lower()
+            if target == el_watch.ROCKET_STORAGE_ADDRESS:
+                assert call_obj["data"] == expected_rs_data
+                return 200, canonical_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": _addr_word(resolved_deposit_pool_address),
+                    }
+                )
+            if target == el_watch.MULTICALL3_ADDRESS:
+                node_item: tuple[bool, bytes] = (
+                    (False, b"")
+                    if deposit_pool_node_balance_wei is None
+                    else (True, _u256_word(deposit_pool_node_balance_wei))
+                )
+                legacy_item: tuple[bool, bytes] = (
+                    (False, b"")
+                    if legacy_deposit_pool_excess_balance_wei is None
+                    else (True, _u256_word(legacy_deposit_pool_excess_balance_wei))
+                )
+                results: list[tuple[bool, bytes]] = [
+                    (True, _u256_word(1)),
+                    (True, _u256_word(block_number)),
+                    (True, _hash_word(parent_hash)),
+                    (True, _u256_word(deposit_pool_balance_wei)),
+                    (True, _u256_word(deposit_pool_excess_balance_wei)),
+                    node_item,
+                    (True, _u256_word(reth_total_collateral_wei)),
+                    (True, _u256_word(reth_exchange_rate_wad)),
+                    (True, _u256_word(reth_contract_eth_balance_wei)),
+                    legacy_item,
+                ]
+                results.extend(
+                    (True, _u256_word(megapool_balances_wei[addr])) for addr in sorted_addrs
+                )
+                encoded_hex = "0x" + abi_encode(["(bool,bytes)[]"], [results]).hex()
+                return 200, canonical_json(
+                    {"jsonrpc": "2.0", "id": req["id"], "result": encoded_hex}
+                )
+        return 400, b'{"error":"unexpected"}'
+
+    return http_post
+
+
+def _setup_live_baseline_files(
+    tmp_path: Path, *, tag: str
+) -> tuple[dict[str, Any], Path, Path, dict[str, dict[str, Any]], dict[str, int], _FakeClock]:
+    specs, pks = _default_4mp_specs()
+    exit_rep = _make_exit_unlocks_report(specs)
+    exit_path = tmp_path.joinpath(f"{tag}_exit.json")
+    exit_path.write_bytes(canonical_json(exit_rep) + b"\n")
+
+    vals = _default_4mp_beacon_vals(pks)
+    clock = _FakeClock()
+    b0 = bprobe.probe_beacon_unlock_countdown(
+        exit_unlocks_json=exit_path,
+        ledger_path=tmp_path.joinpath(f"{tag}_b0.sqlite3"),
+        http_request=_make_mock_beacon_http(vals, head_slot=HEAD_SLOT_T0),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    cal_t0 = cal.build_saturn_unlock_calendar(exit_unlocks=exit_rep, beacon_countdown=b0)
+    cal_t0_path = tmp_path.joinpath(f"{tag}_cal_t0.json")
+    cal_t0_path.write_bytes(canonical_json(cal_t0) + b"\n")
+    mp_bals = {
+        row["address"]: int(row["eth_balance_wei"], 10) for row in exit_rep["watched_megapools"]
+    }
+    return exit_rep, exit_path, cal_t0_path, vals, mp_bals, clock
+
+
+def test_legacy_6_call_bit_exact_backward_compatibility(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Legacy 6-call mode omits burnable_collateral_audit and preserves bit-exact hashes."""
+    _, exit_path, cal_t0_path, vals, mp_bals, clock = _setup_live_baseline_files(
+        tmp_path, tag="legacy_compat"
+    )
+    beacon_calls: list[dict[str, Any]] = []
+    el_calls: list[dict[str, Any]] = []
+    ev_dir = tmp_path.joinpath("ev_legacy")
+    out_json = tmp_path.joinpath("legacy_joint.json")
+    out_md = tmp_path.joinpath("legacy_joint.md")
+
+    rc = joint_cli.main(
+        [
+            "--live-joint",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--evidence-dir",
+            str(ev_dir),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("legacy_b.sqlite3")),
+            "--el-ledger-path",
+            str(tmp_path.joinpath("legacy_e.sqlite3")),
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        beacon_http_request=_make_mock_beacon_http(
+            vals, head_slot=HEAD_SLOT_T1, call_log=beacon_calls
+        ),
+        el_http_post=_make_mock_el_http(
+            block_number=BASE_BLOCK + 120,
+            block_hash=_hash32("legacy-blk-120"),
+            parent_hash=_hash32("legacy-parent-120"),
+            block_timestamp=BASE_TS + 1_440,
+            base_fee_wei=BASE_FEE,
+            deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+            reth_exchange_rate_wad=SATURN1_RATE_WAD,
+            megapool_balances_wei=mp_bals,
+            call_log=el_calls,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc == 0
+    assert len(beacon_calls) == 4
+    assert len(el_calls) == 2
+
+    stdout_doc = joint.strict_json_loads(capsys.readouterr().out.encode("utf-8"))
+    assert isinstance(stdout_doc, dict)
+    assert stdout_doc["beacon_requests_used"] == 4
+    assert stdout_doc["el_requests_used"] == 2
+    assert stdout_doc["total_requests_used"] == 6
+    for audit_stdout_key in (
+        "resolved_deposit_pool_address",
+        "immediately_burnable_eth_wei",
+        "deposit_pool_surge_is_queue_locked",
+        "immediate_burnable_surge_detected",
+        "legacy_stale_address_phantom_detected",
+    ):
+        assert audit_stdout_key not in stdout_doc
+
+    written = joint.strict_json_loads(out_json.read_bytes())
+    assert isinstance(written, dict)
+    assert set(written.keys()) == joint._REPORT_KEYS
+    assert "burnable_collateral_audit" not in written
+    assert joint.verify_saturn_joint_watch_report(written)
+
+    # Prove 100% bit-exact legacy 6-field joint_binding_sha256 preimage and report_sha256.
+    prov = written["provenance"]
+    expected_legacy_binding = sha256_hex(
+        canonical_json(
+            {
+                "chain_id": 1,
+                "baseline_exit_unlocks_sha256": prov["baseline_exit_unlocks_sha256"],
+                "cl_watcher_sha256": prov["cl_watcher_sha256"],
+                "el_watch_sha256": prov["el_watch_sha256"],
+                "prior_joint_watch_sha256": None,
+                "sequence_index": 1,
+            }
+        )
+    )
+    assert prov["joint_binding_sha256"] == expected_legacy_binding
+    stripped = {k: v for k, v in written.items() if k != "report_sha256"}
+    assert written["report_sha256"] == sha256_hex(canonical_json(stripped))
+
+    cl_doc = joint.strict_json_loads(ev_dir.joinpath("cl_watcher.json").read_bytes())
+    el_doc = joint.strict_json_loads(ev_dir.joinpath("el_watch.json").read_bytes())
+    assert isinstance(cl_doc, dict)
+    assert isinstance(el_doc, dict)
+    assert joint.verify_saturn_joint_watch_against_inputs(written, cl_doc, el_doc)
+    assert "Burnable Collateral" not in out_md.read_text(encoding="utf-8")
+
+
+def test_offline_composition_with_burnable_collateral_audit_and_markdown(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline composition propagates verified 19-key burnable_collateral_audit cleanly."""
+    exit_rep, _, cl_rep, _, _ = _build_cl_el_pair(
+        tmp_path,
+        tag="offline_audit",
+        deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+        reth_exchange_rate_wad=SATURN1_RATE_WAD,
+    )
+    el_snap = _make_el_snapshot(
+        exit_rep,
+        block_offset=100,
+        ts_offset=1_200,
+        deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+        reth_exchange_rate_wad=SATURN1_RATE_WAD,
+    )
+    el_snap["deposit_pool_excess_wei"] = "0"
+    audit = el_watch.build_burnable_collateral_audit(
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+        deposit_pool_excess_balance_wei=0,
+        reth_contract_eth_balance_wei=SATURN1_RETH_ETH_WEI,
+        reth_total_collateral_wei=SATURN1_RETH_ETH_WEI,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=el_watch.DEFAULT_DEPOSIT_POOL_SURGE_THRESHOLD_WEI,
+        deposit_pool_node_balance_wei=SATURN1_DP_NODE_WEI,
+        legacy_deposit_pool_excess_balance_wei=SATURN1_DP_BAL_WEI,
+    )
+    el_rep = el_watch.build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_rep,
+        current_el_snapshot=el_snap,
+        optional_unlock_watcher=cl_rep,
+        burnable_collateral_audit=audit,
+    )
+    assert el_watch.verify_saturn_el_balance_watch_report(el_rep)
+
+    report = joint.build_saturn_joint_watch_report(cl_rep, el_rep)
+    assert set(report.keys()) == joint._REPORT_KEYS_WITH_AUDIT
+    assert joint.verify_saturn_joint_watch_report(report)
+    assert joint.verify_saturn_joint_watch_against_inputs(report, cl_rep, el_rep)
+    assert report["burnable_collateral_audit"] == el_rep["burnable_collateral_audit"]
+    assert report["burnable_collateral_audit"] is not el_rep["burnable_collateral_audit"]
+
+    # Confirm joint_binding_sha256 includes burnable_collateral_audit and differs from legacy.
+    legacy_binding = joint.compute_joint_binding_sha256(
+        chain_id=1,
+        baseline_exit_unlocks_sha256=report["provenance"]["baseline_exit_unlocks_sha256"],
+        cl_watcher_sha256=cl_rep["report_sha256"],
+        el_watch_sha256=el_rep["report_sha256"],
+        prior_joint_watch_sha256=None,
+        sequence_index=1,
+    )
+    audit_binding = joint.compute_joint_binding_sha256(
+        chain_id=1,
+        baseline_exit_unlocks_sha256=report["provenance"]["baseline_exit_unlocks_sha256"],
+        cl_watcher_sha256=cl_rep["report_sha256"],
+        el_watch_sha256=el_rep["report_sha256"],
+        prior_joint_watch_sha256=None,
+        sequence_index=1,
+        burnable_collateral_audit=report["burnable_collateral_audit"],
+    )
+    assert report["provenance"]["joint_binding_sha256"] == audit_binding
+    assert audit_binding != legacy_binding
+
+    # Offline CLI composition writes report, renders Markdown table, and prints 5 audit keys.
+    cl_path = tmp_path.joinpath("off_cl.json")
+    el_path = tmp_path.joinpath("off_el.json")
+    out_json = tmp_path.joinpath("off_joint_audit.json")
+    out_md = tmp_path.joinpath("off_joint_audit.md")
+    cl_path.write_bytes(canonical_json(cl_rep) + b"\n")
+    el_path.write_bytes(canonical_json(el_rep) + b"\n")
+    rc = joint_cli.main(
+        [
+            "--cl-watcher-json",
+            str(cl_path),
+            "--el-watch-json",
+            str(el_path),
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    stdout_doc = joint.strict_json_loads(capsys.readouterr().out.encode("utf-8"))
+    assert isinstance(stdout_doc, dict)
+    assert stdout_doc["capture_mode"] == joint.CAPTURE_MODE_OFFLINE_COMPOSITION
+    assert stdout_doc["el_requests_used"] == 0
+    assert stdout_doc["total_requests_used"] == 0
+    assert stdout_doc["resolved_deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert stdout_doc["immediately_burnable_eth_wei"] == "1"
+    assert stdout_doc["deposit_pool_surge_is_queue_locked"] is True
+    assert stdout_doc["immediate_burnable_surge_detected"] is False
+    assert stdout_doc["legacy_stale_address_phantom_detected"] is True
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "## Burnable Collateral & Queue-Lock Audit (RocketStorage)" in md_text
+    assert SATURN1_RESOLVED_DP in md_text
+    assert "2,808.000000 ETH" in md_text
+    assert "DepositPool Surge Is Queue-Locked | **`True`**" in md_text
+    assert "Immediate Burnable Surge Detected | **`False`**" in md_text
+    assert "Legacy Stale-Address Phantom Detected | **`True`**" in md_text
+
+    # Conflicting burnable_collateral_audit at identical EL block vs prior joint report fails.
+    alt_el_snap = copy.deepcopy(el_snap)
+    alt_el_snap["deposit_pool_excess_wei"] = str(5 * ETH)
+    alt_audit = el_watch.build_burnable_collateral_audit(
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+        deposit_pool_excess_balance_wei=5 * ETH,
+        reth_contract_eth_balance_wei=1,
+        reth_total_collateral_wei=5 * ETH + 1,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=el_watch.DEFAULT_DEPOSIT_POOL_SURGE_THRESHOLD_WEI,
+        deposit_pool_node_balance_wei=SATURN1_DP_NODE_WEI,
+        legacy_deposit_pool_excess_balance_wei=SATURN1_DP_BAL_WEI,
+    )
+    alt_el_rep = el_watch.build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_rep,
+        current_el_snapshot=alt_el_snap,
+        optional_unlock_watcher=cl_rep,
+        burnable_collateral_audit=alt_audit,
+    )
+    with pytest.raises(ValueError, match="conflicting burnable_collateral_audit"):
+        joint.build_saturn_joint_watch_report(cl_rep, alt_el_rep, prior_joint_watch_report=report)
+
+
+def test_cli_live_7_call_rocket_storage_chained_onto_legacy_tick1_and_real_burnable_surge(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Live 7-call RocketStorage Tick 2 chains onto legacy 6-call Tick 1, then Tick 3 real surge."""
+    _, exit_path, cal_t0_path, vals, mp_bals, clock = _setup_live_baseline_files(
+        tmp_path, tag="live7"
+    )
+    assert joint.LIVE_JOINT_ROCKET_STORAGE_EXPECTED_EL_REQUESTS == 3
+    assert joint.LIVE_JOINT_ROCKET_STORAGE_EXPECTED_TOTAL_REQUESTS == 7
+
+    # Tick 1: Legacy 6-call (4 Beacon + 2 EL, no burnable_collateral_audit).
+    ev1 = tmp_path.joinpath("ev_t1")
+    out1 = tmp_path.joinpath("joint_t1_legacy.json")
+    rc1 = joint_cli.main(
+        [
+            "--live-joint",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--evidence-dir",
+            str(ev1),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("b_t1.sqlite3")),
+            "--el-ledger-path",
+            str(tmp_path.joinpath("e_t1.sqlite3")),
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out1),
+        ],
+        beacon_http_request=_make_mock_beacon_http(vals, head_slot=HEAD_SLOT_T1),
+        el_http_post=_make_mock_el_http(
+            block_number=BASE_BLOCK + 100,
+            block_hash=_hash32("live7-blk-100"),
+            parent_hash=_hash32("live7-parent-100"),
+            block_timestamp=BASE_TS + 1_200,
+            base_fee_wei=BASE_FEE,
+            deposit_pool_balance_wei=16 * ETH,
+            reth_exchange_rate_wad=BASE_RATE_WAD + 10**12,
+            megapool_balances_wei=mp_bals,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc1 == 0
+    _ = capsys.readouterr()
+    t1_doc = joint.strict_json_loads(out1.read_bytes())
+    assert isinstance(t1_doc, dict)
+    assert set(t1_doc.keys()) == joint._REPORT_KEYS
+    assert "burnable_collateral_audit" not in t1_doc
+
+    # Tick 2: Opt-in 7-call (4 Beacon + 3 EL) RocketStorage chained onto legacy Tick 1!
+    # Queue-locked surge trap: 24.336 ETH DepositPool, 0 excess, 1 wei immediately burnable.
+    b_calls_t2: list[dict[str, Any]] = []
+    el_calls_t2: list[dict[str, Any]] = []
+    b_ledger_t2 = tmp_path.joinpath("b_t2.sqlite3")
+    e_ledger_t2 = tmp_path.joinpath("e_t2.sqlite3")
+    ev2 = tmp_path.joinpath("ev_t2")
+    out2 = tmp_path.joinpath("joint_t2_rs.json")
+    out2_md = tmp_path.joinpath("joint_t2_rs.md")
+    rc2 = joint_cli.main(
+        [
+            "--live-joint",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--prior-joint-watch-json",
+            str(out1),
+            "--prior-el-watch-json",
+            str(ev1.joinpath("el_watch.json")),
+            "--evidence-dir",
+            str(ev2),
+            "--beacon-ledger-path",
+            str(b_ledger_t2),
+            "--el-ledger-path",
+            str(e_ledger_t2),
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out2),
+            "--output-md",
+            str(out2_md),
+        ],
+        beacon_http_request=_make_mock_beacon_http(
+            vals, head_slot=HEAD_SLOT_T2, call_log=b_calls_t2
+        ),
+        el_http_post=_make_mock_rocket_storage_el_http(
+            block_number=BASE_BLOCK + 350,
+            block_hash=_hash32("live7-blk-350"),
+            parent_hash=_hash32("live7-parent-350"),
+            block_timestamp=BASE_TS + 4_200,
+            base_fee_wei=BASE_FEE + 5_000_000,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=SATURN1_DP_NODE_WEI,
+            reth_contract_eth_balance_wei=SATURN1_RETH_ETH_WEI,
+            reth_total_collateral_wei=SATURN1_RETH_ETH_WEI,
+            reth_exchange_rate_wad=SATURN1_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=SATURN1_DP_BAL_WEI,
+            megapool_balances_wei=mp_bals,
+            call_log=el_calls_t2,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc2 == 0
+    assert len(b_calls_t2) == 4
+    assert len(el_calls_t2) == 3
+    assert el_calls_t2[0]["method"] == "eth_getBlockByNumber"
+    assert el_calls_t2[1]["method"] == "eth_call"
+    assert el_calls_t2[1]["params"][0]["to"] == el_watch.ROCKET_STORAGE_ADDRESS
+    assert el_calls_t2[2]["method"] == "eth_call"
+    assert el_calls_t2[2]["params"][0]["to"] == el_watch.MULTICALL3_ADDRESS
+
+    el_policy = BudgetPolicy(
+        source=el_cli.SOURCE_ALIAS,
+        max_requests=joint_cli.DEFAULT_MAX_EL_REQUESTS,
+        min_interval_ms=joint_cli.DEFAULT_MIN_INTERVAL_MS,
+    )
+    with RpcBudget(e_ledger_t2, (el_policy,), read_only=True) as budget:
+        assert budget.counts()[el_cli.SOURCE_ALIAS] == 3
+
+    stdout_t2 = joint.strict_json_loads(capsys.readouterr().out.encode("utf-8"))
+    assert isinstance(stdout_t2, dict)
+    assert stdout_t2["sequence_index"] == 2
+    assert stdout_t2["beacon_requests_used"] == 4
+    assert stdout_t2["el_requests_used"] == 3
+    assert stdout_t2["total_requests_used"] == 7
+    assert stdout_t2["rpc_cost_usd_micros"] == 0
+    assert stdout_t2["resolved_deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert stdout_t2["immediately_burnable_eth_wei"] == "1"
+    assert stdout_t2["deposit_pool_surge_is_queue_locked"] is True
+    assert stdout_t2["immediate_burnable_surge_detected"] is False
+    assert stdout_t2["legacy_stale_address_phantom_detected"] is True
+
+    t2_doc = joint.strict_json_loads(out2.read_bytes())
+    assert isinstance(t2_doc, dict)
+    assert set(t2_doc.keys()) == joint._REPORT_KEYS_WITH_AUDIT
+    assert joint.verify_saturn_joint_watch_report(t2_doc)
+    assert t2_doc["sequence_index"] == 2
+    assert t2_doc["prior_joint"]["report_sha256"] == t1_doc["report_sha256"]
+    assert t2_doc["provenance"]["beacon_requests_used"] == 4
+    assert t2_doc["provenance"]["el_requests_used"] == 3
+    assert t2_doc["provenance"]["total_requests_used"] == 7
+    assert len(t2_doc["rolling_history"]) == 2
+    t2_audit = t2_doc["burnable_collateral_audit"]
+    assert t2_audit["resolved_deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert t2_audit["deposit_pool_upgraded_from_legacy"] is True
+    assert t2_audit["deposit_pool_balance_wei"] == str(SATURN1_DP_BAL_WEI)
+    assert t2_audit["deposit_pool_excess_balance_wei"] == "0"
+    assert t2_audit["queue_locked_deposit_pool_wei"] == str(SATURN1_DP_BAL_WEI)
+    assert t2_audit["immediately_burnable_eth_wei"] == "1"
+    assert t2_audit["conservation_verified"] is True
+    assert t2_audit["deposit_pool_surge_is_queue_locked"] is True
+    assert t2_audit["immediate_burnable_surge_detected"] is False
+    assert t2_audit["legacy_stale_address_phantom_detected"] is True
+    assert "## Burnable Collateral & Queue-Lock Audit (RocketStorage)" in out2_md.read_text(
+        encoding="utf-8"
+    )
+
+    cl2_doc = joint.strict_json_loads(ev2.joinpath("cl_watcher.json").read_bytes())
+    el2_doc = joint.strict_json_loads(ev2.joinpath("el_watch.json").read_bytes())
+    assert isinstance(cl2_doc, dict)
+    assert isinstance(el2_doc, dict)
+    assert joint.verify_saturn_joint_watch_against_inputs(
+        t2_doc, cl2_doc, el2_doc, prior_joint_watch_report=t1_doc
+    )
+
+    # Tick 3: Real burnable surge chained onto Tick 2 (10 ETH excess + 1 ETH rETH direct = 11 ETH).
+    ev3 = tmp_path.joinpath("ev_t3")
+    out3 = tmp_path.joinpath("joint_t3_real_surge.json")
+    rc3 = joint_cli.main(
+        [
+            "--live-joint",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--prior-joint-watch-json",
+            str(out2),
+            "--prior-el-watch-json",
+            str(ev2.joinpath("el_watch.json")),
+            "--evidence-dir",
+            str(ev3),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("b_t3.sqlite3")),
+            "--el-ledger-path",
+            str(tmp_path.joinpath("e_t3.sqlite3")),
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out3),
+        ],
+        beacon_http_request=_make_mock_beacon_http(vals, head_slot=HEAD_SLOT_T3),
+        el_http_post=_make_mock_rocket_storage_el_http(
+            block_number=BASE_BLOCK + 600,
+            block_hash=_hash32("live7-blk-600"),
+            parent_hash=_hash32("live7-parent-600"),
+            block_timestamp=BASE_TS + 7_200,
+            base_fee_wei=BASE_FEE + 10_000_000,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=12 * ETH,
+            deposit_pool_excess_balance_wei=10 * ETH,
+            deposit_pool_node_balance_wei=2 * ETH,
+            reth_contract_eth_balance_wei=1 * ETH,
+            reth_total_collateral_wei=11 * ETH,
+            reth_exchange_rate_wad=SATURN1_RATE_WAD + 10**12,
+            legacy_deposit_pool_excess_balance_wei=None,
+            megapool_balances_wei=mp_bals,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc3 == 0
+    stdout_t3 = joint.strict_json_loads(capsys.readouterr().out.encode("utf-8"))
+    assert isinstance(stdout_t3, dict)
+    assert stdout_t3["sequence_index"] == 3
+    assert stdout_t3["el_requests_used"] == 3
+    assert stdout_t3["total_requests_used"] == 7
+    assert stdout_t3["immediately_burnable_eth_wei"] == str(11 * ETH)
+    assert stdout_t3["deposit_pool_surge_is_queue_locked"] is False
+    assert stdout_t3["immediate_burnable_surge_detected"] is True
+    assert stdout_t3["legacy_stale_address_phantom_detected"] is False
+
+    t3_doc = joint.strict_json_loads(out3.read_bytes())
+    assert isinstance(t3_doc, dict)
+    assert joint.verify_saturn_joint_watch_report(t3_doc)
+    assert len(t3_doc["rolling_history"]) == 3
+    t3_audit = t3_doc["burnable_collateral_audit"]
+    assert t3_audit["immediately_burnable_eth_wei"] == str(11 * ETH)
+    assert t3_audit["queue_locked_deposit_pool_wei"] == str(2 * ETH)
+    assert t3_audit["deposit_pool_surge_is_queue_locked"] is False
+    assert t3_audit["immediate_burnable_surge_detected"] is True
+    assert t3_audit["legacy_deposit_pool_excess_balance_wei"] is None
+    assert t3_audit["legacy_excess_phantom_wei"] is None
+    assert t3_audit["legacy_stale_address_phantom_detected"] is False
+
+
+def test_cli_resolve_rocket_storage_offline_refusal_and_el_budget_preflight_2_remaining(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject --resolve-rocket-storage offline & fail-fast when EL ledger has only 2 calls left."""
+    # Case 1: Offline mode refuses --resolve-rocket-storage with exit code 2.
+    _, _, cl_rep, el_rep, _ = _build_cl_el_pair(tmp_path, tag="rs_offline_refusal")
+    cl_path = tmp_path.joinpath("ref_cl.json")
+    el_path = tmp_path.joinpath("ref_el.json")
+    out_bad_offline = tmp_path.joinpath("bad_offline_rs.json")
+    cl_path.write_bytes(canonical_json(cl_rep) + b"\n")
+    el_path.write_bytes(canonical_json(el_rep) + b"\n")
+
+    rc_off = joint_cli.main(
+        [
+            "--cl-watcher-json",
+            str(cl_path),
+            "--el-watch-json",
+            str(el_path),
+            "--resolve-rocket-storage",
+            "--output-json",
+            str(out_bad_offline),
+        ]
+    )
+    assert rc_off == 2
+    assert not out_bad_offline.exists()
+    assert "--resolve-rocket-storage" in capsys.readouterr().err
+
+    # Setup live baseline for EL budget preflight checks.
+    _, exit_path, cal_t0_path, vals, mp_bals, clock = _setup_live_baseline_files(
+        tmp_path, tag="rs_preflight"
+    )
+
+    # Case 2: Existing EL ledger with max_requests=4 and 2 already spent (only 2 remaining < 3!).
+    el_ledger_2rem = tmp_path.joinpath("el_2remaining.sqlite3")
+    el_policy = BudgetPolicy(
+        source=el_cli.SOURCE_ALIAS,
+        max_requests=4,
+        min_interval_ms=joint_cli.DEFAULT_MIN_INTERVAL_MS,
+    )
+    with RpcBudget(el_ledger_2rem, (el_policy,)) as budget:
+        assert budget.reserve_now(el_cli.SOURCE_ALIAS, clock=clock) == 0
+        clock.sleep(joint_cli.DEFAULT_MIN_INTERVAL_MS)
+        assert budget.reserve_now(el_cli.SOURCE_ALIAS, clock=clock) == 0
+
+    beacon_calls_2rem: list[dict[str, Any]] = []
+    el_calls_2rem: list[dict[str, Any]] = []
+    out_2rem = tmp_path.joinpath("out_2rem.json")
+    rc_2rem = joint_cli.main(
+        [
+            "--live-joint",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--evidence-dir",
+            str(tmp_path.joinpath("ev_2rem")),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("b_2rem.sqlite3")),
+            "--el-ledger-path",
+            str(el_ledger_2rem),
+            "--max-el-requests",
+            "4",
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out_2rem),
+        ],
+        beacon_http_request=_make_mock_beacon_http(
+            vals, head_slot=HEAD_SLOT_T1, call_log=beacon_calls_2rem
+        ),
+        el_http_post=_make_mock_rocket_storage_el_http(
+            block_number=BASE_BLOCK + 100,
+            block_hash=_hash32("rs-2rem-blk"),
+            parent_hash=_hash32("rs-2rem-parent"),
+            block_timestamp=BASE_TS + 1_200,
+            base_fee_wei=BASE_FEE,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=SATURN1_DP_NODE_WEI,
+            reth_contract_eth_balance_wei=SATURN1_RETH_ETH_WEI,
+            reth_total_collateral_wei=SATURN1_RETH_ETH_WEI,
+            reth_exchange_rate_wad=SATURN1_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=SATURN1_DP_BAL_WEI,
+            megapool_balances_wei=mp_bals,
+            call_log=el_calls_2rem,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_2rem == 1
+    assert len(beacon_calls_2rem) == 0
+    assert len(el_calls_2rem) == 0
+    assert not out_2rem.exists()
+    err_2rem = capsys.readouterr().err
+    assert "preflight_el_budget" in err_2rem
+    assert "(2)" in err_2rem
+    assert "(3)" in err_2rem
+
+    # Case 3: --max-el-requests 2 with --resolve-rocket-storage fails preflight before any I/O.
+    beacon_calls_cap2: list[dict[str, Any]] = []
+    out_cap2 = tmp_path.joinpath("out_cap2.json")
+    rc_cap2 = joint_cli.main(
+        [
+            "--live-joint",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--evidence-dir",
+            str(tmp_path.joinpath("ev_cap2")),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("b_cap2.sqlite3")),
+            "--el-ledger-path",
+            str(tmp_path.joinpath("e_cap2.sqlite3")),
+            "--max-el-requests",
+            "2",
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out_cap2),
+        ],
+        beacon_http_request=_make_mock_beacon_http(
+            vals, head_slot=HEAD_SLOT_T1, call_log=beacon_calls_cap2
+        ),
+        el_http_post=_make_mock_el_http(
+            block_number=BASE_BLOCK + 100,
+            block_hash=_hash32("rs-cap2-blk"),
+            parent_hash=_hash32("rs-cap2-parent"),
+            block_timestamp=BASE_TS + 1_200,
+            base_fee_wei=BASE_FEE,
+            deposit_pool_balance_wei=ETH,
+            reth_exchange_rate_wad=BASE_RATE_WAD,
+            megapool_balances_wei=mp_bals,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_cap2 == 1
+    assert len(beacon_calls_cap2) == 0
+    assert not out_cap2.exists()
+    assert "preflight_el_budget" in capsys.readouterr().err
+
+    # Case 4: Same 2-remaining EL ledger SUCCEEDS in legacy 6-call mode (only needs 2 EL calls).
+    out_legacy_ok = tmp_path.joinpath("out_legacy_2rem_ok.json")
+    rc_ok = joint_cli.main(
+        [
+            "--live-joint",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--evidence-dir",
+            str(tmp_path.joinpath("ev_legacy_2rem_ok")),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("b_legacy_2rem_ok.sqlite3")),
+            "--el-ledger-path",
+            str(el_ledger_2rem),
+            "--max-el-requests",
+            "4",
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out_legacy_ok),
+        ],
+        beacon_http_request=_make_mock_beacon_http(vals, head_slot=HEAD_SLOT_T1),
+        el_http_post=_make_mock_el_http(
+            block_number=BASE_BLOCK + 100,
+            block_hash=_hash32("rs-2rem-ok-blk"),
+            parent_hash=_hash32("rs-2rem-ok-parent"),
+            block_timestamp=BASE_TS + 1_200,
+            base_fee_wei=BASE_FEE,
+            deposit_pool_balance_wei=ETH,
+            reth_exchange_rate_wad=BASE_RATE_WAD,
+            megapool_balances_wei=mp_bals,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_ok == 0
+    assert out_legacy_ok.is_file()
+
+
+def _build_rich_verified_live_rocket_storage_report(tmp_path: Path) -> dict[str, Any]:
+    """Build a verified tick-2 live 7-call RocketStorage joint watch report for tamper testing."""
+    _, exit_path, cal_t0_path, vals, mp_bals, clock = _setup_live_baseline_files(
+        tmp_path, tag="rich_rs"
+    )
+    out1 = tmp_path.joinpath("rich_rs_t1.json")
+    ev1 = tmp_path.joinpath("rich_rs_ev1")
+    args1 = joint_cli.build_arg_parser().parse_args(
+        [
+            "--live-joint",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--evidence-dir",
+            str(ev1),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("rich_rs_b1.sqlite3")),
+            "--el-ledger-path",
+            str(tmp_path.joinpath("rich_rs_e1.sqlite3")),
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out1),
+        ]
+    )
+    joint_cli.execute_cli(
+        args1,
+        beacon_http_request=_make_mock_beacon_http(vals, head_slot=HEAD_SLOT_T1),
+        el_http_post=_make_mock_el_http(
+            block_number=BASE_BLOCK + 100,
+            block_hash=_hash32("rich-rs-blk-100"),
+            parent_hash=_hash32("rich-rs-parent-100"),
+            block_timestamp=BASE_TS + 1_200,
+            base_fee_wei=BASE_FEE,
+            deposit_pool_balance_wei=2 * ETH,
+            reth_exchange_rate_wad=BASE_RATE_WAD + 10**12,
+            megapool_balances_wei=mp_bals,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+
+    out2 = tmp_path.joinpath("rich_rs_t2.json")
+    ev2 = tmp_path.joinpath("rich_rs_ev2")
+    args2 = joint_cli.build_arg_parser().parse_args(
+        [
+            "--live-joint",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--baseline-calendar-json",
+            str(cal_t0_path),
+            "--prior-joint-watch-json",
+            str(out1),
+            "--prior-el-watch-json",
+            str(ev1.joinpath("el_watch.json")),
+            "--evidence-dir",
+            str(ev2),
+            "--beacon-ledger-path",
+            str(tmp_path.joinpath("rich_rs_b2.sqlite3")),
+            "--el-ledger-path",
+            str(tmp_path.joinpath("rich_rs_e2.sqlite3")),
+            "--validator-batch-size",
+            "2",
+            "--output-json",
+            str(out2),
+        ]
+    )
+    report = joint_cli.execute_cli(
+        args2,
+        beacon_http_request=_make_mock_beacon_http(vals, head_slot=HEAD_SLOT_T2),
+        el_http_post=_make_mock_rocket_storage_el_http(
+            block_number=BASE_BLOCK + 350,
+            block_hash=_hash32("rich-rs-blk-350"),
+            parent_hash=_hash32("rich-rs-parent-350"),
+            block_timestamp=BASE_TS + 4_200,
+            base_fee_wei=BASE_FEE + 5_000_000,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=SATURN1_DP_BAL_WEI,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=SATURN1_DP_NODE_WEI,
+            reth_contract_eth_balance_wei=SATURN1_RETH_ETH_WEI,
+            reth_total_collateral_wei=SATURN1_RETH_ETH_WEI,
+            reth_exchange_rate_wad=SATURN1_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=SATURN1_DP_BAL_WEI,
+            megapool_balances_wei=mp_bals,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert joint.verify_saturn_joint_watch_report(report)
+    return report
+
+
+def _rebind_and_reseal_audit_report(report: dict[str, Any]) -> dict[str, Any]:
+    prov = report["provenance"]
+    audit = report.get("burnable_collateral_audit")
+    prov["joint_binding_sha256"] = joint.compute_joint_binding_sha256(
+        chain_id=int(prov["chain_id"]),
+        baseline_exit_unlocks_sha256=str(prov["baseline_exit_unlocks_sha256"]),
+        cl_watcher_sha256=str(prov["cl_watcher_sha256"]),
+        el_watch_sha256=str(prov["el_watch_sha256"]),
+        prior_joint_watch_sha256=prov["prior_joint_watch_sha256"],
+        sequence_index=int(report["sequence_index"]),
+        burnable_collateral_audit=audit if isinstance(audit, dict) else None,
+    )
+    return joint.seal_saturn_joint_watch_report(report)
+
+
+def _burnable_audit_tamper_cases() -> list[tuple[str, Callable[[dict[str, Any]], None], str]]:
+    """Return >=20 fail-closed tamper cases on burnable_collateral_audit inside joint watch."""
+
+    def _mut_none(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"] = None
+
+    def _mut_missing_key(r: dict[str, Any]) -> None:
+        del r["burnable_collateral_audit"]["conservation_verified"]
+
+    def _mut_extra_key(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["unexpected_key"] = "1"
+
+    def _mut_wrong_rocket_storage(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["rocket_storage_address"] = _addr(0x1111)
+
+    def _mut_wrong_key_bytes32(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["rocket_deposit_pool_key_bytes32"] = "0x" + "11" * 32
+
+    def _mut_zero_resolved_addr(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["resolved_deposit_pool_address"] = cal.ZERO_ADDRESS
+
+    def _mut_uppercase_resolved_addr(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["resolved_deposit_pool_address"] = (
+            "0x" + SATURN1_RESOLVED_DP[2:].upper()
+        )
+
+    def _mut_wrong_legacy_dp_addr(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_deposit_pool_address"] = _addr(0x2222)
+
+    def _mut_upgraded_flag_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_upgraded_from_legacy"] = False
+
+    def _mut_wrong_reth_addr(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["reth_token_address"] = _addr(0x3333)
+
+    def _mut_dp_balance_mismatch_vs_el_snapshot(r: dict[str, Any]) -> None:
+        bumped = str(SATURN1_DP_BAL_WEI + 1)
+        r["burnable_collateral_audit"]["deposit_pool_balance_wei"] = bumped
+        r["burnable_collateral_audit"]["queue_locked_deposit_pool_wei"] = bumped
+
+    def _mut_excess_exceeds_balance(r: dict[str, Any]) -> None:
+        too_big = str(SATURN1_DP_BAL_WEI + 1)
+        r["burnable_collateral_audit"]["deposit_pool_excess_balance_wei"] = too_big
+        r["burnable_collateral_audit"]["queue_locked_deposit_pool_wei"] = "0"
+
+    def _mut_queue_locked_conservation_break(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["queue_locked_deposit_pool_wei"] = str(
+            SATURN1_DP_BAL_WEI - 1
+        )
+
+    def _mut_total_collateral_conservation_break(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["reth_total_collateral_wei"] = "2"
+        r["burnable_collateral_audit"]["immediately_burnable_eth_wei"] = "2"
+
+    def _mut_imm_burnable_mismatch(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["immediately_burnable_eth_wei"] = "0"
+
+    def _mut_conservation_verified_false(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["conservation_verified"] = False
+
+    def _mut_queue_locked_surge_flag_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_surge_is_queue_locked"] = False
+
+    def _mut_imm_burnable_surge_flag_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["immediate_burnable_surge_detected"] = True
+
+    def _mut_legacy_phantom_wei_wrong(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_excess_phantom_wei"] = str(SATURN1_DP_BAL_WEI - 1)
+
+    def _mut_legacy_stale_flag_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_stale_address_phantom_detected"] = False
+
+    def _mut_legacy_null_pairing_broken(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_deposit_pool_excess_balance_wei"] = None
+
+    def _mut_uint256_overflow_node_balance(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_node_balance_wei"] = str(1 << 256)
+
+    def _mut_float_injection(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["reth_total_collateral_wei"] = 1.0
+
+    def _mut_joint_binding_omits_audit(r: dict[str, Any]) -> None:
+        prov = r["provenance"]
+        prov["joint_binding_sha256"] = joint.compute_joint_binding_sha256(
+            chain_id=int(prov["chain_id"]),
+            baseline_exit_unlocks_sha256=str(prov["baseline_exit_unlocks_sha256"]),
+            cl_watcher_sha256=str(prov["cl_watcher_sha256"]),
+            el_watch_sha256=str(prov["el_watch_sha256"]),
+            prior_joint_watch_sha256=prov["prior_joint_watch_sha256"],
+            sequence_index=int(r["sequence_index"]),
+        )
+
+    def _mut_strip_audit_keep_audit_binding(r: dict[str, Any]) -> None:
+        del r["burnable_collateral_audit"]
+
+    def _mut_live_el_requests_downgraded_to_2(r: dict[str, Any]) -> None:
+        r["provenance"]["el_requests_used"] = 2
+        r["provenance"]["total_requests_used"] = 6
+        r["el_snapshot"]["source_el_requests_used"] = 2
+
+    def _mut_nested_authority_in_audit(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["execution_eligible"] = True
+
+    # mode: "rebind_reseal" | "reseal_only" | "raw"
+    return [
+        ("audit_is_none", _mut_none, "reseal_only"),
+        ("audit_missing_key", _mut_missing_key, "rebind_reseal"),
+        ("audit_extra_key", _mut_extra_key, "rebind_reseal"),
+        ("audit_wrong_rocket_storage_addr", _mut_wrong_rocket_storage, "rebind_reseal"),
+        ("audit_wrong_deposit_pool_key", _mut_wrong_key_bytes32, "rebind_reseal"),
+        ("audit_zero_resolved_dp_addr", _mut_zero_resolved_addr, "rebind_reseal"),
+        ("audit_uppercase_resolved_dp_addr", _mut_uppercase_resolved_addr, "rebind_reseal"),
+        ("audit_wrong_legacy_dp_addr", _mut_wrong_legacy_dp_addr, "rebind_reseal"),
+        ("audit_upgraded_flag_flipped", _mut_upgraded_flag_flipped, "rebind_reseal"),
+        ("audit_wrong_reth_addr", _mut_wrong_reth_addr, "rebind_reseal"),
+        (
+            "audit_dp_balance_mismatch_vs_el_snapshot",
+            _mut_dp_balance_mismatch_vs_el_snapshot,
+            "rebind_reseal",
+        ),
+        ("audit_excess_exceeds_balance", _mut_excess_exceeds_balance, "rebind_reseal"),
+        (
+            "audit_queue_locked_conservation_break",
+            _mut_queue_locked_conservation_break,
+            "rebind_reseal",
+        ),
+        (
+            "audit_total_collateral_conservation_break",
+            _mut_total_collateral_conservation_break,
+            "rebind_reseal",
+        ),
+        ("audit_immediately_burnable_mismatch", _mut_imm_burnable_mismatch, "rebind_reseal"),
+        ("audit_conservation_verified_false", _mut_conservation_verified_false, "rebind_reseal"),
+        (
+            "audit_queue_locked_surge_flag_flipped",
+            _mut_queue_locked_surge_flag_flipped,
+            "rebind_reseal",
+        ),
+        (
+            "audit_imm_burnable_surge_flag_flipped",
+            _mut_imm_burnable_surge_flag_flipped,
+            "rebind_reseal",
+        ),
+        ("audit_legacy_phantom_wei_wrong", _mut_legacy_phantom_wei_wrong, "rebind_reseal"),
+        ("audit_legacy_stale_flag_flipped", _mut_legacy_stale_flag_flipped, "rebind_reseal"),
+        ("audit_legacy_null_pairing_broken", _mut_legacy_null_pairing_broken, "rebind_reseal"),
+        (
+            "audit_uint256_overflow_node_balance",
+            _mut_uint256_overflow_node_balance,
+            "rebind_reseal",
+        ),
+        ("audit_float_injection", _mut_float_injection, "raw"),
+        ("audit_joint_binding_omits_audit", _mut_joint_binding_omits_audit, "reseal_only"),
+        ("audit_stripped_keep_audit_binding", _mut_strip_audit_keep_audit_binding, "reseal_only"),
+        (
+            "audit_live_el_requests_downgraded_to_2",
+            _mut_live_el_requests_downgraded_to_2,
+            "rebind_reseal",
+        ),
+        ("audit_nested_authority_unlocked", _mut_nested_authority_in_audit, "rebind_reseal"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "mutator", "seal_mode"),
+    _burnable_audit_tamper_cases(),
+    ids=[case[0] for case in _burnable_audit_tamper_cases()],
+)
+def test_burnable_collateral_audit_tamper_matrix_fail_closed(
+    tmp_path: Path,
+    case_name: str,
+    mutator: Callable[[dict[str, Any]], None],
+    seal_mode: str,
+) -> None:
+    report = _build_rich_verified_live_rocket_storage_report(tmp_path)
+    mutated = copy.deepcopy(report)
+    mutator(mutated)
+    if seal_mode == "rebind_reseal":
+        mutated = _rebind_and_reseal_audit_report(mutated)
+    elif seal_mode == "reseal_only":
+        mutated = joint.seal_saturn_joint_watch_report(mutated)
+    assert joint.verify_saturn_joint_watch_report(mutated) is False, (
+        f"burnable_collateral_audit tamper case {case_name!r} unexpectedly passed verification"
+    )
+    with pytest.raises(ValueError, match="unverified"):
+        joint.render_saturn_joint_watch_markdown(mutated)
+
+
+def test_burnable_audit_tamper_matrix_has_at_least_20_cases() -> None:
+    assert len(_burnable_audit_tamper_cases()) >= 20

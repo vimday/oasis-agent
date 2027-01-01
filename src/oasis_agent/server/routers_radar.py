@@ -148,6 +148,9 @@ from ..fastpath.reth_saturn_el_balance_watch import (
     ROCKET_DEPOSIT_POOL_ADDRESS as _LIVE_DEPOSIT_REGIME_DEPOSIT_POOL_ADDRESS,
 )
 from ..fastpath.reth_saturn_el_balance_watch import (
+    ROCKET_DEPOSIT_POOL_KEY_HEX as _SATURN_ROCKET_DEPOSIT_POOL_KEY_HEX,
+)
+from ..fastpath.reth_saturn_el_balance_watch import (
     compute_cl_window_approaching_or_crossed,
     determine_el_watch_verdict,
     verify_saturn_el_balance_watch_report,
@@ -2030,6 +2033,29 @@ _SATURN_EL_BALANCE_WATCH_SECTION_KEYS = (
 _SATURN_EL_BALANCE_WATCH_SECTION_KEYS_WITH_AUDIT = (
     _SATURN_EL_BALANCE_WATCH_SECTION_KEYS | frozenset({"burnable_collateral_audit"})
 )
+_SATURN_BURNABLE_COLLATERAL_AUDIT_KEYS = frozenset(
+    {
+        "rocket_storage_address",
+        "rocket_deposit_pool_key_bytes32",
+        "resolved_deposit_pool_address",
+        "legacy_deposit_pool_address",
+        "deposit_pool_upgraded_from_legacy",
+        "reth_token_address",
+        "deposit_pool_balance_wei",
+        "deposit_pool_excess_balance_wei",
+        "deposit_pool_node_balance_wei",
+        "queue_locked_deposit_pool_wei",
+        "reth_contract_eth_balance_wei",
+        "reth_total_collateral_wei",
+        "immediately_burnable_eth_wei",
+        "conservation_verified",
+        "legacy_deposit_pool_excess_balance_wei",
+        "legacy_excess_phantom_wei",
+        "legacy_stale_address_phantom_detected",
+        "deposit_pool_surge_is_queue_locked",
+        "immediate_burnable_surge_detected",
+    }
+)
 _SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS = (
     "schema",
     "disclaimer",
@@ -2077,6 +2103,9 @@ _SATURN_JOINT_WATCH_REPORT_KEYS = frozenset(
     }
 )
 _SATURN_JOINT_WATCH_SECTION_KEYS = frozenset({"available"}) | _SATURN_JOINT_WATCH_REPORT_KEYS
+_SATURN_JOINT_WATCH_SECTION_KEYS_WITH_AUDIT = _SATURN_JOINT_WATCH_SECTION_KEYS | frozenset(
+    {"burnable_collateral_audit"}
+)
 _SATURN_JOINT_WATCH_EMPTY_NON_AUTH_FIELDS = (
     "schema",
     "disclaimer",
@@ -12367,6 +12396,170 @@ def _build_saturn_el_balance_watch_expected_summary(doc: Mapping[str, Any]) -> d
     }
 
 
+def _validate_burnable_collateral_audit_dict(
+    audit: Any,
+    *,
+    expected_dp_balance_wei: int,
+    expected_surge_detected: bool,
+    expected_surge_threshold_wei: int,
+    expected_resolved_dp_address: str | None = None,
+    label: str,
+) -> None:
+    """Defense-in-depth fail-closed validator for the 19-key ``burnable_collateral_audit`` block."""
+    audit_label = f"{label}.burnable_collateral_audit"
+    if (
+        type(expected_dp_balance_wei) is not int
+        or expected_dp_balance_wei < 0
+        or expected_dp_balance_wei > _LIVE_DEPOSIT_REGIME_UINT256_MAX
+    ):
+        raise ValueError(f"{audit_label} invalid expected_dp_balance_wei")
+    if type(expected_surge_detected) is not bool:
+        raise ValueError(f"{audit_label} invalid expected_surge_detected")
+    if (
+        type(expected_surge_threshold_wei) is not int
+        or expected_surge_threshold_wei < 1
+        or expected_surge_threshold_wei > _LIVE_DEPOSIT_REGIME_UINT256_MAX
+    ):
+        raise ValueError(f"{audit_label} invalid expected_surge_threshold_wei")
+    if expected_resolved_dp_address is not None and (
+        type(expected_resolved_dp_address) is not str
+        or _DEPOSIT_PROBE_ADDR_RE.fullmatch(expected_resolved_dp_address) is None
+        or expected_resolved_dp_address == _DEPOSIT_PROBE_ZERO_ADDR
+    ):
+        raise ValueError(f"{audit_label} invalid expected_resolved_dp_address")
+
+    if not isinstance(audit, dict):
+        raise ValueError(f"{audit_label} must be a JSON object")
+    _reject_floats_and_authority(audit, audit_label, require_direct_gate_false=True)
+    if set(audit) != _SATURN_BURNABLE_COLLATERAL_AUDIT_KEYS:
+        raise ValueError(f"{audit_label} must carry exact 19 audit keys")
+
+    if (
+        type(audit["rocket_storage_address"]) is not str
+        or audit["rocket_storage_address"] != _BURNABLE_COLLATERAL_ROCKET_STORAGE_ADDRESS
+    ):
+        raise ValueError(f"{audit_label}.rocket_storage_address mismatch")
+    if (
+        type(audit["rocket_deposit_pool_key_bytes32"]) is not str
+        or audit["rocket_deposit_pool_key_bytes32"] != _SATURN_ROCKET_DEPOSIT_POOL_KEY_HEX
+    ):
+        raise ValueError(f"{audit_label}.rocket_deposit_pool_key_bytes32 mismatch")
+
+    resolved_dp = audit["resolved_deposit_pool_address"]
+    if (
+        type(resolved_dp) is not str
+        or _DEPOSIT_PROBE_ADDR_RE.fullmatch(resolved_dp) is None
+        or resolved_dp == _DEPOSIT_PROBE_ZERO_ADDR
+    ):
+        raise ValueError(
+            f"{audit_label}.resolved_deposit_pool_address must be a non-zero lowercase address"
+        )
+    if expected_resolved_dp_address is not None and resolved_dp != expected_resolved_dp_address:
+        raise ValueError(
+            f"{audit_label}.resolved_deposit_pool_address disagrees with provenance address"
+        )
+    if (
+        type(audit["legacy_deposit_pool_address"]) is not str
+        or audit["legacy_deposit_pool_address"] != _BURNABLE_COLLATERAL_LEGACY_DP_ADDRESS
+    ):
+        raise ValueError(f"{audit_label}.legacy_deposit_pool_address mismatch")
+    upgraded = resolved_dp != _BURNABLE_COLLATERAL_LEGACY_DP_ADDRESS
+    if audit["deposit_pool_upgraded_from_legacy"] is not upgraded:
+        raise ValueError(f"{audit_label}.deposit_pool_upgraded_from_legacy mismatch")
+    if (
+        type(audit["reth_token_address"]) is not str
+        or audit["reth_token_address"] != _BURNABLE_COLLATERAL_RETH_TOKEN_ADDRESS
+    ):
+        raise ValueError(f"{audit_label}.reth_token_address mismatch")
+    if audit["conservation_verified"] is not True:
+        raise ValueError(f"{audit_label}.conservation_verified must be true")
+
+    def _parse_uint256(key: str) -> int:
+        raw_val = _req_uint_str(audit, key, audit_label)
+        parsed = int(raw_val, 10)
+        if parsed > _LIVE_DEPOSIT_REGIME_UINT256_MAX:
+            raise ValueError(f"{audit_label}.{key} exceeds uint256 max")
+        return parsed
+
+    def _parse_opt_uint256(key: str) -> int | None:
+        raw_val = _opt_uint_str(audit, key, audit_label)
+        if raw_val is None:
+            return None
+        parsed = int(raw_val, 10)
+        if parsed > _LIVE_DEPOSIT_REGIME_UINT256_MAX:
+            raise ValueError(f"{audit_label}.{key} exceeds uint256 max")
+        return parsed
+
+    dp_bal = _parse_uint256("deposit_pool_balance_wei")
+    dp_excess = _parse_uint256("deposit_pool_excess_balance_wei")
+    _parse_opt_uint256("deposit_pool_node_balance_wei")
+    queue_locked = _parse_uint256("queue_locked_deposit_pool_wei")
+    reth_eth = _parse_uint256("reth_contract_eth_balance_wei")
+    total_coll = _parse_uint256("reth_total_collateral_wei")
+    imm_burn = _parse_uint256("immediately_burnable_eth_wei")
+
+    if dp_bal != expected_dp_balance_wei:
+        raise ValueError(
+            f"{audit_label}.deposit_pool_balance_wei disagrees with verified DepositPool balance"
+        )
+    if dp_excess > dp_bal:
+        raise ValueError(
+            f"{audit_label}.deposit_pool_excess_balance_wei exceeds deposit_pool_balance_wei"
+        )
+    if queue_locked != dp_bal - dp_excess:
+        raise ValueError(f"{audit_label}.queue_locked_deposit_pool_wei breaks conservation")
+    if total_coll != reth_eth + dp_excess:
+        raise ValueError(f"{audit_label}.reth_total_collateral_wei breaks 0-wei conservation")
+    if imm_burn != total_coll:
+        raise ValueError(
+            f"{audit_label}.immediately_burnable_eth_wei disagrees with reth_total_collateral_wei"
+        )
+
+    legacy_excess = _parse_opt_uint256("legacy_deposit_pool_excess_balance_wei")
+    legacy_phantom = _parse_opt_uint256("legacy_excess_phantom_wei")
+    stale_phantom = audit["legacy_stale_address_phantom_detected"]
+    if type(stale_phantom) is not bool:
+        raise ValueError(f"{audit_label}.legacy_stale_address_phantom_detected must be a boolean")
+    if legacy_excess is None:
+        if legacy_phantom is not None:
+            raise ValueError(
+                f"{audit_label}.legacy_excess_phantom_wei must be null when legacy excess is null"
+            )
+        if stale_phantom is not False:
+            raise ValueError(
+                f"{audit_label}.legacy_stale_address_phantom_detected must be false "
+                "when legacy excess is null"
+            )
+    else:
+        if legacy_phantom is None:
+            raise ValueError(
+                f"{audit_label}.legacy_excess_phantom_wei must be set when legacy excess is set"
+            )
+        if not upgraded and legacy_excess != dp_excess:
+            raise ValueError(
+                f"{audit_label}.legacy_deposit_pool_excess_balance_wei disagrees with excess "
+                "when resolved address equals legacy address"
+            )
+        expected_phantom = max(0, legacy_excess - dp_excess)
+        if legacy_phantom != expected_phantom:
+            raise ValueError(f"{audit_label}.legacy_excess_phantom_wei arithmetic mismatch")
+        expected_stale_phantom = upgraded and expected_phantom > 0
+        if stale_phantom is not expected_stale_phantom:
+            raise ValueError(
+                f"{audit_label}.legacy_stale_address_phantom_detected disagrees with phantom math"
+            )
+
+    expected_queue_locked_surge = (
+        expected_surge_detected and imm_burn < expected_surge_threshold_wei and queue_locked > 0
+    )
+    if audit["deposit_pool_surge_is_queue_locked"] is not expected_queue_locked_surge:
+        raise ValueError(f"{audit_label}.deposit_pool_surge_is_queue_locked mismatch")
+
+    expected_imm_surge = imm_burn >= expected_surge_threshold_wei
+    if audit["immediate_burnable_surge_detected"] is not expected_imm_surge:
+        raise ValueError(f"{audit_label}.immediate_burnable_surge_detected mismatch")
+
+
 def _build_reth_saturn_el_balance_watch(raw: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize ``reth_saturn_el_balance_watch`` fail-closed."""
     label = "reth_saturn_el_balance_watch"
@@ -12374,8 +12567,12 @@ def _build_reth_saturn_el_balance_watch(raw: dict[str, Any]) -> dict[str, Any]:
     _require_wave_non_authority(raw, label)
     available = _opt_bool(raw, "available")
     if available is False:
-        if any(
-            raw.get(field) is not None for field in _SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS
+        if (
+            any(
+                raw.get(field) is not None
+                for field in _SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS
+            )
+            or raw.get("burnable_collateral_audit") is not None
         ):
             raise ValueError("conflicting reth_saturn_el_balance_watch availability")
         return _empty_reth_saturn_el_balance_watch()
@@ -12412,6 +12609,18 @@ def _build_reth_saturn_el_balance_watch(raw: dict[str, Any]) -> dict[str, Any]:
         )
     ):
         raise ValueError(f"{label}.summary conflicts with verified EL balance watch payload")
+
+    if "burnable_collateral_audit" in underlying:
+        _validate_burnable_collateral_audit_dict(
+            underlying["burnable_collateral_audit"],
+            expected_dp_balance_wei=int(str(expected_summary["deposit_pool_balance_wei"]), 10),
+            expected_surge_detected=bool(expected_summary["deposit_pool_surge_detected"]),
+            expected_surge_threshold_wei=int(
+                str(underlying["parameters"]["deposit_pool_surge_threshold_wei"]), 10
+            ),
+            expected_resolved_dp_address=str(underlying["provenance"]["deposit_pool_address"]),
+            label=label,
+        )
 
     return {
         "available": True,
@@ -12496,12 +12705,18 @@ def _build_reth_saturn_joint_watch(raw: dict[str, Any]) -> dict[str, Any]:
     _require_wave_non_authority(raw, label)
     available = _opt_bool(raw, "available")
     if available is False:
-        if any(raw.get(field) is not None for field in _SATURN_JOINT_WATCH_EMPTY_NON_AUTH_FIELDS):
+        if (
+            any(raw.get(field) is not None for field in _SATURN_JOINT_WATCH_EMPTY_NON_AUTH_FIELDS)
+            or raw.get("burnable_collateral_audit") is not None
+        ):
             raise ValueError("conflicting reth_saturn_joint_watch availability")
         return _empty_reth_saturn_joint_watch()
     if available is not True:
         raise ValueError(f"{label}.available must be a boolean")
-    if set(raw) != _SATURN_JOINT_WATCH_SECTION_KEYS:
+    if set(raw) not in (
+        _SATURN_JOINT_WATCH_SECTION_KEYS,
+        _SATURN_JOINT_WATCH_SECTION_KEYS_WITH_AUDIT,
+    ):
         raise ValueError(f"{label} must carry exact section keys")
 
     if raw.get("schema") != _SATURN_JOINT_WATCH_SCHEMA:
@@ -12541,6 +12756,18 @@ def _build_reth_saturn_joint_watch(raw: dict[str, Any]) -> dict[str, Any]:
         )
     ):
         raise ValueError(f"{label}.summary conflicts with verified Saturn joint watch payload")
+
+    if "burnable_collateral_audit" in underlying:
+        _validate_burnable_collateral_audit_dict(
+            underlying["burnable_collateral_audit"],
+            expected_dp_balance_wei=int(str(expected_summary["deposit_pool_balance_wei"]), 10),
+            expected_surge_detected=bool(expected_summary["deposit_pool_surge_detected"]),
+            expected_surge_threshold_wei=int(
+                str(underlying["parameters"]["el_deposit_pool_surge_threshold_wei"]), 10
+            ),
+            expected_resolved_dp_address=None,
+            label=label,
+        )
 
     return {
         "available": True,

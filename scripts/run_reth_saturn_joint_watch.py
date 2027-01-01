@@ -55,6 +55,7 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     DEFAULT_DEPOSIT_POOL_SURGE_THRESHOLD_WEI,
     DEFAULT_EARLY_UNLOCK_TRIGGER_THRESHOLD_WEI,
     LIVE_EL_EXPECTED_REQUESTS,
+    LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS,
     MAX_CL_APPROACHING_WINDOW_S,
     MAX_LIVE_EL_REQUESTS,
     MAX_THRESHOLD_WEI,
@@ -241,6 +242,7 @@ def _preflight_existing_ledgers(
     max_el_requests: int,
     min_interval_ms: int,
     expected_beacon_requests: int,
+    expected_el_requests: int = LIVE_EL_EXPECTED_REQUESTS,
 ) -> None:
     """Check existing SQLite ledgers read-only BEFORE any network I/O so partial runs fail fast."""
     if beacon_ledger_path.exists():
@@ -273,12 +275,11 @@ def _preflight_existing_ledgers(
         with RpcBudget(el_ledger_path, (e_policy,), read_only=True) as budget:
             used = budget.counts()[el_watch_cli.SOURCE_ALIAS]
         remaining = max_el_requests - used
-        if remaining < LIVE_EL_EXPECTED_REQUESTS:
+        if remaining < expected_el_requests:
             raise LiveJointRefreshFault(
                 "preflight_el_budget",
                 "BudgetRefused",
-                f"remaining EL ledger quota ({remaining}) below required "
-                f"({LIVE_EL_EXPECTED_REQUESTS})",
+                f"remaining EL ledger quota ({remaining}) below required ({expected_el_requests})",
             )
 
 
@@ -321,14 +322,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Offline mode: path to verified oasis.reth-saturn-el-balance-watch.v1 JSON.",
     )
-    # Mode 2: Live 6-Call USD 0 Joint Refresh mode.
+    # Mode 2: Live 6-Call (or 7-Call with --resolve-rocket-storage) USD 0 Joint Refresh mode.
     parser.add_argument(
         "--live-joint",
         action="store_true",
         default=False,
         help=(
-            "Live 6-call USD 0 joint refresh mode: Step 1 live CL watcher (4 Beacon calls) -> "
-            "Step 2 live EL balance watch (2 Multicall3 EL calls) -> Step 3 sealed joint report."
+            "Live 6-call USD 0 joint refresh mode (7-call with --resolve-rocket-storage): "
+            "Step 1 live CL watcher (4 Beacon calls) -> Step 2 live EL balance watch "
+            "(2 Multicall3 EL calls, or 3 with RocketStorage) -> Step 3 sealed joint report."
+        ),
+    )
+    parser.add_argument(
+        "--resolve-rocket-storage",
+        action="store_true",
+        default=False,
+        help=(
+            "Live mode opt-in (7 free calls total: 4 Beacon + 3 EL, USD 0): dynamically resolve "
+            "active rocketDepositPool via RocketStorage in Step 2 and propagate "
+            "burnable_collateral_audit into the sealed joint watch report."
         ),
     )
     parser.add_argument(
@@ -675,11 +687,12 @@ def _validate_mode_and_paths(args: argparse.Namespace) -> bool:
             or args.evidence_dir is not None
             or args.beacon_ledger_path is not None
             or args.el_ledger_path is not None
+            or bool(args.resolve_rocket_storage)
         ):
             raise ValueError(
                 "--baseline-exit-unlocks-json, --baseline-calendar-json, --prior-el-watch-json, "
-                "--evidence-dir, --beacon-ledger-path, and --el-ledger-path are only valid with "
-                "--live-joint"
+                "--evidence-dir, --beacon-ledger-path, --el-ledger-path, and "
+                "--resolve-rocket-storage are only valid with --live-joint"
             )
         input_paths.add(args.cl_watcher_json.resolve(strict=False))
         input_paths.add(args.el_watch_json.resolve(strict=False))
@@ -764,6 +777,19 @@ def _run_live_joint_refresh(
             f"expected Beacon requests ({expected_beacon_reqs}) exceeds --max-beacon-requests "
             f"({args.max_beacon_requests})",
         )
+    resolve_rocket_storage = bool(args.resolve_rocket_storage)
+    expected_el_reqs = (
+        LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS
+        if resolve_rocket_storage
+        else LIVE_EL_EXPECTED_REQUESTS
+    )
+    if expected_el_reqs > int(args.max_el_requests):
+        raise LiveJointRefreshFault(
+            "preflight_el_budget",
+            "BudgetRefused",
+            f"expected EL requests ({expected_el_reqs}) exceeds --max-el-requests "
+            f"({args.max_el_requests})",
+        )
     _preflight_existing_ledgers(
         beacon_ledger_path=args.beacon_ledger_path,
         max_beacon_requests=int(args.max_beacon_requests),
@@ -771,6 +797,7 @@ def _run_live_joint_refresh(
         max_el_requests=int(args.max_el_requests),
         min_interval_ms=int(args.min_interval_ms),
         expected_beacon_requests=expected_beacon_reqs,
+        expected_el_requests=expected_el_reqs,
     )
 
     cl_ev_dir = args.evidence_dir.joinpath("cl_evidence")
@@ -820,7 +847,7 @@ def _run_live_joint_refresh(
         raise LiveJointRefreshFault("cl_watcher", "BeaconRefreshFault", str(exc)) from exc
     cl_watcher_file_sha = sha256_hex(cl_watcher_out.read_bytes())
 
-    # Step 2: Live EL balance watch (2 free Multicall3 EL calls) linked to Step 1 CL watcher.
+    # Step 2: Live EL balance watch (2 legacy or 3 RocketStorage EL calls) linked to CL watcher.
     el_argv: list[str] = [
         "--baseline-exit-unlocks-json",
         str(args.baseline_exit_unlocks_json),
@@ -850,6 +877,8 @@ def _run_live_joint_refresh(
         "--output-json",
         str(el_watch_out),
     ]
+    if resolve_rocket_storage:
+        el_argv.append("--resolve-rocket-storage")
     if args.prior_el_watch_json is not None:
         el_argv.extend(["--prior-el-watch-json", str(args.prior_el_watch_json)])
     if args.baseline_deposit_pool_balance_wei is not None:
@@ -1037,6 +1066,19 @@ def main(
         "promotion_evaluated": report["promotion_evaluated"],
         "counts_toward_direct_5bps_gate": report["counts_toward_direct_5bps_gate"],
     }
+    if "burnable_collateral_audit" in report:
+        audit = report["burnable_collateral_audit"]
+        stdout_summary.update(
+            {
+                "resolved_deposit_pool_address": audit["resolved_deposit_pool_address"],
+                "immediately_burnable_eth_wei": audit["immediately_burnable_eth_wei"],
+                "deposit_pool_surge_is_queue_locked": audit["deposit_pool_surge_is_queue_locked"],
+                "immediate_burnable_surge_detected": audit["immediate_burnable_surge_detected"],
+                "legacy_stale_address_phantom_detected": (
+                    audit["legacy_stale_address_phantom_detected"]
+                ),
+            }
+        )
     print(canonical_json(stdout_summary).decode("utf-8"))
     return 0
 

@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新于 2027-01-01。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新于 2027-01-02。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -83,6 +83,12 @@
 没有已验证的持续净盈利。合成测试、冻结文件回放和真实签名或广播属于不同验收层次。
 
 ## 证据导航
+
+- 2027 年 1 月 2 日，[Wave 60 · PR #27 主干合入、7 请求 CL+EL `RocketStorage` 联合巡检（捕获 `+0.003790 ETH` Megapool 累积与 `1 wei` 可烧）、双前沿分析器 `0.1 rETH` 地板（`7 ETH -> 24 ETH` 纠偏）与 28/29 类雷达审计徽章（连续 34 个 Wave 全绿）](verification/WAVE60_JOINT_WATCH_ROCKET_STORAGE_REGIME_FLOOR_AND_RADAR_AUDIT_BADGES_20270102.md)。
+  在 Wave 59 经 PR #27 正式合入 `origin/main`（`afa6a25`）基础上零冲突落地四项提交（`37a722b`、`9848b71`、`10789e7`、`81cefb4`，分支 `wave60/joint-watch-rocket-storage-regime-min-leg-floor-and-radar-audit-badges`，CI `53171852199` **4/4 首次推送全绿**，连续 **34 个 Wave 27–60 全绿**；本地全量 **11,793** 项 Python + 138 个子测试 / **286** 项合约 / **150** 项 Rust / 12 前端模块通过，Bandit **357,433** 行 / Slither 0 告警）：
+  （1）在 [reth_saturn_joint_watch.py](../src/oasis_agent/fastpath/reth_saturn_joint_watch.py) 与 [run_reth_saturn_joint_watch.py](../scripts/run_reth_saturn_joint_watch.py) 贯通可选 `--resolve-rocket-storage`（`4` Beacon + `3` EL = `7` 次免费 RPC，`USD 0`，默认 6 请求路径逐比特兼容历史工件）并将 19 键 `burnable_collateral_audit` 透传至顶层报告：Aleph 实时链式续采 Tick #4（块 `26,758,839` / Slot `15,999,985`，`d98ec804…`）实证 `0x3fe49eae…` 解锁倒计时推进至 `973,620 s`（`11d 6h 27m`）、4 座 Megapool 实时 skimming 净增 **`+0.003790 ETH`**（累计 `+0.019215 ETH`）、真实 `getTotalCollateral()` 为 **`1 wei`**（0 wei 守恒通过）且名义 `24.336320 ETH` 全部被 `2,808.000000 ETH` 节点队列锁定（`deposit_pool_surge_is_queue_locked = true`、`immediate_burnable_surge_detected = false`、`legacy_stale_address_phantom_detected = true`）；
+  （2）在 [reth_burnable_collateral_regime.py](../src/oasis_agent/fastpath/reth_burnable_collateral_regime.py) 与 [reth_live_deposit_regime.py](../src/oasis_agent/fastpath/reth_live_deposit_regime.py) 统一接入零默认可选 `--min-dual-leg-reth-wei`（0 wei Rust == Python 对齐）：Aleph 块 `26,758,839`（`0.1730 Gwei`，`10` 次免费 RPC，`1cbe2aab…`）全 72 单元通过双算并拦截 **`+0.539736 ETH`** 幻影盈利误判，同时对 Wave 58 块 `26,758,123`（`0.0690 Gwei`）执行离线 A/B 复算（`628a5327…`）将 `7 ETH` 粉尘分腿翻转为 `ekubo_direct_only`（`100%`）并将 `smallest_dual_2tx_wei` 由 **`7.00 ETH` 精准上移至 `24.00 ETH`**；
+  （3）在 [routers_radar.py](../src/oasis_agent/server/routers_radar.py) 与 [radar.js](../src/oasis_agent/server/static/radar.js) 同步完成第 28 与第 29 类 `burnable_collateral_audit` 后端共享校验器与纯 DOM（0 `innerHTML`）`RocketStorage`/队列锁/幻影徽章（`< 10^12 wei` 精确展示 `1 wei`），Aleph 31 产物 / `40` 键雷达（`93d10e60…`）实现 FastAPI **6/6** HTTP `200` 与四组篡改（`29th_audit_raw` / `29th_audit_resealed` / `28th_audit_resealed` / `31st_resealed`）全部 **6/6 fail-closed HTTP `503`**；同步将 [ci.yaml](../.github/workflows/ci.yaml) Python 门禁超时提至 `40m`（本次实耗 `25m33s` 稳健通关）。全程零密钥、零签名广播、零付费 RPC，四项非授权标志永久锁 `false`、直连三池静态 **5 bps** 门禁严格未变。
 
 - 2027 年 1 月 2 日，[Wave 59 · PR #26 主干合入、Rust+Python 最小分腿地板对齐（`7 ETH` 误差降 `222.8×` 至 `0.0106 bps` / `0.328 ms`）、3 请求 `RocketStorage` 动态执行层巡检（捕获 `1 wei` 立即可烧）与 31 产物 / 40 键雷达（连续 33 个 Wave 全绿）](verification/WAVE59_MIN_DUAL_LEG_FLOOR_31ARTIFACT_RADAR_AND_EL_ROCKET_STORAGE_20270102.md)。
   在 Wave 58 经 PR #26 正式合入 `origin/main`（`97229ae`）基础上落地四项提交（`70f5e51`、`418d726`、`961b1b9`、`a2dd756`，分支 `wave59/min-dual-leg-floor-radar-31st-burnable-and-el-watch-rocket-storage`，CI `53166001617` **4/4 全绿**，连续 **33 个 Wave 27–59 全绿**；本地全量 **11,706** 项 Python + 138 个子测试 / **286** 项合约 / **150** 项 Rust / 12 前端模块通过，Bandit **356,706** 行 / Slither 0 告警）：

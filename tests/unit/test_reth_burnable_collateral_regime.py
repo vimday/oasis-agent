@@ -102,7 +102,10 @@ from oasis_agent.fastpath.reth_burnable_collateral_regime import (
     verify_collateral_snapshot,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     OSAKA_WHALE_DRILL_SCHEMA,
+    RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
     STRATEGY_EKUBO_DIRECT_ONLY,
     STRATEGY_WSTETH_TWO_HOP_ONLY,
@@ -2286,3 +2289,573 @@ def test_tamper_matrix_48_cases_fail_closed(
     if isinstance(mutated, Mapping):
         with pytest.raises(ValueError, match="unverified or tampered"):
             render_burnable_collateral_regime_markdown(mutated)
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 60 min_dual_leg_reth_wei: compat, Rust==Python parity, 7 ETH flip,
+#    tiny sizes, CLI validation, and 14-case fail-closed tamper matrix
+# ---------------------------------------------------------------------------
+
+
+def _make_deterministic_perf_clock() -> Callable[[], int]:
+    ticks = [0]
+
+    def _clock() -> int:
+        ticks[0] += 1_000
+        return ticks[0]
+
+    return _clock
+
+
+def test_min_dual_leg_floor_zero_compat_parity_tiny_sizes_7eth_flip_and_cli(
+    rust_bridge: FastpathBridge,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Zero-default compat, 4-combo Rust==Python parity, tiny sizes, 7 ETH/0.069 Gwei flip, CLI."""
+    probe = _make_cl_probe(ekubo_liquidity=6_000 * WAD)
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    snap = _make_sealed_collateral_snapshot()
+    drill = _make_osaka_whale_drill()
+
+    # 1. Bit-exact backward compatibility at min_dual_leg_reth_wei == 0 (omitted from parameters).
+    rep_omitted = analyze_burnable_collateral_regime(
+        probe,
+        pools,
+        collateral_snapshot=snap,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+        perf_counter_ns=_make_deterministic_perf_clock(),
+    )
+    rep_zero = analyze_burnable_collateral_regime(
+        probe,
+        pools,
+        collateral_snapshot=snap,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+        perf_counter_ns=_make_deterministic_perf_clock(),
+    )
+    assert verify_burnable_collateral_regime_report(rep_omitted) is True
+    assert verify_burnable_collateral_regime_report(rep_zero) is True
+    assert "min_dual_leg_reth_wei" not in rep_omitted["parameters"]
+    assert "min_dual_leg_reth_wei" not in rep_zero["parameters"]
+    assert canonical_json(rep_omitted) == canonical_json(rep_zero)
+    assert rep_omitted["report_sha256"] == rep_zero["report_sha256"]
+    assert "Min Dual-Leg Floor" not in render_burnable_collateral_regime_markdown(rep_omitted)
+
+    # 2. All 4 (tick_gas in {0, 3305}) x (floor in {0, 0.1 rETH}) combos: 0-wei Rust == Python.
+    for tick_gas in (0, CALIBRATED_TICK_GAS):
+        for floor_wei in (0, RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI):
+            r_rust = analyze_burnable_collateral_regime(
+                probe,
+                pools,
+                collateral_snapshot=snap,
+                osaka_whale_drill=drill,
+                ekubo_per_crossed_tick_gas=tick_gas,
+                wsteth_per_crossed_tick_gas=tick_gas,
+                min_dual_leg_reth_wei=floor_wei,
+                bridge=rust_bridge,
+                verify_python_parity=True,
+                perf_counter_ns=_make_deterministic_perf_clock(),
+            )
+            r_py = analyze_burnable_collateral_regime(
+                probe,
+                pools,
+                collateral_snapshot=snap,
+                osaka_whale_drill=drill,
+                ekubo_per_crossed_tick_gas=tick_gas,
+                wsteth_per_crossed_tick_gas=tick_gas,
+                min_dual_leg_reth_wei=floor_wei,
+                bridge=None,
+                allow_python_fallback=True,
+                perf_counter_ns=_make_deterministic_perf_clock(),
+            )
+            _assert_no_floats(r_rust)
+            _assert_locked_flags(r_rust)
+            assert verify_burnable_collateral_regime_report(r_rust) is True
+            assert verify_burnable_collateral_regime_report(r_py) is True
+            assert r_rust["provenance"]["compute_backend"] == COMPUTE_BACKEND_RUST
+            assert r_py["provenance"]["compute_backend"] == COMPUTE_BACKEND_PYTHON_FALLBACK
+            assert (
+                r_rust["provenance"]["rust_result_sha256"]
+                == r_py["provenance"]["rust_result_sha256"]
+            )
+            assert r_rust["parameters"] == r_py["parameters"]
+            assert r_rust["megapool_inflow_frontier"] == r_py["megapool_inflow_frontier"]
+            assert r_rust["immediate_burnable_assessment"] == r_py["immediate_burnable_assessment"]
+            assert (
+                r_rust["phantom_deposit_pool_comparison"] == r_py["phantom_deposit_pool_comparison"]
+            )
+            assert r_rust["summary"] == r_py["summary"]
+            if floor_wei == 0:
+                assert "min_dual_leg_reth_wei" not in r_rust["parameters"]
+            else:
+                assert type(r_rust["parameters"]["min_dual_leg_reth_wei"]) is str
+                assert r_rust["parameters"]["min_dual_leg_reth_wei"] == str(floor_wei)
+                for row in r_rust["megapool_inflow_frontier"]:
+                    max_burn = int(row["max_burnable_reth_wei"], 10)
+                    for cell in row["frontier"]:
+                        dl = cell[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+                        if dl["feasible"] is True:
+                            assert max_burn >= 2 * floor_wei
+                            assert int(dl["ekubo_reth_burned_wei"], 10) >= floor_wei
+                            assert int(dl["wsteth_reth_burned_wei"], 10) >= floor_wei
+                md_text = render_burnable_collateral_regime_markdown(r_rust)
+                assert "Min Dual-Leg Floor" in md_text
+                assert "0.100000 rETH" in md_text
+                assert f"`{floor_wei}` wei" in md_text
+
+    # 3. Tiny sizes (< 0.2 rETH): 1 wei (0 burnable), 2 wei, 730 Gwei, 0.20 ETH.
+    tiny_ref_inflows = (
+        2,  # 1 wei max_burnable_reth
+        730 * GWEI,  # ~619e9 wei rETH
+        200_000_000_000_000_000,  # 0.20 ETH -> ~0.1696 rETH (< 0.2 rETH!)
+        24 * WAD,
+    )
+    rep_tiny_rust = analyze_burnable_collateral_regime(
+        probe,
+        pools,
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        reth_contract_eth_balance_wei=1,
+        deposit_pool_balance_wei=BLOCK_26758015_DP_BALANCE_WEI,
+        deposit_pool_excess_balance_wei=0,
+        reth_total_collateral_wei=1,
+        reference_megapool_inflows_eth_wei=tiny_ref_inflows,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+    )
+    rep_tiny_py = analyze_burnable_collateral_regime(
+        probe,
+        pools,
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        reth_contract_eth_balance_wei=1,
+        deposit_pool_balance_wei=BLOCK_26758015_DP_BALANCE_WEI,
+        deposit_pool_excess_balance_wei=0,
+        reth_total_collateral_wei=1,
+        reference_megapool_inflows_eth_wei=tiny_ref_inflows,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        bridge=None,
+        allow_python_fallback=True,
+    )
+    assert verify_burnable_collateral_regime_report(rep_tiny_rust) is True
+    assert verify_burnable_collateral_regime_report(rep_tiny_py) is True
+    assert rep_tiny_rust["megapool_inflow_frontier"] == rep_tiny_py["megapool_inflow_frontier"]
+    tiny_checked = 0
+    for row in rep_tiny_rust["megapool_inflow_frontier"]:
+        max_burn = int(row["max_burnable_reth_wei"], 10)
+        if max_burn < 2 * RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI:
+            tiny_checked += 1
+            assert row["dual_vs_single_crossover_base_fee_wei"] is None
+            for cell in row["frontier"]:
+                dl = cell[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+                assert dl["feasible"] is False
+                assert dl["profitable"] is False
+                assert dl["reth_burned_wei"] == "0"
+                assert dl["ekubo_reth_burned_wei"] == "0"
+                assert dl["wsteth_reth_burned_wei"] == "0"
+    assert tiny_checked == 4
+
+    # 4. Wave 58/59 7 ETH direct Megapool inflow at 0.069 Gwei dust-leg flip -> ekubo_direct_only!
+    probe_7 = _make_cl_probe(
+        ekubo_liquidity=60_000 * WAD,
+        ekubo_tick=-145_500,
+        base_fee_wei=69_000_000,
+    )
+    pools_7 = _make_wsteth_pools_snapshot(
+        multi_v4=False,
+        v4_tick=720,
+        v4_sqrt_price_x96=str(sqrt_price_at_tick(720)),
+        v4_liq=120 * WAD,
+    )
+    inflows_7 = (1 * WAD, 5 * WAD, 7 * WAD, 10 * WAD, 24 * WAD, 48 * WAD, 72 * WAD)
+    rep_7_no_floor = analyze_burnable_collateral_regime(
+        probe_7,
+        pools_7,
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        reth_contract_eth_balance_wei=7 * WAD,
+        deposit_pool_balance_wei=BLOCK_26758015_DP_BALANCE_WEI,
+        deposit_pool_excess_balance_wei=0,
+        reth_total_collateral_wei=7 * WAD,
+        deposit_pool_node_balance_wei=BLOCK_26758015_DP_NODE_BALANCE_WEI,
+        legacy_deposit_pool_excess_balance_wei=BLOCK_26758015_LEGACY_EXCESS_WEI,
+        reference_megapool_inflows_eth_wei=inflows_7,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=0,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+    )
+    rep_7_floor = analyze_burnable_collateral_regime(
+        probe_7,
+        pools_7,
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        reth_contract_eth_balance_wei=7 * WAD,
+        deposit_pool_balance_wei=BLOCK_26758015_DP_BALANCE_WEI,
+        deposit_pool_excess_balance_wei=0,
+        reth_total_collateral_wei=7 * WAD,
+        deposit_pool_node_balance_wei=BLOCK_26758015_DP_NODE_BALANCE_WEI,
+        legacy_deposit_pool_excess_balance_wei=BLOCK_26758015_LEGACY_EXCESS_WEI,
+        reference_megapool_inflows_eth_wei=inflows_7,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+    )
+    assert verify_burnable_collateral_regime_report(rep_7_no_floor) is True
+    assert verify_burnable_collateral_regime_report(rep_7_floor) is True
+
+    assess_no = rep_7_no_floor["immediate_burnable_assessment"]
+    assess_fl = rep_7_floor["immediate_burnable_assessment"]
+    assert assess_no["live_winner"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert assess_no["immediate_actionability"] == ACTIONABILITY_PROFITABLE_DUAL_DEEP_2TX
+    assert assess_no["dual_vs_single_crossover_base_fee_wei"] is not None
+    assert int(assess_no["dual_vs_single_crossover_base_fee_wei"], 10) > 69_000_000
+    assert assess_no["smallest_dual_2tx_winning_megapool_inflow_wei"] == str(1 * WAD)
+
+    row_7_no = next(
+        r for r in rep_7_no_floor["megapool_inflow_frontier"] if r["size_eth_wei"] == str(7 * WAD)
+    )
+    live_cell_7_no = next(c for c in row_7_no["frontier"] if c["is_live_base_fee"] is True)
+    assert (
+        int(live_cell_7_no[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]["wsteth_reth_burned_wei"], 10)
+        < RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    )
+
+    assert assess_fl["live_winner"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert assess_fl["immediate_actionability"] == ACTIONABILITY_PROFITABLE_SINGLE_TX_EKUBO
+    assert assess_fl["dual_vs_single_crossover_base_fee_wei"] is None
+    assert assess_fl["smallest_dual_2tx_winning_megapool_inflow_wei"] == str(24 * WAD)
+    row_10_no = next(
+        r for r in rep_7_no_floor["megapool_inflow_frontier"] if r["size_eth_wei"] == str(10 * WAD)
+    )
+    row_10_fl = next(
+        r for r in rep_7_floor["megapool_inflow_frontier"] if r["size_eth_wei"] == str(10 * WAD)
+    )
+    assert row_10_no["dual_vs_single_crossover_base_fee_wei"] is not None
+    assert row_10_fl["dual_vs_single_crossover_base_fee_wei"] is not None
+    assert int(row_10_fl["dual_vs_single_crossover_base_fee_wei"], 10) < int(
+        row_10_no["dual_vs_single_crossover_base_fee_wei"], 10
+    )
+
+    # 5. Fail-closed analyzer input validation for min_dual_leg_reth_wei.
+    for bad_val, exc_cls in (
+        (-1, ValueError),
+        (MAX_MIN_DUAL_LEG_RETH_WEI + 1, ValueError),
+        (True, TypeError),
+        (False, TypeError),
+        (1.5, TypeError),
+        ("100", TypeError),
+    ):
+        with pytest.raises(exc_cls, match="min_dual_leg_reth_wei"):
+            analyze_burnable_collateral_regime(
+                probe_7,
+                pools_7,
+                resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+                reth_contract_eth_balance_wei=7 * WAD,
+                deposit_pool_balance_wei=BLOCK_26758015_DP_BALANCE_WEI,
+                deposit_pool_excess_balance_wei=0,
+                reth_total_collateral_wei=7 * WAD,
+                min_dual_leg_reth_wei=bad_val,  # type: ignore[arg-type]
+                bridge=rust_bridge,
+            )
+
+    # 6. CLI --min-dual-leg-reth-wei parsing, forwarding, and pre-I/O refusal.
+    p_probe = tmp_path.joinpath("probe7.json")
+    p_pools = tmp_path.joinpath("pools7.json")
+    p_probe.write_bytes(canonical_json(probe_7))
+    p_pools.write_bytes(canonical_json(pools_7))
+
+    out_floor_json = tmp_path.joinpath("coll_floor.json")
+    out_floor_md = tmp_path.joinpath("coll_floor.md")
+    rc_fl = coll_cli.main(
+        [
+            "--cl-probe-json",
+            str(p_probe),
+            "--wsteth-pools-json",
+            str(p_pools),
+            "--resolved-deposit-pool-address",
+            SATURN1_RESOLVED_DP,
+            "--deposit-pool-balance-wei",
+            str(BLOCK_26758015_DP_BALANCE_WEI),
+            "--deposit-pool-excess-balance-wei",
+            "0",
+            "--reth-contract-eth-balance-wei",
+            str(7 * WAD),
+            "--reth-total-collateral-wei",
+            str(7 * WAD),
+            "--reference-megapool-inflows-eth",
+            "1,5,7,10,24,48,72",
+            "--ekubo-per-crossed-tick-gas",
+            str(CALIBRATED_TICK_GAS),
+            "--wsteth-per-crossed-tick-gas",
+            str(CALIBRATED_TICK_GAS),
+            "--min-dual-leg-reth-wei",
+            str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI),
+            "--verify-python-parity",
+            "--output-json",
+            str(out_floor_json),
+            "--output-md",
+            str(out_floor_md),
+        ],
+        bridge=rust_bridge,
+    )
+    assert rc_fl == 0
+    _ = capsys.readouterr()
+    loaded_fl = strict_json_loads(out_floor_json.read_bytes())
+    assert verify_burnable_collateral_regime_report(loaded_fl) is True
+    assert loaded_fl["parameters"]["min_dual_leg_reth_wei"] == str(
+        RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    )
+    assert loaded_fl["immediate_burnable_assessment"]["live_winner"] == STRATEGY_EKUBO_DIRECT_ONLY
+    md_disk = out_floor_md.read_text(encoding="utf-8")
+    assert "Min Dual-Leg Floor" in md_disk
+    assert "0.100000 rETH" in md_disk
+
+    out_zero_json = tmp_path.joinpath("coll_zero.json")
+    rc_z = coll_cli.main(
+        [
+            "--cl-probe-json",
+            str(p_probe),
+            "--wsteth-pools-json",
+            str(p_pools),
+            "--resolved-deposit-pool-address",
+            SATURN1_RESOLVED_DP,
+            "--deposit-pool-balance-wei",
+            str(BLOCK_26758015_DP_BALANCE_WEI),
+            "--deposit-pool-excess-balance-wei",
+            "0",
+            "--reth-contract-eth-balance-wei",
+            str(7 * WAD),
+            "--reth-total-collateral-wei",
+            str(7 * WAD),
+            "--min-dual-leg-reth-wei",
+            "0",
+            "--output-json",
+            str(out_zero_json),
+        ],
+        bridge=rust_bridge,
+    )
+    assert rc_z == 0
+    loaded_z = strict_json_loads(out_zero_json.read_bytes())
+    assert verify_burnable_collateral_regime_report(loaded_z) is True
+    assert "min_dual_leg_reth_wei" not in loaded_z["parameters"]
+
+    # Invalid CLI --min-dual-leg-reth-wei refused pre-I/O with argparse exit code 2.
+    for bad_arg in ("-1", "1.5", "1e17", "+10", "abc", str(MAX_MIN_DUAL_LEG_RETH_WEI + 1)):
+        with pytest.raises(SystemExit) as exc_info:
+            coll_cli.main(
+                [
+                    "--cl-probe-json",
+                    str(tmp_path.joinpath("does_not_exist_probe.json")),
+                    "--wsteth-pools-json",
+                    str(tmp_path.joinpath("does_not_exist_pools.json")),
+                    "--resolved-deposit-pool-address",
+                    SATURN1_RESOLVED_DP,
+                    "--deposit-pool-balance-wei",
+                    "1",
+                    "--deposit-pool-excess-balance-wei",
+                    "0",
+                    "--reth-contract-eth-balance-wei",
+                    "1",
+                    "--reth-total-collateral-wei",
+                    "1",
+                    "--min-dual-leg-reth-wei",
+                    bad_arg,
+                    "--output-json",
+                    str(tmp_path.joinpath("never_written.json")),
+                ],
+                bridge=rust_bridge,
+            )
+        assert exc_info.value.code == 2
+        _ = capsys.readouterr()
+
+    # Pre-I/O refusal inside execute_cli on a hand-crafted Namespace (0 files read).
+    parsed = coll_cli.build_arg_parser().parse_args(
+        [
+            "--cl-probe-json",
+            str(tmp_path.joinpath("missing_probe.json")),
+            "--wsteth-pools-json",
+            str(tmp_path.joinpath("missing_pools.json")),
+            "--resolved-deposit-pool-address",
+            SATURN1_RESOLVED_DP,
+            "--deposit-pool-balance-wei",
+            "1",
+            "--deposit-pool-excess-balance-wei",
+            "0",
+            "--reth-contract-eth-balance-wei",
+            "1",
+            "--reth-total-collateral-wei",
+            "1",
+            "--output-json",
+            str(tmp_path.joinpath("never_written2.json")),
+        ]
+    )
+    for bad_ns_val in (True, -1, MAX_MIN_DUAL_LEG_RETH_WEI + 1):
+        parsed.min_dual_leg_reth_wei = bad_ns_val
+        with pytest.raises(ValueError, match="--min-dual-leg-reth-wei"):
+            coll_cli.execute_cli(parsed, bridge=rust_bridge)
+
+
+def _build_floor_tamper_baseline(rust_bridge: FastpathBridge) -> dict[str, Any]:
+    probe = _make_cl_probe(ekubo_liquidity=6_000 * WAD)
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    snap = _make_sealed_collateral_snapshot()
+    drill = _make_osaka_whale_drill()
+    rep = analyze_burnable_collateral_regime(
+        probe,
+        pools,
+        collateral_snapshot=snap,  # immediate size = 1_967_397_087_627 wei (< 0.2 rETH)!
+        reference_megapool_inflows_eth_wei=(1 * WAD, 24 * WAD, 72 * WAD),
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+    )
+    assert verify_burnable_collateral_regime_report(rep) is True
+    return rep
+
+
+def _floor_tamper_cases() -> list[tuple[str, Callable[[dict[str, Any]], object], bool]]:
+    """Return 14 distinct fail-closed tamper cases for min_dual_leg_reth_wei."""
+
+    def _set_param(d: dict[str, Any], val: Any) -> dict[str, Any]:
+        d["parameters"]["min_dual_leg_reth_wei"] = val
+        return d
+
+    def _tamper_leg_below_floor(d: dict[str, Any], *, target_leg: str) -> dict[str, Any]:
+        floor = int(d["parameters"]["min_dual_leg_reth_wei"], 10)
+        whale_row = d["megapool_inflow_frontier"][-1]
+        non_live_cell = next(c for c in whale_row["frontier"] if c["is_live_base_fee"] is False)
+        dl = non_live_cell[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+        assert dl["feasible"] is True
+        total = int(dl["reth_burned_wei"], 10)
+        assert total > floor
+        if target_leg == "ekubo":
+            ek = floor - 1
+            ws = total - ek
+        else:
+            ws = floor - 1
+            ek = total - ws
+        ek_bps = (ek * 10_000) // total
+        ws_bps = 10_000 - ek_bps
+        dl["ekubo_reth_burned_wei"] = str(ek)
+        dl["wsteth_reth_burned_wei"] = str(ws)
+        dl["ekubo_share_bps"] = ek_bps
+        dl["wsteth_share_bps"] = ws_bps
+        return d
+
+    def _forge_dual_feasible_on_tiny_row(d: dict[str, Any]) -> dict[str, Any]:
+        tiny_row = d["megapool_inflow_frontier"][0]
+        max_burn = int(tiny_row["max_burnable_reth_wei"], 10)
+        floor = int(d["parameters"]["min_dual_leg_reth_wei"], 10)
+        assert 2 <= max_burn < 2 * floor
+        non_live_cell = next(c for c in tiny_row["frontier"] if c["is_live_base_fee"] is False)
+        dl = non_live_cell[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+        ek = max_burn // 2
+        ws = max_burn - ek
+        ek_bps = (ek * 10_000) // max_burn
+        ws_bps = 10_000 - ek_bps
+        dl["feasible"] = True
+        dl["profitable"] = False
+        dl["reth_burned_wei"] = str(max_burn)
+        dl["ekubo_reth_burned_wei"] = str(ek)
+        dl["wsteth_reth_burned_wei"] = str(ws)
+        dl["ekubo_share_bps"] = ek_bps
+        dl["wsteth_share_bps"] = ws_bps
+        return d
+
+    def _raise_floor_above_existing_leg(d: dict[str, Any]) -> dict[str, Any]:
+        whale_row = d["megapool_inflow_frontier"][-1]
+        dl = whale_row["frontier"][0][STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+        assert dl["feasible"] is True
+        smaller_leg = min(
+            int(dl["ekubo_reth_burned_wei"], 10), int(dl["wsteth_reth_burned_wei"], 10)
+        )
+        d["parameters"]["min_dual_leg_reth_wei"] = str(smaller_leg + 1)
+        return d
+
+    return [
+        ("01_min_dual_leg_zero_str", lambda d: _set_param(d, "0"), True),
+        ("02_min_dual_leg_negative_str", lambda d: _set_param(d, "-1"), True),
+        (
+            "03_min_dual_leg_leading_zero_str",
+            lambda d: _set_param(d, "0" + str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI)),
+            True,
+        ),
+        (
+            "04_min_dual_leg_exceeds_max",
+            lambda d: _set_param(d, str(MAX_MIN_DUAL_LEG_RETH_WEI + 1)),
+            True,
+        ),
+        (
+            "05_min_dual_leg_raw_int_type",
+            lambda d: _set_param(d, RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI),
+            True,
+        ),
+        ("06_min_dual_leg_bool_true", lambda d: _set_param(d, True), True),
+        ("07_min_dual_leg_bool_false", lambda d: _set_param(d, False), True),
+        ("08_min_dual_leg_float", lambda d: _set_param(d, 0.1), False),
+        ("09_min_dual_leg_none", lambda d: _set_param(d, None), True),
+        ("10_min_dual_leg_sci_notation_str", lambda d: _set_param(d, "1e17"), True),
+        (
+            "11_dual_leg_ekubo_below_floor",
+            lambda d: _tamper_leg_below_floor(d, target_leg="ekubo"),
+            True,
+        ),
+        (
+            "12_dual_leg_wsteth_below_floor",
+            lambda d: _tamper_leg_below_floor(d, target_leg="wsteth"),
+            True,
+        ),
+        (
+            "13_dual_leg_feasible_when_max_burnable_lt_2x_floor",
+            _forge_dual_feasible_on_tiny_row,
+            True,
+        ),
+        ("14_min_dual_leg_raised_above_existing_leg", _raise_floor_above_existing_leg, True),
+    ]
+
+
+@pytest.fixture(scope="module")
+def floor_tamper_baseline(rust_bridge: FastpathBridge) -> dict[str, Any]:
+    return _build_floor_tamper_baseline(rust_bridge)
+
+
+@pytest.mark.parametrize(("case_name", "mutator", "reseal_after"), _floor_tamper_cases())
+def test_min_dual_leg_floor_tamper_matrix_14_cases_fail_closed(
+    floor_tamper_baseline: dict[str, Any],
+    case_name: str,
+    mutator: Callable[[dict[str, Any]], object],
+    reseal_after: bool,
+) -> None:
+    mutated = mutator(copy.deepcopy(floor_tamper_baseline))
+    if reseal_after:
+        assert isinstance(mutated, dict)
+        mutated = _reseal(mutated)
+    assert verify_burnable_collateral_regime_report(mutated) is False, (
+        f"{case_name} unexpectedly verified"
+    )
+    if isinstance(mutated, Mapping):
+        with pytest.raises(ValueError, match="unverified or tampered"):
+            render_burnable_collateral_regime_markdown(mutated)
+    # Prove leg-floor cases 11-13 are isolated specifically by the min_dual_leg_reth_wei check.
+    if case_name.startswith(("11_", "12_", "13_")):
+        assert isinstance(mutated, dict)
+        without_floor = copy.deepcopy(mutated)
+        without_floor["parameters"].pop("min_dual_leg_reth_wei")
+        assert verify_burnable_collateral_regime_report(_reseal(without_floor)) is True

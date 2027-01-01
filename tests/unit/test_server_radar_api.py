@@ -170,10 +170,18 @@ from oasis_agent.fastpath.reth_split_backtest import (
 )
 from oasis_agent.fastpath.reth_whale_exit_split import analyze_whale_exit_splits
 from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.server import routers_radar
 from oasis_agent.server.app import create_app
 from oasis_agent.server.config import load_server_config
 from oasis_agent.server.console_contract import CONSOLE_VIEWS
-from oasis_agent.server.routers_radar import _RADAR_JSON_LIMIT
+from oasis_agent.server.routers_radar import (
+    _RADAR_JSON_LIMIT,
+    _SATURN_JOINT_WATCH_SECTION_KEYS,
+    _SATURN_JOINT_WATCH_SECTION_KEYS_WITH_AUDIT,
+    _build_reth_saturn_el_balance_watch,
+    _build_reth_saturn_joint_watch,
+    _validate_burnable_collateral_audit_dict,
+)
 from scripts import run_opportunity_radar as radar_cli
 from scripts.probe_reth_beacon_unlock_countdown import probe_beacon_unlock_countdown
 from scripts.probe_reth_wsteth_pools_snapshot import probe_wsteth_pools_snapshot
@@ -14233,3 +14241,352 @@ def test_wave59_28th_saturn_el_balance_watch_rocket_storage_audit_e2e_and_tamper
             resp = client.get(route)
             assert resp.status_code == 503, route
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+_W60_RESOLVED_DP = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+_W60_LEGACY_DP = BURNABLE_COLLATERAL_LEGACY_DP
+_W60_QUEUE_LOCKED_DP_BAL = 24_336_320_333_442_741_935
+_W60_SURGE_THRESH = 5 * _W56_EL_ETH
+
+
+def _valid_reth_saturn_el_balance_watch_with_audit(
+    *,
+    scenario: str = "queue_locked_1wei",
+) -> dict[str, Any]:
+    """Build a verified 28th Saturn EL watch radar section carrying burnable_collateral_audit."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        exit_report, _, watcher_t1 = _build_w56_el_baseline_and_cl(
+            tmp_dir, tag=f"w60_el_audit_{scenario}"
+        )
+        if scenario == "queue_locked_1wei":
+            dp_bal = _W60_QUEUE_LOCKED_DP_BAL
+            dp_excess = 0
+            reth_eth = 1
+            dp_node: int | None = 2_808 * _W56_EL_ETH
+            legacy_excess: int | None = dp_bal
+        elif scenario == "sub_micro_eth_730gwei":
+            dp_bal = _W60_QUEUE_LOCKED_DP_BAL
+            dp_excess = 0
+            reth_eth = 730_182_629_195
+            dp_node = None
+            legacy_excess = None
+        elif scenario == "real_burnable_surge":
+            dp_bal = 12 * _W56_EL_ETH
+            dp_excess = 10 * _W56_EL_ETH
+            reth_eth = 2 * _W56_EL_ETH
+            dp_node = 2 * _W56_EL_ETH
+            legacy_excess = 10 * _W56_EL_ETH
+        else:
+            raise ValueError(f"unknown scenario: {scenario!r}")
+
+        snap = _make_w56_el_snapshot(
+            exit_report,
+            block_offset=120,
+            ts_offset=1_440,
+            deposit_pool_balance_wei=dp_bal,
+            reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD + 2 * 10**12,
+            include_parent_hash=False,
+        )
+        snap["deposit_pool_excess_wei"] = str(dp_excess)
+        audit = build_burnable_collateral_audit(
+            resolved_deposit_pool_address=_W60_RESOLVED_DP,
+            deposit_pool_balance_wei=dp_bal,
+            deposit_pool_excess_balance_wei=dp_excess,
+            reth_contract_eth_balance_wei=reth_eth,
+            reth_total_collateral_wei=reth_eth + dp_excess,
+            deposit_pool_surge_detected=True,
+            deposit_pool_surge_threshold_wei=_W60_SURGE_THRESH,
+            deposit_pool_node_balance_wei=dp_node,
+            legacy_deposit_pool_excess_balance_wei=legacy_excess,
+        )
+        enriched = build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap,
+            optional_unlock_watcher=watcher_t1,
+            burnable_collateral_audit=audit,
+        )
+        assert verify_saturn_el_balance_watch_report(enriched) is True
+        el_path = tmp_dir / f"saturn_el_watch_w60_{scenario}.json"
+        el_path.write_bytes(canonical_json(enriched))
+        return radar_cli._ingest_reth_saturn_el_balance_watch(el_path)
+
+
+def test_wave60_validate_burnable_collateral_audit_dict_valid_cases() -> None:
+    """Defense-in-depth audit validator accepts queue-locked 1 wei, sub-micro, surge, legacy."""
+    # 1. Queue-locked 1 wei case (Saturn-1 mainnet block 26,758,015 profile).
+    audit_1wei = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=_W60_RESOLVED_DP,
+        deposit_pool_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+        deposit_pool_excess_balance_wei=0,
+        reth_contract_eth_balance_wei=1,
+        reth_total_collateral_wei=1,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=_W60_SURGE_THRESH,
+        deposit_pool_node_balance_wei=2_808 * _W56_EL_ETH,
+        legacy_deposit_pool_excess_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+    )
+    assert audit_1wei["deposit_pool_surge_is_queue_locked"] is True
+    assert audit_1wei["immediate_burnable_surge_detected"] is False
+    assert audit_1wei["legacy_stale_address_phantom_detected"] is True
+    _validate_burnable_collateral_audit_dict(
+        audit_1wei,
+        expected_dp_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+        expected_surge_detected=True,
+        expected_surge_threshold_wei=_W60_SURGE_THRESH,
+        expected_resolved_dp_address=_W60_RESOLVED_DP,
+        label="reth_saturn_el_balance_watch",
+    )
+    _validate_burnable_collateral_audit_dict(
+        audit_1wei,
+        expected_dp_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+        expected_surge_detected=True,
+        expected_surge_threshold_wei=_W60_SURGE_THRESH,
+        expected_resolved_dp_address=None,
+        label="reth_saturn_joint_watch",
+    )
+
+    # 2. Real burnable surge case (immediately burnable >= surge threshold).
+    audit_real_surge = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=_W60_RESOLVED_DP,
+        deposit_pool_balance_wei=12 * _W56_EL_ETH,
+        deposit_pool_excess_balance_wei=10 * _W56_EL_ETH,
+        reth_contract_eth_balance_wei=2 * _W56_EL_ETH,
+        reth_total_collateral_wei=12 * _W56_EL_ETH,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=_W60_SURGE_THRESH,
+        deposit_pool_node_balance_wei=2 * _W56_EL_ETH,
+        legacy_deposit_pool_excess_balance_wei=10 * _W56_EL_ETH,
+    )
+    assert audit_real_surge["deposit_pool_surge_is_queue_locked"] is False
+    assert audit_real_surge["immediate_burnable_surge_detected"] is True
+    assert audit_real_surge["legacy_stale_address_phantom_detected"] is False
+    _validate_burnable_collateral_audit_dict(
+        audit_real_surge,
+        expected_dp_balance_wei=12 * _W56_EL_ETH,
+        expected_surge_detected=True,
+        expected_surge_threshold_wei=_W60_SURGE_THRESH,
+        expected_resolved_dp_address=_W60_RESOLVED_DP,
+        label="reth_saturn_el_balance_watch",
+    )
+
+    # 3. Non-upgraded legacy DepositPool with null optional fields.
+    audit_legacy = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=_W60_LEGACY_DP,
+        deposit_pool_balance_wei=3 * _W56_EL_ETH,
+        deposit_pool_excess_balance_wei=1 * _W56_EL_ETH,
+        reth_contract_eth_balance_wei=730_182_629_195,
+        reth_total_collateral_wei=1 * _W56_EL_ETH + 730_182_629_195,
+        deposit_pool_surge_detected=False,
+        deposit_pool_surge_threshold_wei=_W60_SURGE_THRESH,
+        deposit_pool_node_balance_wei=None,
+        legacy_deposit_pool_excess_balance_wei=None,
+    )
+    assert audit_legacy["deposit_pool_upgraded_from_legacy"] is False
+    assert audit_legacy["deposit_pool_surge_is_queue_locked"] is False
+    assert audit_legacy["immediate_burnable_surge_detected"] is False
+    _validate_burnable_collateral_audit_dict(
+        audit_legacy,
+        expected_dp_balance_wei=3 * _W56_EL_ETH,
+        expected_surge_detected=False,
+        expected_surge_threshold_wei=_W60_SURGE_THRESH,
+        expected_resolved_dp_address=_W60_LEGACY_DP,
+        label="reth_saturn_joint_watch",
+    )
+
+
+def _base_w60_queue_locked_audit() -> dict[str, Any]:
+    return build_burnable_collateral_audit(
+        resolved_deposit_pool_address=_W60_RESOLVED_DP,
+        deposit_pool_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+        deposit_pool_excess_balance_wei=0,
+        reth_contract_eth_balance_wei=1,
+        reth_total_collateral_wei=1,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=_W60_SURGE_THRESH,
+        deposit_pool_node_balance_wei=2_808 * _W56_EL_ETH,
+        legacy_deposit_pool_excess_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+    )
+
+
+_W60_AUDIT_TAMPER_CASES: dict[str, tuple[Callable[[dict[str, Any]], None], str | None]] = {
+    "conservation_break_total_collateral": (
+        lambda a: a.update({"reth_total_collateral_wei": "2", "immediately_burnable_eth_wei": "2"}),
+        _W60_RESOLVED_DP,
+    ),
+    "conservation_break_immediately_burnable": (
+        lambda a: a.update({"immediately_burnable_eth_wei": "2"}),
+        _W60_RESOLVED_DP,
+    ),
+    "conservation_break_queue_locked": (
+        lambda a: a.update({"queue_locked_deposit_pool_wei": str(_W60_QUEUE_LOCKED_DP_BAL - 1)}),
+        _W60_RESOLVED_DP,
+    ),
+    "conservation_verified_false": (
+        lambda a: a.update({"conservation_verified": False}),
+        _W60_RESOLVED_DP,
+    ),
+    "excess_exceeds_dp_balance": (
+        lambda a: a.update(
+            {
+                "deposit_pool_excess_balance_wei": str(_W60_QUEUE_LOCKED_DP_BAL + 1),
+                "queue_locked_deposit_pool_wei": "0",
+            }
+        ),
+        _W60_RESOLVED_DP,
+    ),
+    "dp_balance_disagrees_with_expected": (
+        lambda a: a.update(
+            {
+                "deposit_pool_balance_wei": str(_W60_QUEUE_LOCKED_DP_BAL - 1),
+                "queue_locked_deposit_pool_wei": str(_W60_QUEUE_LOCKED_DP_BAL - 1),
+            }
+        ),
+        _W60_RESOLVED_DP,
+    ),
+    "queue_lock_bool_flip": (
+        lambda a: a.update({"deposit_pool_surge_is_queue_locked": False}),
+        _W60_RESOLVED_DP,
+    ),
+    "immediate_burnable_surge_flag_flip": (
+        lambda a: a.update({"immediate_burnable_surge_detected": True}),
+        _W60_RESOLVED_DP,
+    ),
+    "resolved_address_mismatch_provenance": (
+        lambda _a: None,
+        "0x1111111111111111111111111111111111111111",
+    ),
+    "resolved_address_zero": (
+        lambda a: a.update({"resolved_deposit_pool_address": BURNABLE_COLLATERAL_ZERO_ADDRESS}),
+        None,
+    ),
+    "resolved_address_non_canonical_uppercase": (
+        lambda a: a.update({"resolved_deposit_pool_address": _W60_RESOLVED_DP.upper()}),
+        None,
+    ),
+    "rocket_storage_address_mismatch": (
+        lambda a: a.update(
+            {"rocket_storage_address": "0x2222222222222222222222222222222222222222"}
+        ),
+        _W60_RESOLVED_DP,
+    ),
+    "rocket_deposit_pool_key_mismatch": (
+        lambda a: a.update({"rocket_deposit_pool_key_bytes32": "0x" + "1" * 64}),
+        _W60_RESOLVED_DP,
+    ),
+    "upgraded_from_legacy_bool_flip": (
+        lambda a: a.update({"deposit_pool_upgraded_from_legacy": False}),
+        _W60_RESOLVED_DP,
+    ),
+    "legacy_phantom_math_break": (
+        lambda a: a.update({"legacy_excess_phantom_wei": str(_W60_QUEUE_LOCKED_DP_BAL - 1)}),
+        _W60_RESOLVED_DP,
+    ),
+    "legacy_stale_phantom_flag_flip": (
+        lambda a: a.update({"legacy_stale_address_phantom_detected": False}),
+        _W60_RESOLVED_DP,
+    ),
+    "legacy_phantom_null_when_excess_present": (
+        lambda a: a.update({"legacy_excess_phantom_wei": None}),
+        _W60_RESOLVED_DP,
+    ),
+    "float_value_injected": (
+        lambda a: a.update({"deposit_pool_balance_wei": 1.5}),
+        _W60_RESOLVED_DP,
+    ),
+    "extra_key_injected": (
+        lambda a: a.update({"unexpected_key": "1"}),
+        _W60_RESOLVED_DP,
+    ),
+    "missing_key": (
+        lambda a: a.pop("conservation_verified", None),
+        _W60_RESOLVED_DP,
+    ),
+    "leading_zero_uint_str": (
+        lambda a: a.update({"reth_contract_eth_balance_wei": "01"}),
+        _W60_RESOLVED_DP,
+    ),
+    "uint256_overflow": (
+        lambda a: a.update({"deposit_pool_node_balance_wei": str(1 << 256)}),
+        _W60_RESOLVED_DP,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_W60_AUDIT_TAMPER_CASES))
+def test_wave60_validate_burnable_collateral_audit_dict_tamper_rejections(case: str) -> None:
+    """Every tamper vector on the 19-key burnable_collateral_audit fails closed with ValueError."""
+    mutate_fn, expected_resolved = _W60_AUDIT_TAMPER_CASES[case]
+    audit = _base_w60_queue_locked_audit()
+    mutate_fn(audit)
+    with pytest.raises(ValueError):
+        _validate_burnable_collateral_audit_dict(
+            audit,
+            expected_dp_balance_wei=_W60_QUEUE_LOCKED_DP_BAL,
+            expected_surge_detected=True,
+            expected_surge_threshold_wei=_W60_SURGE_THRESH,
+            expected_resolved_dp_address=expected_resolved,
+            label="reth_saturn_joint_watch",
+        )
+
+
+def test_wave60_build_reth_saturn_joint_watch_accepts_and_validates_audit_defense_in_depth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """29th joint watch builder accepts exact 25-key audit schema & enforces defense-in-depth."""
+    assert (
+        _SATURN_JOINT_WATCH_SECTION_KEYS | frozenset({"burnable_collateral_audit"})
+    ) == _SATURN_JOINT_WATCH_SECTION_KEYS_WITH_AUDIT
+
+    # Unavailable sections must reject a smuggled non-null burnable_collateral_audit.
+    empty_el = {
+        **routers_radar._empty_reth_saturn_el_balance_watch(),
+        "burnable_collateral_audit": _base_w60_queue_locked_audit(),
+    }
+    with pytest.raises(ValueError, match="conflicting reth_saturn_el_balance_watch"):
+        _build_reth_saturn_el_balance_watch(empty_el)
+
+    empty_jw = {
+        **routers_radar._empty_reth_saturn_joint_watch(),
+        "burnable_collateral_audit": _base_w60_queue_locked_audit(),
+    }
+    with pytest.raises(ValueError, match="conflicting reth_saturn_joint_watch"):
+        _build_reth_saturn_joint_watch(empty_jw)
+
+    # Simulate Track 1 enriched 29th joint watch (dp_bal = 6 ETH, surge_thresh = 5 ETH, surge=True).
+    base_jw = _valid_reth_saturn_joint_watch(variant="live_dp_surge_t2")
+    jw_dp_bal = int(str(base_jw["el_snapshot"]["deposit_pool_balance_wei"]), 10)
+    jw_surge_thresh = int(str(base_jw["parameters"]["el_deposit_pool_surge_threshold_wei"]), 10)
+    valid_audit = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=_W60_RESOLVED_DP,
+        deposit_pool_balance_wei=jw_dp_bal,
+        deposit_pool_excess_balance_wei=0,
+        reth_contract_eth_balance_wei=1,
+        reth_total_collateral_wei=1,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=jw_surge_thresh,
+        deposit_pool_node_balance_wei=2_808 * _W56_EL_ETH,
+        legacy_deposit_pool_excess_balance_wei=jw_dp_bal,
+    )
+    enriched_jw = {**copy.deepcopy(base_jw), "burnable_collateral_audit": valid_audit}
+
+    # Simulate Track 1 verify_saturn_joint_watch_report accepting the enriched schema.
+    monkeypatch.setattr(routers_radar, "verify_saturn_joint_watch_report", lambda _doc: True)
+
+    built = _build_reth_saturn_joint_watch(enriched_jw)
+    assert built["available"] is True
+    assert built["burnable_collateral_audit"] == valid_audit
+    assert built["burnable_collateral_audit"]["deposit_pool_surge_is_queue_locked"] is True
+
+    # Defense-in-depth rejects tampered audit even when verify_saturn_joint_watch_report passes.
+    for tamper_fn in (
+        lambda a: a.update({"reth_total_collateral_wei": "999"}),
+        lambda a: a.update({"deposit_pool_surge_is_queue_locked": False}),
+        lambda a: a.update({"immediate_burnable_surge_detected": True}),
+        lambda a: a.update({"legacy_excess_phantom_wei": "0"}),
+        lambda a: a.update({"deposit_pool_balance_wei": 1.25}),
+    ):
+        tampered = copy.deepcopy(enriched_jw)
+        tamper_fn(tampered["burnable_collateral_audit"])
+        with pytest.raises(ValueError):
+            _build_reth_saturn_joint_watch(tampered)

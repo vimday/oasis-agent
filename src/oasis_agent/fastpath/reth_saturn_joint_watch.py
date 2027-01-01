@@ -47,6 +47,7 @@ Hard safety invariants:
   ``rpc_cost_usd_micros: 0``.
 """
 
+import copy
 import re
 from collections.abc import Mapping
 from typing import Any, Final
@@ -58,8 +59,13 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     EL_BALANCE_WATCH_SCHEMA,
     EL_WATCH_VERDICT_SET,
     LIVE_EL_EXPECTED_REQUESTS,
+    LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS,
     MAX_LIVE_EL_REQUESTS,
     MIN_LIVE_EL_REQUESTS,
+    RETH_TOKEN_ADDRESS,
+    ROCKET_DEPOSIT_POOL_ADDRESS,
+    ROCKET_DEPOSIT_POOL_KEY_HEX,
+    ROCKET_STORAGE_ADDRESS,
     determine_el_watch_verdict,
     verify_saturn_el_balance_watch_report,
 )
@@ -137,8 +143,15 @@ LIVE_JOINT_EXPECTED_EL_REQUESTS: Final[int] = LIVE_EL_EXPECTED_REQUESTS
 LIVE_JOINT_EXPECTED_TOTAL_REQUESTS: Final[int] = (
     LIVE_JOINT_EXPECTED_BEACON_REQUESTS + LIVE_JOINT_EXPECTED_EL_REQUESTS
 )
+LIVE_JOINT_ROCKET_STORAGE_EXPECTED_EL_REQUESTS: Final[int] = (
+    LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS
+)
+LIVE_JOINT_ROCKET_STORAGE_EXPECTED_TOTAL_REQUESTS: Final[int] = (
+    LIVE_JOINT_EXPECTED_BEACON_REQUESTS + LIVE_JOINT_ROCKET_STORAGE_EXPECTED_EL_REQUESTS
+)
 MIN_LIVE_BEACON_REQUESTS: Final[int] = 1
 MAX_LIVE_JOINT_TOTAL_REQUESTS: Final[int] = MAX_LIVE_BEACON_REQUESTS + MAX_LIVE_EL_REQUESTS
+UINT256_MAX: Final[int] = (1 << 256) - 1
 
 DEFAULT_MAX_HISTORY_TICKS: Final[int] = 64
 MIN_HISTORY_TICKS: Final[int] = 1
@@ -203,6 +216,34 @@ _REPORT_KEYS: Final[frozenset[str]] = frozenset(
         "promotion_evaluated",
         "counts_toward_direct_5bps_gate",
         "report_sha256",
+    }
+)
+
+_REPORT_KEYS_WITH_AUDIT: Final[frozenset[str]] = _REPORT_KEYS | frozenset(
+    {"burnable_collateral_audit"}
+)
+
+_BURNABLE_COLLATERAL_AUDIT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "rocket_storage_address",
+        "rocket_deposit_pool_key_bytes32",
+        "resolved_deposit_pool_address",
+        "legacy_deposit_pool_address",
+        "deposit_pool_upgraded_from_legacy",
+        "reth_token_address",
+        "deposit_pool_balance_wei",
+        "deposit_pool_excess_balance_wei",
+        "deposit_pool_node_balance_wei",
+        "queue_locked_deposit_pool_wei",
+        "reth_contract_eth_balance_wei",
+        "reth_total_collateral_wei",
+        "immediately_burnable_eth_wei",
+        "conservation_verified",
+        "legacy_deposit_pool_excess_balance_wei",
+        "legacy_excess_phantom_wei",
+        "legacy_stale_address_phantom_detected",
+        "deposit_pool_surge_is_queue_locked",
+        "immediate_burnable_surge_detected",
     }
 )
 
@@ -533,6 +574,10 @@ def _is_nonneg_dec_str(value: object) -> bool:
     return type(value) is str and _NONNEG_DEC_RE.fullmatch(value) is not None
 
 
+def _is_opt_nonneg_dec_str(value: object) -> bool:
+    return value is None or _is_nonneg_dec_str(value)
+
+
 def _is_pos_dec_str(value: object) -> bool:
     return type(value) is str and _POS_DEC_RE.fullmatch(value) is not None
 
@@ -577,9 +622,10 @@ def compute_joint_binding_sha256(
     el_watch_sha256: str,
     prior_joint_watch_sha256: str | None,
     sequence_index: int,
+    burnable_collateral_audit: Mapping[str, Any] | None = None,
 ) -> str:
     """Compute canonical joint binding digest across chain, baseline, CL, EL, prior, sequence."""
-    payload = {
+    payload: dict[str, Any] = {
         "chain_id": chain_id,
         "baseline_exit_unlocks_sha256": baseline_exit_unlocks_sha256,
         "cl_watcher_sha256": cl_watcher_sha256,
@@ -587,6 +633,8 @@ def compute_joint_binding_sha256(
         "prior_joint_watch_sha256": prior_joint_watch_sha256,
         "sequence_index": sequence_index,
     }
+    if burnable_collateral_audit is not None:
+        payload["burnable_collateral_audit"] = burnable_collateral_audit
     return sha256_hex(canonical_json(payload))
 
 
@@ -835,10 +883,15 @@ def _validate_builder_capture_and_params(
             )
         if beacon_requests_used != int(cl_prov["beacon_requests_used"]):
             raise ValueError("live_joint_refresh beacon_requests_used must match cl_watcher_report")
-        if not (MIN_LIVE_EL_REQUESTS <= el_requests_used <= MAX_LIVE_EL_REQUESTS):
+        min_live_el_reqs = (
+            LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS
+            if "burnable_collateral_audit" in el_balance_watch_report
+            else MIN_LIVE_EL_REQUESTS
+        )
+        if not (min_live_el_reqs <= el_requests_used <= MAX_LIVE_EL_REQUESTS):
             raise ValueError(
                 f"live_joint_refresh requires el_requests_used in "
-                f"{MIN_LIVE_EL_REQUESTS}..{MAX_LIVE_EL_REQUESTS}"
+                f"{min_live_el_reqs}..{MAX_LIVE_EL_REQUESTS}"
             )
         if el_requests_used != int(el_prov["el_requests_used"]):
             raise ValueError(
@@ -934,6 +987,11 @@ def build_saturn_joint_watch_report(
     cl_sha = str(cl_watcher_report["report_sha256"])
     el_sha = str(el_balance_watch_report["report_sha256"])
 
+    raw_burnable_audit = el_balance_watch_report.get("burnable_collateral_audit")
+    burnable_audit: dict[str, Any] | None = (
+        copy.deepcopy(dict(raw_burnable_audit)) if isinstance(raw_burnable_audit, Mapping) else None
+    )
+
     curr_head_slot = int(cl_curr_snap["beacon_head_slot"])
     curr_head_epoch = int(cl_curr_snap["beacon_head_epoch"])
     curr_head_root = str(cl_curr_snap["beacon_head_root"])
@@ -1027,6 +1085,24 @@ def build_saturn_joint_watch_report(
             raise ValueError(
                 "same-block EL block_hash/block_timestamp conflict with prior_joint_watch_report"
             )
+        if (
+            curr_el_block == p_el_block
+            and burnable_audit is not None
+            and isinstance(prior_joint_watch_report.get("burnable_collateral_audit"), Mapping)
+        ):
+            prior_audit = prior_joint_watch_report["burnable_collateral_audit"]
+            for audit_field in (
+                "resolved_deposit_pool_address",
+                "deposit_pool_balance_wei",
+                "deposit_pool_excess_balance_wei",
+                "reth_contract_eth_balance_wei",
+                "reth_total_collateral_wei",
+            ):
+                if burnable_audit[audit_field] != prior_audit[audit_field]:
+                    raise ValueError(
+                        f"conflicting burnable_collateral_audit.{audit_field} at identical EL "
+                        f"block {curr_el_block} vs prior_joint_watch_report"
+                    )
 
         sequence_index = p_seq + 1
         series_origin: dict[str, Any] = dict(prior_joint_watch_report["series_origin"])
@@ -1243,6 +1319,7 @@ def build_saturn_joint_watch_report(
             el_watch_sha256=el_sha,
             prior_joint_watch_sha256=prior_sha,
             sequence_index=sequence_index,
+            burnable_collateral_audit=burnable_audit,
         ),
     }
 
@@ -1370,26 +1447,28 @@ def build_saturn_joint_watch_report(
         "next_recommended_check_utc": str(cl_watcher_report["next_recommended_check_utc"]),
     }
 
-    report = seal_saturn_joint_watch_report(
-        {
-            "schema": JOINT_WATCH_SCHEMA,
-            "disclaimer": DISCLAIMER,
-            "sequence_index": sequence_index,
-            "provenance": provenance,
-            "parameters": parameters,
-            "cl_snapshot": cl_snapshot,
-            "el_snapshot": el_snapshot,
-            "series_origin": series_origin,
-            "prior_joint": prior_joint_summary,
-            "rolling_deltas": rolling_deltas,
-            "rolling_history": rolling_history,
-            "joint_verdict": joint_verdict,
-            "material_activity_detected": material_activity,
-            "summary": summary,
-            "megapools": megapools,
-            **_authority_flags(),
-        }
-    )
+    report_body: dict[str, Any] = {
+        "schema": JOINT_WATCH_SCHEMA,
+        "disclaimer": DISCLAIMER,
+        "sequence_index": sequence_index,
+        "provenance": provenance,
+        "parameters": parameters,
+        "cl_snapshot": cl_snapshot,
+        "el_snapshot": el_snapshot,
+        "series_origin": series_origin,
+        "prior_joint": prior_joint_summary,
+        "rolling_deltas": rolling_deltas,
+        "rolling_history": rolling_history,
+        "joint_verdict": joint_verdict,
+        "material_activity_detected": material_activity,
+        "summary": summary,
+        "megapools": megapools,
+        **_authority_flags(),
+    }
+    if burnable_audit is not None:
+        report_body["burnable_collateral_audit"] = burnable_audit
+
+    report = seal_saturn_joint_watch_report(report_body)
     if not verify_saturn_joint_watch_report(report):
         raise RuntimeError(f"internal self-verification failed for {JOINT_WATCH_SCHEMA}")
     return report
@@ -1400,7 +1479,12 @@ def build_saturn_joint_watch_report(
 # ---------------------------------------------------------------------------
 
 
-def _verify_provenance(prov: object, *, sequence_index: int) -> bool:
+def _verify_provenance(
+    prov: object,
+    *,
+    sequence_index: int,
+    burnable_collateral_audit: Mapping[str, Any] | None = None,
+) -> bool:
     if not isinstance(prov, Mapping) or set(prov.keys()) != _PROVENANCE_KEYS:
         return False
     if prov["chain_id"] != CHAIN_ID or prov["rpc_cost_usd_micros"] != 0:
@@ -1428,7 +1512,12 @@ def _verify_provenance(prov: object, *, sequence_index: int) -> bool:
             return False
         if not (MIN_LIVE_BEACON_REQUESTS <= b_reqs <= MAX_LIVE_BEACON_REQUESTS):
             return False
-        if not (MIN_LIVE_EL_REQUESTS <= e_reqs <= MAX_LIVE_EL_REQUESTS):
+        min_live_el_reqs = (
+            LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS
+            if burnable_collateral_audit is not None
+            else MIN_LIVE_EL_REQUESTS
+        )
+        if not (min_live_el_reqs <= e_reqs <= MAX_LIVE_EL_REQUESTS):
             return False
         if not (_is_valid_redacted_https_url(b_url) and _is_valid_redacted_https_url(e_url)):
             return False
@@ -1473,6 +1562,7 @@ def _verify_provenance(prov: object, *, sequence_index: int) -> bool:
         el_watch_sha256=str(prov["el_watch_sha256"]),
         prior_joint_watch_sha256=None if prior_sha is None else str(prior_sha),
         sequence_index=sequence_index,
+        burnable_collateral_audit=burnable_collateral_audit,
     )
     return bool(prov["joint_binding_sha256"] == expected_binding)
 
@@ -1560,7 +1650,12 @@ def _verify_cl_snapshot(cl_snap: object, prov: Mapping[str, Any]) -> bool:
     )
 
 
-def _verify_el_snapshot(el_snap: object, prov: Mapping[str, Any]) -> bool:
+def _verify_el_snapshot(
+    el_snap: object,
+    prov: Mapping[str, Any],
+    *,
+    has_burnable_audit: bool = False,
+) -> bool:
     if not isinstance(el_snap, Mapping) or set(el_snap.keys()) != _EL_SNAPSHOT_KEYS:
         return False
     if el_snap["report_sha256"] != prov["el_watch_sha256"]:
@@ -1616,9 +1711,116 @@ def _verify_el_snapshot(el_snap: object, prov: Mapping[str, Any]) -> bool:
     ):
         if not _is_nonneg_int(el_snap[key]):
             return False
+    if (
+        has_burnable_audit
+        and prov["el_capture_mode"] == CAPTURE_MODE_LIVE_EL_PROBE
+        and int(el_snap["source_el_requests_used"]) < LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS
+    ):
+        return False
     return not (
         prov["capture_mode"] == CAPTURE_MODE_LIVE_JOINT_REFRESH
         and el_snap["source_el_requests_used"] != prov["el_requests_used"]
+    )
+
+
+def _verify_burnable_collateral_audit(
+    audit: object,
+    *,
+    el_snap: Mapping[str, Any],
+    params: Mapping[str, Any],
+) -> bool:
+    """Fail-closed verifier for top-level 19-key ``burnable_collateral_audit``."""
+    if not isinstance(audit, Mapping) or set(audit.keys()) != _BURNABLE_COLLATERAL_AUDIT_KEYS:
+        return False
+    if (
+        audit["rocket_storage_address"] != ROCKET_STORAGE_ADDRESS
+        or audit["rocket_deposit_pool_key_bytes32"] != ROCKET_DEPOSIT_POOL_KEY_HEX
+        or not _is_lower_addr(audit["resolved_deposit_pool_address"])
+        or audit["legacy_deposit_pool_address"] != ROCKET_DEPOSIT_POOL_ADDRESS
+        or type(audit["deposit_pool_upgraded_from_legacy"]) is not bool
+        or audit["reth_token_address"] != RETH_TOKEN_ADDRESS
+        or not _is_nonneg_dec_str(audit["deposit_pool_balance_wei"])
+        or not _is_nonneg_dec_str(audit["deposit_pool_excess_balance_wei"])
+        or not _is_opt_nonneg_dec_str(audit["deposit_pool_node_balance_wei"])
+        or not _is_nonneg_dec_str(audit["queue_locked_deposit_pool_wei"])
+        or not _is_nonneg_dec_str(audit["reth_contract_eth_balance_wei"])
+        or not _is_nonneg_dec_str(audit["reth_total_collateral_wei"])
+        or not _is_nonneg_dec_str(audit["immediately_burnable_eth_wei"])
+        or audit["conservation_verified"] is not True
+        or not _is_opt_nonneg_dec_str(audit["legacy_deposit_pool_excess_balance_wei"])
+        or not _is_opt_nonneg_dec_str(audit["legacy_excess_phantom_wei"])
+        or type(audit["legacy_stale_address_phantom_detected"]) is not bool
+        or type(audit["deposit_pool_surge_is_queue_locked"]) is not bool
+        or type(audit["immediate_burnable_surge_detected"]) is not bool
+    ):
+        return False
+
+    resolved_dp = str(audit["resolved_deposit_pool_address"])
+    upgraded = resolved_dp != ROCKET_DEPOSIT_POOL_ADDRESS
+    if audit["deposit_pool_upgraded_from_legacy"] is not upgraded:
+        return False
+
+    dp_bal = int(audit["deposit_pool_balance_wei"], 10)
+    dp_excess = int(audit["deposit_pool_excess_balance_wei"], 10)
+    queue_locked = int(audit["queue_locked_deposit_pool_wei"], 10)
+    reth_eth = int(audit["reth_contract_eth_balance_wei"], 10)
+    total_coll = int(audit["reth_total_collateral_wei"], 10)
+    imm_burn = int(audit["immediately_burnable_eth_wei"], 10)
+    if any(
+        val > UINT256_MAX
+        for val in (dp_bal, dp_excess, queue_locked, reth_eth, total_coll, imm_burn)
+    ):
+        return False
+
+    if audit["deposit_pool_node_balance_wei"] is not None and (
+        int(audit["deposit_pool_node_balance_wei"], 10) > UINT256_MAX
+    ):
+        return False
+
+    if audit["deposit_pool_balance_wei"] != el_snap["deposit_pool_balance_wei"]:
+        return False
+    if dp_excess > dp_bal:
+        return False
+    if queue_locked != dp_bal - dp_excess:
+        return False
+    if total_coll != reth_eth + dp_excess:
+        return False
+    if imm_burn != total_coll:
+        return False
+
+    raw_legacy_excess = audit["legacy_deposit_pool_excess_balance_wei"]
+    raw_legacy_phantom = audit["legacy_excess_phantom_wei"]
+    if raw_legacy_excess is None:
+        if raw_legacy_phantom is not None:
+            return False
+        if audit["legacy_stale_address_phantom_detected"] is not False:
+            return False
+    else:
+        if raw_legacy_phantom is None:
+            return False
+        legacy_excess = int(raw_legacy_excess, 10)
+        legacy_phantom = int(raw_legacy_phantom, 10)
+        if legacy_excess > UINT256_MAX or legacy_phantom > UINT256_MAX:
+            return False
+        if not upgraded and legacy_excess != dp_excess:
+            return False
+        expected_phantom = max(0, legacy_excess - dp_excess)
+        if legacy_phantom != expected_phantom:
+            return False
+        expected_stale_phantom = upgraded and expected_phantom > 0
+        if audit["legacy_stale_address_phantom_detected"] is not expected_stale_phantom:
+            return False
+
+    surge_thresh = int(str(params["el_deposit_pool_surge_threshold_wei"]), 10)
+    expected_queue_locked_surge = (
+        el_snap["deposit_pool_surge_detected"] is True
+        and imm_burn < surge_thresh
+        and queue_locked > 0
+    )
+    expected_imm_surge = imm_burn >= surge_thresh
+    return not (
+        audit["deposit_pool_surge_is_queue_locked"] is not expected_queue_locked_surge
+        or audit["immediate_burnable_surge_detected"] is not expected_imm_surge
     )
 
 
@@ -2037,8 +2239,9 @@ def verify_saturn_joint_watch_report(report: object) -> bool:
         return False
     if _contains_float(report) or _has_unlocked_nested_authority(report):
         return False
-    if set(report.keys()) != _REPORT_KEYS:
+    if set(report.keys()) not in (_REPORT_KEYS, _REPORT_KEYS_WITH_AUDIT):
         return False
+    has_burnable_audit = "burnable_collateral_audit" in report
     if report["schema"] != JOINT_WATCH_SCHEMA:
         return False
     if type(report["disclaimer"]) is not str or not report["disclaimer"].strip():
@@ -2076,13 +2279,24 @@ def verify_saturn_joint_watch_report(report: object) -> bool:
     summary = report["summary"]
     megapools = report["megapools"]
 
-    if not _verify_provenance(prov, sequence_index=seq):
+    burnable_audit: Mapping[str, Any] | None = None
+    if has_burnable_audit:
+        raw_audit = report["burnable_collateral_audit"]
+        if not isinstance(raw_audit, Mapping):
+            return False
+        burnable_audit = raw_audit
+
+    if not _verify_provenance(
+        prov,
+        sequence_index=seq,
+        burnable_collateral_audit=burnable_audit,
+    ):
         return False
     if not _verify_parameters(params):
         return False
     if not _verify_cl_snapshot(cl_snap, prov):
         return False
-    if not _verify_el_snapshot(el_snap, prov):
+    if not _verify_el_snapshot(el_snap, prov, has_burnable_audit=has_burnable_audit):
         return False
 
     has_prior = seq > 1
@@ -2141,6 +2355,13 @@ def verify_saturn_joint_watch_report(report: object) -> bool:
     if (
         el_snap["deposit_pool_surge_detected"] is not expected_dp_surge
         or el_snap["el_watch_verdict"] != expected_el_verdict
+    ):
+        return False
+
+    if has_burnable_audit and not _verify_burnable_collateral_audit(
+        burnable_audit,
+        el_snap=el_snap,
+        params=params,
     ):
         return False
 
@@ -2476,6 +2697,92 @@ def render_saturn_joint_watch_markdown(report: Mapping[str, Any]) -> str:
             f"(`{prior['report_sha256'][:16]}...`, verdict `{prior['joint_verdict']}`)"
         )
 
+    if "burnable_collateral_audit" in report:
+        audit = report["burnable_collateral_audit"]
+        node_bal_fmt = (
+            "N/A"
+            if audit["deposit_pool_node_balance_wei"] is None
+            else (
+                f"`{_fmt_wei_eth(int(audit['deposit_pool_node_balance_wei'], 10))}` "
+                f"(`{audit['deposit_pool_node_balance_wei']}` wei)"
+            )
+        )
+        legacy_exc_fmt = (
+            "N/A"
+            if audit["legacy_deposit_pool_excess_balance_wei"] is None
+            else (
+                f"`{_fmt_wei_eth(int(audit['legacy_deposit_pool_excess_balance_wei'], 10))}` "
+                f"(`{audit['legacy_deposit_pool_excess_balance_wei']}` wei)"
+            )
+        )
+        legacy_phantom_fmt = (
+            "N/A"
+            if audit["legacy_excess_phantom_wei"] is None
+            else (
+                f"`{_fmt_wei_eth(int(audit['legacy_excess_phantom_wei'], 10))}` "
+                f"(`{audit['legacy_excess_phantom_wei']}` wei)"
+            )
+        )
+        lines.extend(
+            [
+                "",
+                "## Burnable Collateral & Queue-Lock Audit (RocketStorage)",
+                "",
+                "| Field | Value |",
+                "| --- | --- |",
+                f"| RocketStorage | `{audit['rocket_storage_address']}` |",
+                f"| RocketStorage DepositPool Key | `{audit['rocket_deposit_pool_key_bytes32']}` |",
+                (
+                    f"| Resolved RocketDepositPool | `{audit['resolved_deposit_pool_address']}` "
+                    f"(upgraded from legacy `{audit['deposit_pool_upgraded_from_legacy']}`) |"
+                ),
+                f"| Legacy RocketDepositPool | `{audit['legacy_deposit_pool_address']}` |",
+                (
+                    f"| DepositPool getBalance() | "
+                    f"`{_fmt_wei_eth(int(audit['deposit_pool_balance_wei'], 10))}` "
+                    f"(`{audit['deposit_pool_balance_wei']}` wei) |"
+                ),
+                f"| DepositPool getNodeBalance() | {node_bal_fmt} |",
+                (
+                    f"| DepositPool getExcessBalance() | "
+                    f"`{_fmt_wei_eth(int(audit['deposit_pool_excess_balance_wei'], 10))}` "
+                    f"(`{audit['deposit_pool_excess_balance_wei']}` wei) |"
+                ),
+                (
+                    f"| Queue-Locked DepositPool ETH | "
+                    f"`{_fmt_wei_eth(int(audit['queue_locked_deposit_pool_wei'], 10))}` "
+                    f"(`{audit['queue_locked_deposit_pool_wei']}` wei) |"
+                ),
+                (
+                    f"| RocketTokenRETH Direct ETH Balance | "
+                    f"`{_fmt_wei_eth(int(audit['reth_contract_eth_balance_wei'], 10))}` "
+                    f"(`{audit['reth_contract_eth_balance_wei']}` wei) |"
+                ),
+                (
+                    f"| RocketTokenRETH getTotalCollateral() (Immediately Burnable) | "
+                    f"`{_fmt_wei_eth(int(audit['immediately_burnable_eth_wei'], 10))}` "
+                    f"(`{audit['immediately_burnable_eth_wei']}` wei, conservation "
+                    f"`{audit['conservation_verified']}`) |"
+                ),
+                (
+                    f"| Legacy DepositPool getExcessBalance() | {legacy_exc_fmt} "
+                    f"(phantom {legacy_phantom_fmt}) |"
+                ),
+                (
+                    f"| Legacy Stale-Address Phantom Detected | "
+                    f"**`{audit['legacy_stale_address_phantom_detected']}`** |"
+                ),
+                (
+                    f"| DepositPool Surge Is Queue-Locked | "
+                    f"**`{audit['deposit_pool_surge_is_queue_locked']}`** |"
+                ),
+                (
+                    f"| Immediate Burnable Surge Detected | "
+                    f"**`{audit['immediate_burnable_surge_detected']}`** |"
+                ),
+            ]
+        )
+
     lines.extend(
         [
             "",
@@ -2564,6 +2871,8 @@ __all__ = [
     "LIVE_JOINT_EXPECTED_BEACON_REQUESTS",
     "LIVE_JOINT_EXPECTED_EL_REQUESTS",
     "LIVE_JOINT_EXPECTED_TOTAL_REQUESTS",
+    "LIVE_JOINT_ROCKET_STORAGE_EXPECTED_EL_REQUESTS",
+    "LIVE_JOINT_ROCKET_STORAGE_EXPECTED_TOTAL_REQUESTS",
     "MAX_HISTORY_TICKS",
     "MAX_LIVE_BEACON_REQUESTS",
     "MAX_LIVE_EL_REQUESTS",

@@ -83,14 +83,17 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_BRIBE_SHARE_BPS,
     DEFAULT_EKUBO_0D_GAS,
     DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_SEQUENTIAL_2TX_GAS,
     DEFAULT_SPLIT_GRID_STEPS,
     DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     DEFAULT_WSTETH_TWO_HOP_0D_GAS,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     MAX_PER_CROSSED_TICK_GAS,
     MAX_SPLIT_GRID_STEPS,
     MIN_SPLIT_GRID_STEPS,
+    RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
     RustDualDeep2TxBridge,
     parse_surge_deposits_eth,
 )
@@ -194,6 +197,15 @@ def _tick_gas_arg(text: str) -> int:
     if value > MAX_PER_CROSSED_TICK_GAS:
         raise argparse.ArgumentTypeError(
             f"per-crossed-tick gas must be in 0..={MAX_PER_CROSSED_TICK_GAS}, got {value}"
+        )
+    return value
+
+
+def _min_dual_leg_reth_wei_arg(text: str) -> int:
+    value = _nonneg_int_arg(text)
+    if value > MAX_MIN_DUAL_LEG_RETH_WEI:
+        raise argparse.ArgumentTypeError(
+            f"expected integer in 0..={MAX_MIN_DUAL_LEG_RETH_WEI}, got {text!r}"
         )
     return value
 
@@ -940,6 +952,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Minimum net profit floor in wei (default: {DEFAULT_MIN_NET_PROFIT_WEI}).",
     )
     parser.add_argument(
+        "--min-dual-leg-reth-wei",
+        type=_min_dual_leg_reth_wei_arg,
+        default=DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+        help=(
+            "Optional minimum per-leg rETH floor in wei for dual_deep_sequential_2tx "
+            f"(0..={MAX_MIN_DUAL_LEG_RETH_WEI}, default: {DEFAULT_MIN_DUAL_LEG_RETH_WEI}, "
+            f"recommended Osaka: {RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI})."
+        ),
+    )
+    parser.add_argument(
         "--verify-python-parity",
         action="store_true",
         default=False,
@@ -1086,6 +1108,15 @@ def execute_cli(
     """Validate CLI inputs, gather same-block snapshots, run analyzer, self-verify, and write."""
     is_live = _validate_mode_and_paths(args)
 
+    min_dual_leg_reth_wei = getattr(args, "min_dual_leg_reth_wei", DEFAULT_MIN_DUAL_LEG_RETH_WEI)
+    if type(min_dual_leg_reth_wei) is not int or not (
+        0 <= min_dual_leg_reth_wei <= MAX_MIN_DUAL_LEG_RETH_WEI
+    ):
+        raise ValueError(
+            f"--min-dual-leg-reth-wei must be an integer in "
+            f"0..={MAX_MIN_DUAL_LEG_RETH_WEI}, got {min_dual_leg_reth_wei!r}"
+        )
+
     ref_inflows_wei = parse_surge_deposits_eth(args.reference_megapool_inflows_eth)
     base_fees_wei = parse_decimal_sweep(args.base_fees_gwei, decimals=9, name="--base-fees-gwei")
 
@@ -1176,6 +1207,7 @@ def execute_cli(
         bribe_share_bps=args.bribe_share_bps,
         split_grid_steps=args.split_grid_steps,
         min_net_profit_wei=args.min_net_profit_wei,
+        min_dual_leg_reth_wei=min_dual_leg_reth_wei,
         bridge=bridge,
         allow_python_fallback=args.allow_python_fallback,
         verify_input_sha256=True,
