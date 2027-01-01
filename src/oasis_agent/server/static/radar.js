@@ -2292,6 +2292,104 @@ const liveDepositRegimeLowerHash32Pattern = /^0x[0-9a-f]{64}$/;
 const liveDepositRegimeZeroHash32 = "0x" + "0".repeat(64);
 const liveDepositRegimeUint256Max = (1n << 256n) - 1n;
 const liveDepositRegimeWad = 1_000_000_000_000_000_000n;
+const burnableCollateralRegimeSchema = "oasis.reth-burnable-collateral-regime.v1";
+const burnableCollateralRocketStorageAddress = "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46";
+const burnableCollateralLegacyDepositPoolAddress = "0xdd3f50f8a6cafbe9b31a427582963f465e745af8";
+const burnableCollateralRethTokenAddress = "0xae78736cd615f374d3085123a210448e74fc6393";
+const burnableCollateralLowerAddrPattern = /^0x[0-9a-f]{40}$/;
+const burnableCollateralZeroAddress = "0x" + "0".repeat(40);
+const burnableCollateralSources = new Set([
+  "explicit_parameters",
+  "collateral_snapshot_json",
+  "live_rocket_storage_multicall3",
+]);
+const burnableCollateralActionabilities = new Set([
+  "zero_burnable_collateral",
+  "unprofitable_at_live_base_fee",
+  "profitable_single_tx_ekubo",
+  "profitable_single_tx_wsteth",
+  "profitable_dual_deep_2tx",
+]);
+const burnableCollateralRegimeEmptyNonAuthFields = [
+  "schema",
+  "report_sha256",
+  "capture_mode",
+  "compute_backend",
+  "python_parity_verified",
+  "collateral_source",
+  "capture_requests_used",
+  "rpc_cost_usd_micros",
+  "block_number",
+  "block_hash",
+  "block_timestamp",
+  "effective_base_fee_wei",
+  "pinned_base_fee_wei",
+  "exchange_rate_wad",
+  "same_block_verified",
+  "dynamic_tick_gas_enabled",
+  "ekubo_per_crossed_tick_gas",
+  "wsteth_per_crossed_tick_gas",
+  "ekubo_0d_gas",
+  "wsteth_two_hop_0d_gas",
+  "sequential_2tx_gas",
+  "rocket_storage_address",
+  "resolved_deposit_pool_address",
+  "legacy_deposit_pool_address",
+  "deposit_pool_upgraded_from_legacy",
+  "reth_token_address",
+  "reth_contract_eth_balance_wei",
+  "deposit_pool_balance_wei",
+  "deposit_pool_excess_balance_wei",
+  "deposit_pool_node_balance_wei",
+  "reth_total_collateral_wei",
+  "conservation_verified",
+  "queue_locked_deposit_pool_wei",
+  "immediately_burnable_eth_wei",
+  "legacy_deposit_pool_excess_balance_wei",
+  "legacy_excess_phantom_wei",
+  "max_burnable_reth_wei",
+  "immediate_actionability",
+  "live_winner",
+  "live_net_profit_wei",
+  "best_single_tx_route",
+  "best_single_tx_net_profit_wei",
+  "dual_2tx_net_profit_wei",
+  "dual_2tx_gain_vs_best_single_wei",
+  "ekubo_breakeven_base_fee_wei",
+  "wsteth_breakeven_base_fee_wei",
+  "dual_2tx_breakeven_base_fee_wei",
+  "breakeven_base_fee_wei",
+  "crossover_reference_single_route",
+  "dual_vs_single_crossover_base_fee_wei",
+  "smallest_profitable_megapool_inflow_wei",
+  "smallest_dual_2tx_winning_megapool_inflow_wei",
+  "phantom_liquidity_trap_detected",
+  "phantom_profit_overstatement_wei",
+  "legacy_stale_address_phantom_detected",
+  "naive_deposit_pool_winner",
+  "naive_deposit_pool_net_profit_wei",
+  "naive_deposit_pool_breakeven_base_fee_wei",
+  "naive_deposit_pool_dual_vs_single_crossover_base_fee_wei",
+  "size_count",
+  "reference_megapool_inflow_count",
+  "base_fee_count",
+  "frontier_cell_count",
+  "dual_2tx_winning_frontier_cell_count",
+  "ekubo_winning_frontier_cell_count",
+  "wsteth_winning_frontier_cell_count",
+  "unprofitable_frontier_cell_count",
+  "rust_eval_elapsed_us",
+  "shadow_only",
+  "observation_only",
+];
+const burnableCollateralRegimeSectionKeys = [
+  "available",
+  ...burnableCollateralRegimeEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -10098,6 +10196,402 @@ function isValidLiveDepositRegime(section) {
   );
 }
 
+function classifyBurnableCollateralActionability(immBurn, maxBurn, liveWinner) {
+  if (immBurn === 0n || maxBurn === 0n) return "zero_burnable_collateral";
+  if (liveWinner === "none_profitable") return "unprofitable_at_live_base_fee";
+  if (liveWinner === "ekubo_direct_only") return "profitable_single_tx_ekubo";
+  if (liveWinner === "wsteth_two_hop_only") return "profitable_single_tx_wsteth";
+  if (liveWinner === "dual_deep_sequential_2tx") return "profitable_dual_deep_2tx";
+  return null;
+}
+
+function isValidBurnableCollateralRegime(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return burnableCollateralRegimeEmptyNonAuthFields.every(
+      key => section[key] === null || section[key] === undefined,
+    );
+  }
+  if (!hasExactKeys(section, burnableCollateralRegimeSectionKeys)) return false;
+  if (
+    section.schema !== burnableCollateralRegimeSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.capture_mode !== "string" ||
+    !liveDepositRegimeCaptureModes.has(section.capture_mode) ||
+    typeof section.compute_backend !== "string" ||
+    !liveDepositRegimeComputeBackends.has(section.compute_backend) ||
+    typeof section.python_parity_verified !== "boolean" ||
+    typeof section.collateral_source !== "string" ||
+    !burnableCollateralSources.has(section.collateral_source) ||
+    !isNonNegSafeInt(section.capture_requests_used)
+  ) {
+    return false;
+  }
+  if (section.capture_mode === "offline_snapshots") {
+    if (section.capture_requests_used !== 0) return false;
+  } else if (section.capture_requests_used < 1) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.block_number) ||
+    typeof section.block_hash !== "string" ||
+    !liveDepositRegimeLowerHash32Pattern.test(section.block_hash) ||
+    section.block_hash === liveDepositRegimeZeroHash32 ||
+    (section.block_timestamp !== null && !isPosSafeInt(section.block_timestamp)) ||
+    section.same_block_verified !== true ||
+    !isUintStr(section.effective_base_fee_wei) ||
+    (section.pinned_base_fee_wei !== null && !isUintStr(section.pinned_base_fee_wei)) ||
+    typeof section.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(section.exchange_rate_wad)
+  ) {
+    return false;
+  }
+  const effBf = BigInt(section.effective_base_fee_wei);
+  const pinnedBf = section.pinned_base_fee_wei === null ? null : BigInt(section.pinned_base_fee_wei);
+  const exRate = BigInt(section.exchange_rate_wad);
+  if (
+    effBf > liveDepositRegimeUint256Max ||
+    (pinnedBf !== null && pinnedBf > liveDepositRegimeUint256Max) ||
+    exRate > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  if (
+    typeof section.dynamic_tick_gas_enabled !== "boolean" ||
+    !isNonNegSafeInt(section.ekubo_per_crossed_tick_gas) ||
+    section.ekubo_per_crossed_tick_gas > 200_000 ||
+    !isNonNegSafeInt(section.wsteth_per_crossed_tick_gas) ||
+    section.wsteth_per_crossed_tick_gas > 200_000 ||
+    section.dynamic_tick_gas_enabled !==
+      (section.ekubo_per_crossed_tick_gas > 0 || section.wsteth_per_crossed_tick_gas > 0) ||
+    !isPosSafeInt(section.ekubo_0d_gas) ||
+    section.ekubo_0d_gas < 21_000 ||
+    !isPosSafeInt(section.wsteth_two_hop_0d_gas) ||
+    section.wsteth_two_hop_0d_gas < 21_000 ||
+    !isPosSafeInt(section.sequential_2tx_gas) ||
+    section.sequential_2tx_gas < 42_000
+  ) {
+    return false;
+  }
+  if (
+    section.rocket_storage_address !== burnableCollateralRocketStorageAddress ||
+    typeof section.resolved_deposit_pool_address !== "string" ||
+    !burnableCollateralLowerAddrPattern.test(section.resolved_deposit_pool_address) ||
+    section.resolved_deposit_pool_address === burnableCollateralZeroAddress ||
+    section.legacy_deposit_pool_address !== burnableCollateralLegacyDepositPoolAddress ||
+    typeof section.deposit_pool_upgraded_from_legacy !== "boolean" ||
+    section.deposit_pool_upgraded_from_legacy !==
+      (section.resolved_deposit_pool_address !== section.legacy_deposit_pool_address) ||
+    section.reth_token_address !== burnableCollateralRethTokenAddress ||
+    !isUintStr(section.reth_contract_eth_balance_wei) ||
+    !isUintStr(section.deposit_pool_balance_wei) ||
+    !isUintStr(section.deposit_pool_excess_balance_wei) ||
+    (section.deposit_pool_node_balance_wei !== null &&
+      !isUintStr(section.deposit_pool_node_balance_wei)) ||
+    !isUintStr(section.reth_total_collateral_wei) ||
+    section.conservation_verified !== true ||
+    !isUintStr(section.queue_locked_deposit_pool_wei) ||
+    !isUintStr(section.immediately_burnable_eth_wei) ||
+    (section.legacy_deposit_pool_excess_balance_wei !== null &&
+      !isUintStr(section.legacy_deposit_pool_excess_balance_wei)) ||
+    (section.legacy_excess_phantom_wei !== null &&
+      !isUintStr(section.legacy_excess_phantom_wei))
+  ) {
+    return false;
+  }
+  const rethEth = BigInt(section.reth_contract_eth_balance_wei);
+  const dpBal = BigInt(section.deposit_pool_balance_wei);
+  const dpExcess = BigInt(section.deposit_pool_excess_balance_wei);
+  const dpNode =
+    section.deposit_pool_node_balance_wei === null
+      ? null
+      : BigInt(section.deposit_pool_node_balance_wei);
+  const totalColl = BigInt(section.reth_total_collateral_wei);
+  const queueLocked = BigInt(section.queue_locked_deposit_pool_wei);
+  const immBurn = BigInt(section.immediately_burnable_eth_wei);
+  const legacyExcess =
+    section.legacy_deposit_pool_excess_balance_wei === null
+      ? null
+      : BigInt(section.legacy_deposit_pool_excess_balance_wei);
+  const legacyPhantom =
+    section.legacy_excess_phantom_wei === null ? null : BigInt(section.legacy_excess_phantom_wei);
+  if (
+    rethEth > liveDepositRegimeUint256Max ||
+    dpBal > liveDepositRegimeUint256Max ||
+    dpExcess > liveDepositRegimeUint256Max ||
+    (dpNode !== null && dpNode > liveDepositRegimeUint256Max) ||
+    totalColl > liveDepositRegimeUint256Max ||
+    queueLocked > liveDepositRegimeUint256Max ||
+    immBurn > liveDepositRegimeUint256Max ||
+    (legacyExcess !== null && legacyExcess > liveDepositRegimeUint256Max) ||
+    (legacyPhantom !== null && legacyPhantom > liveDepositRegimeUint256Max)
+  ) {
+    return false;
+  }
+  if (
+    dpExcess > dpBal ||
+    totalColl !== rethEth + dpExcess ||
+    queueLocked !== dpBal - dpExcess ||
+    immBurn !== totalColl
+  ) {
+    return false;
+  }
+  if (legacyExcess === null) {
+    if (legacyPhantom !== null) return false;
+  } else {
+    if (legacyPhantom === null) return false;
+    if (!section.deposit_pool_upgraded_from_legacy && legacyExcess !== dpExcess) return false;
+    const expectedLegacyPhantom = legacyExcess > dpExcess ? legacyExcess - dpExcess : 0n;
+    if (legacyPhantom !== expectedLegacyPhantom) return false;
+  }
+
+  if (
+    !isUintStr(section.max_burnable_reth_wei) ||
+    typeof section.immediate_actionability !== "string" ||
+    !burnableCollateralActionabilities.has(section.immediate_actionability) ||
+    typeof section.live_winner !== "string" ||
+    !liveDepositRegimeDeployableWinners.has(section.live_winner) ||
+    typeof section.best_single_tx_route !== "string" ||
+    !liveDepositRegimeSingleRoutes.has(section.best_single_tx_route) ||
+    !isUintStr(section.live_net_profit_wei) ||
+    !isUintStr(section.best_single_tx_net_profit_wei) ||
+    !isSignedIntStr(section.dual_2tx_net_profit_wei) ||
+    !isSignedIntStr(section.dual_2tx_gain_vs_best_single_wei) ||
+    !isUintStr(section.ekubo_breakeven_base_fee_wei) ||
+    !isUintStr(section.wsteth_breakeven_base_fee_wei) ||
+    !isUintStr(section.dual_2tx_breakeven_base_fee_wei) ||
+    !isUintStr(section.breakeven_base_fee_wei)
+  ) {
+    return false;
+  }
+  const maxBurn = BigInt(section.max_burnable_reth_wei);
+  if (maxBurn > liveDepositRegimeUint256Max) return false;
+  if (maxBurn !== (immBurn * liveDepositRegimeWad) / exRate) return false;
+  const expAct = classifyBurnableCollateralActionability(immBurn, maxBurn, section.live_winner);
+  if (section.immediate_actionability !== expAct) return false;
+
+  const liveNet = BigInt(section.live_net_profit_wei);
+  const bsNet = BigInt(section.best_single_tx_net_profit_wei);
+  const dualNet = BigInt(section.dual_2tx_net_profit_wei);
+  const dualGain = BigInt(section.dual_2tx_gain_vs_best_single_wei);
+  if (liveNet > liveDepositRegimeUint256Max || bsNet > liveDepositRegimeUint256Max) return false;
+  if (section.best_single_tx_route === "none_profitable" && bsNet !== 0n) return false;
+  if (section.live_winner === "none_profitable") {
+    if (
+      section.best_single_tx_route !== "none_profitable" ||
+      liveNet !== 0n ||
+      bsNet !== 0n ||
+      dualGain !== 0n
+    ) {
+      return false;
+    }
+  } else if (section.live_winner === "dual_deep_sequential_2tx") {
+    if (
+      liveNet !== dualNet ||
+      dualGain !== dualNet - bsNet ||
+      (section.best_single_tx_route !== "none_profitable" && dualGain <= 0n)
+    ) {
+      return false;
+    }
+  } else {
+    if (
+      section.best_single_tx_route !== section.live_winner ||
+      liveNet !== bsNet ||
+      dualNet > bsNet ||
+      (dualNet < 0n && dualGain !== -bsNet) ||
+      (dualNet >= 0n && dualGain !== dualNet - bsNet && dualGain !== -bsNet)
+    ) {
+      return false;
+    }
+  }
+
+  const ekBe = BigInt(section.ekubo_breakeven_base_fee_wei);
+  const wsBe = BigInt(section.wsteth_breakeven_base_fee_wei);
+  const dualBe = BigInt(section.dual_2tx_breakeven_base_fee_wei);
+  const overallBe = BigInt(section.breakeven_base_fee_wei);
+  const maxBe = (ekBe >= wsBe ? ekBe : wsBe) >= dualBe
+    ? (ekBe >= wsBe ? ekBe : wsBe)
+    : dualBe;
+  if (overallBe !== maxBe || overallBe > liveDepositRegimeUint256Max) return false;
+
+  const crossRef = section.crossover_reference_single_route;
+  if (
+    crossRef !== null &&
+    (typeof crossRef !== "string" || !liveDepositRegimeCrossoverRoutes.has(crossRef))
+  ) {
+    return false;
+  }
+  if (
+    liveDepositRegimeCrossoverRoutes.has(section.best_single_tx_route) &&
+    crossRef !== section.best_single_tx_route
+  ) {
+    return false;
+  }
+  const crossBfStr = section.dual_vs_single_crossover_base_fee_wei;
+  if (crossBfStr !== null) {
+    if (crossRef === null || !isUintStr(crossBfStr) || BigInt(crossBfStr) > liveDepositRegimeUint256Max) {
+      return false;
+    }
+  }
+  if (
+    maxBurn === 0n &&
+    (section.live_winner !== "none_profitable" ||
+      dualNet !== 0n ||
+      overallBe !== 0n ||
+      crossRef !== null ||
+      crossBfStr !== null)
+  ) {
+    return false;
+  }
+
+  const smallProf = section.smallest_profitable_megapool_inflow_wei;
+  const smallDual = section.smallest_dual_2tx_winning_megapool_inflow_wei;
+  if (
+    smallProf !== null &&
+    (typeof smallProf !== "string" ||
+      !posUintStrPattern.test(smallProf) ||
+      BigInt(smallProf) > liveDepositRegimeUint256Max)
+  ) {
+    return false;
+  }
+  if (smallDual !== null) {
+    if (
+      typeof smallDual !== "string" ||
+      !posUintStrPattern.test(smallDual) ||
+      BigInt(smallDual) > liveDepositRegimeUint256Max ||
+      smallProf === null ||
+      BigInt(smallProf) > BigInt(smallDual)
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    typeof section.phantom_liquidity_trap_detected !== "boolean" ||
+    !isUintStr(section.phantom_profit_overstatement_wei) ||
+    typeof section.legacy_stale_address_phantom_detected !== "boolean" ||
+    typeof section.naive_deposit_pool_winner !== "string" ||
+    !liveDepositRegimeDeployableWinners.has(section.naive_deposit_pool_winner) ||
+    !isUintStr(section.naive_deposit_pool_net_profit_wei) ||
+    !isUintStr(section.naive_deposit_pool_breakeven_base_fee_wei) ||
+    (section.naive_deposit_pool_dual_vs_single_crossover_base_fee_wei !== null &&
+      !isUintStr(section.naive_deposit_pool_dual_vs_single_crossover_base_fee_wei))
+  ) {
+    return false;
+  }
+  const phantomOverstatement = BigInt(section.phantom_profit_overstatement_wei);
+  const naiveNet = BigInt(section.naive_deposit_pool_net_profit_wei);
+  const naiveBe = BigInt(section.naive_deposit_pool_breakeven_base_fee_wei);
+  const naiveCrossBfStr = section.naive_deposit_pool_dual_vs_single_crossover_base_fee_wei;
+  if (
+    phantomOverstatement > liveDepositRegimeUint256Max ||
+    naiveNet > liveDepositRegimeUint256Max ||
+    naiveBe > liveDepositRegimeUint256Max ||
+    (naiveCrossBfStr !== null && BigInt(naiveCrossBfStr) > liveDepositRegimeUint256Max)
+  ) {
+    return false;
+  }
+  if (section.naive_deposit_pool_winner === "none_profitable" && naiveNet !== 0n) return false;
+  const naiveMaxBurn = (dpBal * liveDepositRegimeWad) / exRate;
+  if (
+    naiveMaxBurn === 0n &&
+    (section.naive_deposit_pool_winner !== "none_profitable" ||
+      naiveNet !== 0n ||
+      naiveBe !== 0n ||
+      naiveCrossBfStr !== null)
+  ) {
+    return false;
+  }
+  if (
+    dpBal === immBurn &&
+    (section.naive_deposit_pool_winner !== section.live_winner ||
+      naiveNet !== liveNet ||
+      naiveBe !== overallBe ||
+      naiveCrossBfStr !== crossBfStr)
+  ) {
+    return false;
+  }
+  const expOverstatement = naiveNet > liveNet ? naiveNet - liveNet : 0n;
+  if (phantomOverstatement !== expOverstatement) return false;
+  const expPhantomTrap =
+    queueLocked > 0n &&
+    (naiveNet > liveNet ||
+      (section.naive_deposit_pool_winner !== "none_profitable" &&
+        section.live_winner === "none_profitable"));
+  if (section.phantom_liquidity_trap_detected !== expPhantomTrap) return false;
+  const expLegacyStale =
+    section.deposit_pool_upgraded_from_legacy && legacyPhantom !== null && legacyPhantom > 0n;
+  if (section.legacy_stale_address_phantom_detected !== expLegacyStale) return false;
+
+  if (
+    !isPosSafeInt(section.size_count) ||
+    !isPosSafeInt(section.reference_megapool_inflow_count) ||
+    !isPosSafeInt(section.base_fee_count) ||
+    !isPosSafeInt(section.frontier_cell_count) ||
+    !isNonNegSafeInt(section.dual_2tx_winning_frontier_cell_count) ||
+    !isNonNegSafeInt(section.ekubo_winning_frontier_cell_count) ||
+    !isNonNegSafeInt(section.wsteth_winning_frontier_cell_count) ||
+    !isNonNegSafeInt(section.unprofitable_frontier_cell_count) ||
+    !isNonNegSafeInt(section.rust_eval_elapsed_us)
+  ) {
+    return false;
+  }
+  const zeroBurnSizes = (maxBurn === 0n ? 1 : 0) + (naiveMaxBurn === 0n && dpBal !== immBurn ? 1 : 0);
+  const maxDistinctAdded = immBurn === dpBal ? 1 : 2;
+  const maxSizeCount = 32 + zeroBurnSizes;
+  if (
+    section.size_count < section.reference_megapool_inflow_count + zeroBurnSizes ||
+    section.size_count > section.reference_megapool_inflow_count + maxDistinctAdded ||
+    section.size_count > maxSizeCount ||
+    section.base_fee_count > 16 ||
+    section.frontier_cell_count !== section.size_count * section.base_fee_count ||
+    section.dual_2tx_winning_frontier_cell_count +
+      section.ekubo_winning_frontier_cell_count +
+      section.wsteth_winning_frontier_cell_count +
+      section.unprofitable_frontier_cell_count !== section.frontier_cell_count
+  ) {
+    return false;
+  }
+  return !(
+    ((section.live_winner === "dual_deep_sequential_2tx" ||
+      section.naive_deposit_pool_winner === "dual_deep_sequential_2tx") &&
+      section.dual_2tx_winning_frontier_cell_count < 1) ||
+    ((section.live_winner === "ekubo_direct_only" ||
+      section.naive_deposit_pool_winner === "ekubo_direct_only") &&
+      section.ekubo_winning_frontier_cell_count < 1) ||
+    ((section.live_winner === "wsteth_two_hop_only" ||
+      section.naive_deposit_pool_winner === "wsteth_two_hop_only") &&
+      section.wsteth_winning_frontier_cell_count < 1) ||
+    ((section.live_winner === "none_profitable" ||
+      section.naive_deposit_pool_winner === "none_profitable") &&
+      section.unprofitable_frontier_cell_count < 1) ||
+    (zeroBurnSizes > 0 &&
+      section.unprofitable_frontier_cell_count < zeroBurnSizes * section.base_fee_count) ||
+    (smallDual !== null && section.dual_2tx_winning_frontier_cell_count < 1) ||
+    (smallProf !== null &&
+      section.dual_2tx_winning_frontier_cell_count +
+        section.ekubo_winning_frontier_cell_count +
+        section.wsteth_winning_frontier_cell_count < 1)
+  );
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -10127,6 +10621,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_saturn_el_balance_watch", isValidSaturnElBalanceWatch],
     ["reth_saturn_joint_watch", isValidSaturnJointWatch],
     ["reth_live_deposit_regime", isValidLiveDepositRegime],
+    ["reth_burnable_collateral_regime", isValidBurnableCollateralRegime],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -10547,6 +11042,7 @@ function renderRethBurn(rethBurn) {
   const sebw = rethBurn.reth_saturn_el_balance_watch ?? null;
   const sjw = rethBurn.reth_saturn_joint_watch ?? null;
   const ldr = rethBurn.reth_live_deposit_regime ?? null;
+  const bcr = rethBurn.reth_burnable_collateral_regime ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -10574,7 +11070,8 @@ function renderRethBurn(rethBurn) {
     suw?.available ||
     sebw?.available ||
     sjw?.available ||
-    ldr?.available
+    ldr?.available ||
+    bcr?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -11249,6 +11746,44 @@ function renderRethBurn(rethBurn) {
       {
         label: "Live DepositPool Regime (Tick-Gas / Frontier / Rust / Safety)",
         value: `tick_gas=${tickGasText} · 0d=${fmtInt(ldr.ekubo_0d_gas)}/${fmtInt(ldr.wsteth_two_hop_0d_gas)}/${fmtInt(ldr.sequential_2tx_gas)} · frontier=${fmtInt(ldr.deposit_size_count)}x${fmtInt(ldr.base_fee_count)}=${fmtInt(ldr.frontier_cell_count)} (2tx=${fmtInt(ldr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(ldr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(ldr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(ldr.unprofitable_frontier_cell_count)}) · ${ldr.compute_backend} ${fmtInt(ldr.rust_eval_elapsed_us)} µs (parity=${ldr.python_parity_verified}) · USD 0 · observation_only=${ldr.observation_only}`,
+      },
+    );
+  }
+  if (bcr?.available) {
+    const nodeQueueText = bcr.deposit_pool_node_balance_wei !== null
+      ? `${formatWeiToEth6(bcr.deposit_pool_node_balance_wei)} ETH`
+      : "n/a";
+    const legacyPhantomText = bcr.legacy_excess_phantom_wei !== null
+      ? `${formatWeiToEth6(bcr.legacy_excess_phantom_wei)} ETH`
+      : "n/a";
+    const crossoverText = bcr.dual_vs_single_crossover_base_fee_wei !== null
+      ? `${formatWeiToGwei3(bcr.dual_vs_single_crossover_base_fee_wei)} Gwei (ref=${bcr.crossover_reference_single_route})`
+      : `n/a (ref=${bcr.crossover_reference_single_route ?? "none"})`;
+    const smallProfText = bcr.smallest_profitable_megapool_inflow_wei !== null
+      ? `${formatWeiToEth6(bcr.smallest_profitable_megapool_inflow_wei)} ETH`
+      : "n/a";
+    const smallDualText = bcr.smallest_dual_2tx_winning_megapool_inflow_wei !== null
+      ? `${formatWeiToEth6(bcr.smallest_dual_2tx_winning_megapool_inflow_wei)} ETH`
+      : "n/a";
+    const tickGasText = bcr.dynamic_tick_gas_enabled
+      ? `ON (${fmtInt(bcr.ekubo_per_crossed_tick_gas)}/${fmtInt(bcr.wsteth_per_crossed_tick_gas)} gas/tick)`
+      : "OFF (0/0 gas/tick)";
+    statsCards.push(
+      {
+        label: "Burnable Collateral Regime (RocketStorage / 0-Wei Conservation / Queue-Lock)",
+        value: `RocketStorage dp=${short(bcr.resolved_deposit_pool_address, 10)} vs legacy=${short(bcr.legacy_deposit_pool_address, 10)} (upgraded=${bcr.deposit_pool_upgraded_from_legacy}) · getTotalCollateral=${formatWeiToEth6(bcr.immediately_burnable_eth_wei)} ETH (${formatWeiToEth6(bcr.max_burnable_reth_wei)} rETH, 0-wei conservation=${bcr.conservation_verified}) · queue_locked=${formatWeiToEth6(bcr.queue_locked_deposit_pool_wei)}/${formatWeiToEth6(bcr.deposit_pool_balance_wei)} ETH (excess=${formatWeiToEth6(bcr.deposit_pool_excess_balance_wei)} ETH, node_queue=${nodeQueueText})`,
+      },
+      {
+        label: "Burnable Collateral Regime (Phantom Liquidity Trap / Legacy Stale / Actionability)",
+        value: `phantom_trap=${bcr.phantom_liquidity_trap_detected} (overstatement=+${formatWeiToEth6(bcr.phantom_profit_overstatement_wei)} ETH, naive=${bcr.naive_deposit_pool_winner} ${formatSignedWeiToEth6(bcr.naive_deposit_pool_net_profit_wei)} ETH) · legacy_stale_phantom=${bcr.legacy_stale_address_phantom_detected} (${legacyPhantomText}) · blk ${fmtInt(bcr.block_number)} @ ${formatWeiToGwei3(bcr.effective_base_fee_wei)} Gwei · actionability=${bcr.immediate_actionability} · winner=${bcr.live_winner} (${formatSignedWeiToEth6(bcr.live_net_profit_wei)} ETH)`,
+      },
+      {
+        label: "Burnable Collateral Regime (Breakevens / Crossover / Megapool Inflow Floors)",
+        value: `BE overall=${formatWeiToGwei3(bcr.breakeven_base_fee_wei)} / Ekubo=${formatWeiToGwei3(bcr.ekubo_breakeven_base_fee_wei)} / wstETH=${formatWeiToGwei3(bcr.wsteth_breakeven_base_fee_wei)} / 2-tx=${formatWeiToGwei3(bcr.dual_2tx_breakeven_base_fee_wei)} Gwei · crossover=${crossoverText} · 2-tx gain=${formatSignedWeiToEth6(bcr.dual_2tx_gain_vs_best_single_wei)} ETH · min_prof_mp=${smallProfText} · min_2tx_mp=${smallDualText}`,
+      },
+      {
+        label: "Burnable Collateral Regime (Tick-Gas / Frontier / Rust / Safety)",
+        value: `tick_gas=${tickGasText} · 0d=${fmtInt(bcr.ekubo_0d_gas)}/${fmtInt(bcr.wsteth_two_hop_0d_gas)}/${fmtInt(bcr.sequential_2tx_gas)} · frontier=${fmtInt(bcr.size_count)}x${fmtInt(bcr.base_fee_count)}=${fmtInt(bcr.frontier_cell_count)} (2tx=${fmtInt(bcr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(bcr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(bcr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(bcr.unprofitable_frontier_cell_count)}) · ${bcr.compute_backend} ${fmtInt(bcr.rust_eval_elapsed_us)} µs (parity=${bcr.python_parity_verified}) · USD 0 · observation_only=${bcr.observation_only}`,
       },
     );
   }
@@ -12938,6 +13473,109 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Live DepositPool Exact-Size Regime: Not loaded");
       tableRows.push([
         esc("Live DepositPool Regime"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (bcr?.available) {
+      const nodeQueueDetail = bcr.deposit_pool_node_balance_wei !== null
+        ? `${formatWeiToEth6(bcr.deposit_pool_node_balance_wei)} ETH`
+        : "n/a";
+      const legacyExcessDetail = bcr.legacy_deposit_pool_excess_balance_wei !== null
+        ? `${formatWeiToEth6(bcr.legacy_deposit_pool_excess_balance_wei)} ETH (phantom=${formatWeiToEth6(bcr.legacy_excess_phantom_wei)} ETH)`
+        : "n/a";
+      const crossoverDetail = bcr.dual_vs_single_crossover_base_fee_wei !== null
+        ? `${formatWeiToGwei3(bcr.dual_vs_single_crossover_base_fee_wei)} Gwei (ref=${bcr.crossover_reference_single_route})`
+        : `n/a (ref=${bcr.crossover_reference_single_route ?? "none"})`;
+      const naiveCrossoverDetail = bcr.naive_deposit_pool_dual_vs_single_crossover_base_fee_wei !== null
+        ? `${formatWeiToGwei3(bcr.naive_deposit_pool_dual_vs_single_crossover_base_fee_wei)} Gwei`
+        : "n/a";
+      const smallProfDetail = bcr.smallest_profitable_megapool_inflow_wei !== null
+        ? `${formatWeiToEth6(bcr.smallest_profitable_megapool_inflow_wei)} ETH`
+        : "n/a";
+      const smallDualDetail = bcr.smallest_dual_2tx_winning_megapool_inflow_wei !== null
+        ? `${formatWeiToEth6(bcr.smallest_dual_2tx_winning_megapool_inflow_wei)} ETH`
+        : "n/a";
+      const bcrCollText = [
+        `blk=${fmtInt(bcr.block_number)}`,
+        `baseFee=${formatWeiToGwei3(bcr.effective_base_fee_wei)} Gwei`,
+        `RocketStorage(${short(bcr.rocket_storage_address, 10)})->dp=${short(bcr.resolved_deposit_pool_address, 10)} (legacy=${short(bcr.legacy_deposit_pool_address, 10)}, upgraded=${bcr.deposit_pool_upgraded_from_legacy})`,
+        `getTotalCollateral=${formatWeiToEth6(bcr.immediately_burnable_eth_wei)} ETH (${formatWeiToEth6(bcr.max_burnable_reth_wei)} rETH, rETH_eth=${formatWeiToEth6(bcr.reth_contract_eth_balance_wei)} ETH, dp_excess=${formatWeiToEth6(bcr.deposit_pool_excess_balance_wei)} ETH, 0-wei conservation=${bcr.conservation_verified})`,
+        `dp_bal=${formatWeiToEth6(bcr.deposit_pool_balance_wei)} ETH (queue_locked=${formatWeiToEth6(bcr.queue_locked_deposit_pool_wei)} ETH, node_queue=${nodeQueueDetail}, src=${bcr.collateral_source})`,
+      ].join(" · ");
+      const bcrPhantomText = [
+        `actionability=${bcr.immediate_actionability}`,
+        `winner=${bcr.live_winner} (${formatSignedWeiToEth6(bcr.live_net_profit_wei)} ETH)`,
+        `best_single=${bcr.best_single_tx_route} (${formatSignedWeiToEth6(bcr.best_single_tx_net_profit_wei)} ETH)`,
+        `dual_2tx=${formatSignedWeiToEth6(bcr.dual_2tx_net_profit_wei)} ETH (gain=${formatSignedWeiToEth6(bcr.dual_2tx_gain_vs_best_single_wei)} ETH)`,
+        `phantom_trap=${bcr.phantom_liquidity_trap_detected} (overstatement=+${formatWeiToEth6(bcr.phantom_profit_overstatement_wei)} ETH, naive=${bcr.naive_deposit_pool_winner} ${formatSignedWeiToEth6(bcr.naive_deposit_pool_net_profit_wei)} ETH, naive_BE=${formatWeiToGwei3(bcr.naive_deposit_pool_breakeven_base_fee_wei)} Gwei, naive_xover=${naiveCrossoverDetail})`,
+        `legacy_stale_phantom=${bcr.legacy_stale_address_phantom_detected} (legacy_excess=${legacyExcessDetail})`,
+      ].join(" · ");
+      const bcrFrontierText = [
+        `BE(overall/ek/ws/2tx)=${formatWeiToGwei3(bcr.breakeven_base_fee_wei)}/${formatWeiToGwei3(bcr.ekubo_breakeven_base_fee_wei)}/${formatWeiToGwei3(bcr.wsteth_breakeven_base_fee_wei)}/${formatWeiToGwei3(bcr.dual_2tx_breakeven_base_fee_wei)} Gwei`,
+        `crossover=${crossoverDetail}`,
+        `min_prof_mp=${smallProfDetail}`,
+        `min_2tx_mp=${smallDualDetail}`,
+        `tick_gas=${bcr.dynamic_tick_gas_enabled} (${fmtInt(bcr.ekubo_per_crossed_tick_gas)}/${fmtInt(bcr.wsteth_per_crossed_tick_gas)} gas/tick)`,
+        `frontier=${fmtInt(bcr.size_count)}x${fmtInt(bcr.base_fee_count)}=${fmtInt(bcr.frontier_cell_count)} (2tx=${fmtInt(bcr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(bcr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(bcr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(bcr.unprofitable_frontier_cell_count)})`,
+        `rust=${fmtInt(bcr.rust_eval_elapsed_us)} µs (${bcr.compute_backend}, parity=${bcr.python_parity_verified})`,
+        `reqs=${fmtInt(bcr.capture_requests_used)} (${bcr.capture_mode})`,
+        "USD 0",
+        `observation_only=${bcr.observation_only}`,
+      ].join(" · ");
+      detailLines.push(
+        `Saturn-1 Burnable Collateral Regime [${shadowNonDirectBadge}] · ${bcrCollText} · sha256=${short(bcr.report_sha256, 12)}`
+      );
+      detailLines.push(`Saturn-1 Burnable Collateral Phantom & Actionability: ${bcrPhantomText}`);
+      detailLines.push(`Saturn-1 Burnable Collateral Frontier & Tick-Gas: ${bcrFrontierText}`);
+      tableRows.push(
+        [
+          esc("Burnable Collateral Regime (RocketStorage / 0-Wei Conservation)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`0-wei conservation=${bcr.conservation_verified}`),
+            badgeHtml(`dp_upgraded=${bcr.deposit_pool_upgraded_from_legacy}`),
+            badgeHtml(bcr.immediate_actionability),
+            badgeHtml(`observation_only=${bcr.observation_only}`),
+          ].join(" "),
+          `${esc(bcrCollText)} · ${digestHtml(bcr.report_sha256)}`,
+        ],
+        [
+          esc("Burnable Collateral Regime (Phantom Liquidity / Legacy Stale Trap)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(
+              bcr.phantom_liquidity_trap_detected
+                ? "WARN: phantom_liquidity_trap"
+                : "phantom_trap=false"
+            ),
+            badgeHtml(
+              bcr.legacy_stale_address_phantom_detected
+                ? "WARN: legacy_stale_phantom"
+                : "legacy_stale_phantom=false"
+            ),
+            badgeHtml(`overstatement=+${formatWeiToEth6(bcr.phantom_profit_overstatement_wei)} ETH`),
+            badgeHtml(`naive=${bcr.naive_deposit_pool_winner}`),
+          ].join(" "),
+          esc(bcrPhantomText),
+        ],
+        [
+          esc("Burnable Collateral Regime (Megapool Inflow Frontier / Tick-Gas)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`tick_gas=${bcr.dynamic_tick_gas_enabled}`),
+            badgeHtml(`2tx_cells=${fmtInt(bcr.dual_2tx_winning_frontier_cell_count)}/${fmtInt(bcr.frontier_cell_count)}`),
+            badgeHtml(`${fmtInt(bcr.rust_eval_elapsed_us)} µs`),
+            badgeHtml("USD 0"),
+          ].join(" "),
+          esc(bcrFrontierText),
+        ],
+      );
+    } else if (bcr !== null) {
+      detailLines.push("Saturn-1 Burnable Collateral Regime: Not loaded");
+      tableRows.push([
+        esc("Burnable Collateral Regime"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);
