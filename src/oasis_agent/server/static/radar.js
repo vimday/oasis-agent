@@ -2191,6 +2191,107 @@ const saturnJointWatchSummaryKeys = [
   "next_recommended_check_seconds",
   "next_recommended_check_utc",
 ];
+const liveDepositRegimeSchema = "oasis.reth-live-deposit-regime.v1";
+const liveDepositRegimeDepositPoolAddress = "0xdd3f50f8a6cafbe9b31a427582963f465e745af8";
+const liveDepositRegimeCaptureModes = new Set([
+  "offline_snapshots",
+  "live_same_block_multicall3",
+]);
+const liveDepositRegimeComputeBackends = new Set([
+  "rust_compiled_ffi",
+  "python_fallback",
+]);
+const liveDepositRegimeDepositPoolSources = new Set([
+  "explicit_parameter",
+  "el_balance_watch_report",
+  "live_multicall3_get_balance",
+]);
+const liveDepositRegimeActionabilities = new Set([
+  "zero_deposit_pool",
+  "unprofitable_at_live_base_fee",
+  "profitable_single_tx_ekubo",
+  "profitable_single_tx_wsteth",
+  "profitable_dual_deep_2tx",
+]);
+const liveDepositRegimeDeployableWinners = new Set([
+  "ekubo_direct_only",
+  "wsteth_two_hop_only",
+  "dual_deep_sequential_2tx",
+  "none_profitable",
+]);
+const liveDepositRegimeSingleRoutes = new Set([
+  "ekubo_direct_only",
+  "wsteth_two_hop_only",
+  "none_profitable",
+]);
+const liveDepositRegimeCrossoverRoutes = new Set([
+  "ekubo_direct_only",
+  "wsteth_two_hop_only",
+]);
+const liveDepositRegimeEmptyNonAuthFields = [
+  "schema",
+  "report_sha256",
+  "capture_mode",
+  "compute_backend",
+  "python_parity_verified",
+  "deposit_pool_source",
+  "deposit_pool_address",
+  "capture_requests_used",
+  "rpc_cost_usd_micros",
+  "block_number",
+  "block_hash",
+  "block_timestamp",
+  "effective_base_fee_wei",
+  "pinned_base_fee_wei",
+  "exchange_rate_wad",
+  "same_block_verified",
+  "dynamic_tick_gas_enabled",
+  "ekubo_per_crossed_tick_gas",
+  "wsteth_per_crossed_tick_gas",
+  "ekubo_0d_gas",
+  "wsteth_two_hop_0d_gas",
+  "sequential_2tx_gas",
+  "live_deposit_pool_wei",
+  "max_burnable_reth_wei",
+  "live_actionability",
+  "live_winner",
+  "live_net_profit_wei",
+  "best_single_tx_route",
+  "best_single_tx_net_profit_wei",
+  "dual_2tx_net_profit_wei",
+  "dual_2tx_gain_vs_best_single_wei",
+  "ekubo_breakeven_base_fee_wei",
+  "wsteth_breakeven_base_fee_wei",
+  "dual_2tx_breakeven_base_fee_wei",
+  "breakeven_base_fee_wei",
+  "crossover_reference_single_route",
+  "dual_vs_single_crossover_base_fee_wei",
+  "smallest_profitable_reference_deposit_wei",
+  "smallest_dual_2tx_winning_reference_deposit_wei",
+  "deposit_size_count",
+  "reference_deposit_count",
+  "base_fee_count",
+  "frontier_cell_count",
+  "dual_2tx_winning_frontier_cell_count",
+  "ekubo_winning_frontier_cell_count",
+  "wsteth_winning_frontier_cell_count",
+  "unprofitable_frontier_cell_count",
+  "rust_eval_elapsed_us",
+  "shadow_only",
+  "observation_only",
+];
+const liveDepositRegimeSectionKeys = [
+  "available",
+  ...liveDepositRegimeEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const liveDepositRegimeLowerHash32Pattern = /^0x[0-9a-f]{64}$/;
+const liveDepositRegimeZeroHash32 = "0x" + "0".repeat(64);
+const liveDepositRegimeUint256Max = (1n << 256n) - 1n;
+const liveDepositRegimeWad = 1_000_000_000_000_000_000n;
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -9735,6 +9836,268 @@ function isValidSaturnJointWatch(section) {
   );
 }
 
+function classifyLiveDepositRegimeActionability(liveDp, maxBurn, liveWinner) {
+  if (liveDp === 0n || maxBurn === 0n) return "zero_deposit_pool";
+  if (liveWinner === "none_profitable") return "unprofitable_at_live_base_fee";
+  if (liveWinner === "ekubo_direct_only") return "profitable_single_tx_ekubo";
+  if (liveWinner === "wsteth_two_hop_only") return "profitable_single_tx_wsteth";
+  if (liveWinner === "dual_deep_sequential_2tx") return "profitable_dual_deep_2tx";
+  return null;
+}
+
+function isValidLiveDepositRegime(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return liveDepositRegimeEmptyNonAuthFields.every(
+      key => section[key] === null || section[key] === undefined,
+    );
+  }
+  if (!hasExactKeys(section, liveDepositRegimeSectionKeys)) return false;
+  if (
+    section.schema !== liveDepositRegimeSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.capture_mode !== "string" ||
+    !liveDepositRegimeCaptureModes.has(section.capture_mode) ||
+    typeof section.compute_backend !== "string" ||
+    !liveDepositRegimeComputeBackends.has(section.compute_backend) ||
+    typeof section.python_parity_verified !== "boolean" ||
+    typeof section.deposit_pool_source !== "string" ||
+    !liveDepositRegimeDepositPoolSources.has(section.deposit_pool_source) ||
+    section.deposit_pool_address !== liveDepositRegimeDepositPoolAddress ||
+    !isNonNegSafeInt(section.capture_requests_used)
+  ) {
+    return false;
+  }
+  if (section.capture_mode === "offline_snapshots") {
+    if (section.capture_requests_used !== 0) return false;
+  } else if (section.capture_requests_used < 1) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.block_number) ||
+    typeof section.block_hash !== "string" ||
+    !liveDepositRegimeLowerHash32Pattern.test(section.block_hash) ||
+    section.block_hash === liveDepositRegimeZeroHash32 ||
+    (section.block_timestamp !== null && !isPosSafeInt(section.block_timestamp)) ||
+    section.same_block_verified !== true ||
+    !isUintStr(section.effective_base_fee_wei) ||
+    (section.pinned_base_fee_wei !== null && !isUintStr(section.pinned_base_fee_wei)) ||
+    typeof section.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(section.exchange_rate_wad)
+  ) {
+    return false;
+  }
+  const effBf = BigInt(section.effective_base_fee_wei);
+  const pinnedBf = section.pinned_base_fee_wei === null ? null : BigInt(section.pinned_base_fee_wei);
+  const exRate = BigInt(section.exchange_rate_wad);
+  if (
+    effBf > liveDepositRegimeUint256Max ||
+    (pinnedBf !== null && pinnedBf > liveDepositRegimeUint256Max) ||
+    exRate > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  if (
+    typeof section.dynamic_tick_gas_enabled !== "boolean" ||
+    !isNonNegSafeInt(section.ekubo_per_crossed_tick_gas) ||
+    section.ekubo_per_crossed_tick_gas > 200_000 ||
+    !isNonNegSafeInt(section.wsteth_per_crossed_tick_gas) ||
+    section.wsteth_per_crossed_tick_gas > 200_000 ||
+    section.dynamic_tick_gas_enabled !==
+      (section.ekubo_per_crossed_tick_gas > 0 || section.wsteth_per_crossed_tick_gas > 0) ||
+    !isPosSafeInt(section.ekubo_0d_gas) ||
+    section.ekubo_0d_gas < 21_000 ||
+    !isPosSafeInt(section.wsteth_two_hop_0d_gas) ||
+    section.wsteth_two_hop_0d_gas < 21_000 ||
+    !isPosSafeInt(section.sequential_2tx_gas) ||
+    section.sequential_2tx_gas < 42_000
+  ) {
+    return false;
+  }
+  if (
+    !isUintStr(section.live_deposit_pool_wei) ||
+    !isUintStr(section.max_burnable_reth_wei) ||
+    typeof section.live_actionability !== "string" ||
+    !liveDepositRegimeActionabilities.has(section.live_actionability) ||
+    typeof section.live_winner !== "string" ||
+    !liveDepositRegimeDeployableWinners.has(section.live_winner) ||
+    typeof section.best_single_tx_route !== "string" ||
+    !liveDepositRegimeSingleRoutes.has(section.best_single_tx_route) ||
+    !isUintStr(section.live_net_profit_wei) ||
+    !isUintStr(section.best_single_tx_net_profit_wei) ||
+    !isSignedIntStr(section.dual_2tx_net_profit_wei) ||
+    !isSignedIntStr(section.dual_2tx_gain_vs_best_single_wei) ||
+    !isUintStr(section.ekubo_breakeven_base_fee_wei) ||
+    !isUintStr(section.wsteth_breakeven_base_fee_wei) ||
+    !isUintStr(section.dual_2tx_breakeven_base_fee_wei) ||
+    !isUintStr(section.breakeven_base_fee_wei)
+  ) {
+    return false;
+  }
+  const liveDp = BigInt(section.live_deposit_pool_wei);
+  const maxBurn = BigInt(section.max_burnable_reth_wei);
+  if (liveDp > liveDepositRegimeUint256Max || maxBurn > liveDepositRegimeUint256Max) return false;
+  if (maxBurn !== (liveDp * liveDepositRegimeWad) / exRate) return false;
+  const expAct = classifyLiveDepositRegimeActionability(liveDp, maxBurn, section.live_winner);
+  if (section.live_actionability !== expAct) return false;
+
+  const liveNet = BigInt(section.live_net_profit_wei);
+  const bsNet = BigInt(section.best_single_tx_net_profit_wei);
+  const dualNet = BigInt(section.dual_2tx_net_profit_wei);
+  const dualGain = BigInt(section.dual_2tx_gain_vs_best_single_wei);
+  if (section.best_single_tx_route === "none_profitable" && bsNet !== 0n) return false;
+  if (section.live_winner === "none_profitable") {
+    if (
+      section.best_single_tx_route !== "none_profitable" ||
+      liveNet !== 0n ||
+      bsNet !== 0n ||
+      dualGain !== 0n
+    ) {
+      return false;
+    }
+  } else if (section.live_winner === "dual_deep_sequential_2tx") {
+    if (
+      liveNet !== dualNet ||
+      dualGain !== dualNet - bsNet ||
+      (section.best_single_tx_route !== "none_profitable" && dualGain <= 0n)
+    ) {
+      return false;
+    }
+  } else {
+    if (
+      section.best_single_tx_route !== section.live_winner ||
+      liveNet !== bsNet ||
+      dualNet > bsNet ||
+      (dualNet < 0n && dualGain !== -bsNet) ||
+      (dualNet >= 0n && dualGain !== dualNet - bsNet && dualGain !== -bsNet)
+    ) {
+      return false;
+    }
+  }
+
+  const ekBe = BigInt(section.ekubo_breakeven_base_fee_wei);
+  const wsBe = BigInt(section.wsteth_breakeven_base_fee_wei);
+  const dualBe = BigInt(section.dual_2tx_breakeven_base_fee_wei);
+  const overallBe = BigInt(section.breakeven_base_fee_wei);
+  const maxBe = (ekBe >= wsBe ? ekBe : wsBe) >= dualBe
+    ? (ekBe >= wsBe ? ekBe : wsBe)
+    : dualBe;
+  if (overallBe !== maxBe || overallBe > liveDepositRegimeUint256Max) return false;
+
+  const crossRef = section.crossover_reference_single_route;
+  if (
+    crossRef !== null &&
+    (typeof crossRef !== "string" || !liveDepositRegimeCrossoverRoutes.has(crossRef))
+  ) {
+    return false;
+  }
+  if (
+    liveDepositRegimeCrossoverRoutes.has(section.best_single_tx_route) &&
+    crossRef !== section.best_single_tx_route
+  ) {
+    return false;
+  }
+  const crossBfStr = section.dual_vs_single_crossover_base_fee_wei;
+  if (crossBfStr !== null) {
+    if (crossRef === null || !isUintStr(crossBfStr) || BigInt(crossBfStr) > liveDepositRegimeUint256Max) {
+      return false;
+    }
+  }
+  if (
+    maxBurn === 0n &&
+    (section.live_winner !== "none_profitable" ||
+      dualNet !== 0n ||
+      overallBe !== 0n ||
+      crossRef !== null ||
+      crossBfStr !== null)
+  ) {
+    return false;
+  }
+
+  const smallProf = section.smallest_profitable_reference_deposit_wei;
+  const smallDual = section.smallest_dual_2tx_winning_reference_deposit_wei;
+  if (
+    smallProf !== null &&
+    (typeof smallProf !== "string" ||
+      !posUintStrPattern.test(smallProf) ||
+      BigInt(smallProf) > liveDepositRegimeUint256Max)
+  ) {
+    return false;
+  }
+  if (smallDual !== null) {
+    if (
+      typeof smallDual !== "string" ||
+      !posUintStrPattern.test(smallDual) ||
+      BigInt(smallDual) > liveDepositRegimeUint256Max ||
+      smallProf === null ||
+      BigInt(smallProf) > BigInt(smallDual)
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    !isPosSafeInt(section.deposit_size_count) ||
+    !isPosSafeInt(section.reference_deposit_count) ||
+    !isPosSafeInt(section.base_fee_count) ||
+    !isPosSafeInt(section.frontier_cell_count) ||
+    !isNonNegSafeInt(section.dual_2tx_winning_frontier_cell_count) ||
+    !isNonNegSafeInt(section.ekubo_winning_frontier_cell_count) ||
+    !isNonNegSafeInt(section.wsteth_winning_frontier_cell_count) ||
+    !isNonNegSafeInt(section.unprofitable_frontier_cell_count) ||
+    !isNonNegSafeInt(section.rust_eval_elapsed_us)
+  ) {
+    return false;
+  }
+  const maxDepCount = maxBurn === 0n ? 33 : 32;
+  if (
+    section.deposit_size_count < section.reference_deposit_count ||
+    section.deposit_size_count > section.reference_deposit_count + 1 ||
+    section.deposit_size_count > maxDepCount ||
+    section.base_fee_count > 16 ||
+    section.frontier_cell_count !== section.deposit_size_count * section.base_fee_count ||
+    section.dual_2tx_winning_frontier_cell_count +
+      section.ekubo_winning_frontier_cell_count +
+      section.wsteth_winning_frontier_cell_count +
+      section.unprofitable_frontier_cell_count !== section.frontier_cell_count
+  ) {
+    return false;
+  }
+  return !(
+    (section.live_winner === "dual_deep_sequential_2tx" &&
+      section.dual_2tx_winning_frontier_cell_count < 1) ||
+    (section.live_winner === "ekubo_direct_only" &&
+      section.ekubo_winning_frontier_cell_count < 1) ||
+    (section.live_winner === "wsteth_two_hop_only" &&
+      section.wsteth_winning_frontier_cell_count < 1) ||
+    (section.live_winner === "none_profitable" &&
+      section.unprofitable_frontier_cell_count < 1) ||
+    (maxBurn === 0n && section.unprofitable_frontier_cell_count < section.base_fee_count) ||
+    (smallDual !== null && section.dual_2tx_winning_frontier_cell_count < 1) ||
+    (smallProf !== null &&
+      section.dual_2tx_winning_frontier_cell_count +
+        section.ekubo_winning_frontier_cell_count +
+        section.wsteth_winning_frontier_cell_count < 1)
+  );
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -9763,6 +10126,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_saturn_unlock_watcher", isValidSaturnUnlockWatcher],
     ["reth_saturn_el_balance_watch", isValidSaturnElBalanceWatch],
     ["reth_saturn_joint_watch", isValidSaturnJointWatch],
+    ["reth_live_deposit_regime", isValidLiveDepositRegime],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -10182,6 +10546,7 @@ function renderRethBurn(rethBurn) {
   const suw = rethBurn.reth_saturn_unlock_watcher ?? null;
   const sebw = rethBurn.reth_saturn_el_balance_watch ?? null;
   const sjw = rethBurn.reth_saturn_joint_watch ?? null;
+  const ldr = rethBurn.reth_live_deposit_regime ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -10208,7 +10573,8 @@ function renderRethBurn(rethBurn) {
     ddsm?.available ||
     suw?.available ||
     sebw?.available ||
-    sjw?.available
+    sjw?.available ||
+    ldr?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -10855,6 +11221,34 @@ function renderRethBurn(rethBurn) {
       {
         label: "Saturn-1 CL+EL Joint Rolling Watch (Earliest Unlock / Budget / Safety)",
         value: `earliest ${earliestText} · next_check=${s.next_recommended_check_utc} (${formatCountdownSeconds(s.next_recommended_check_seconds)}) · total_requests_used=${fmtInt(prov.total_requests_used)} (${fmtInt(prov.beacon_requests_used)} CL + ${fmtInt(prov.el_requests_used)} EL, ${prov.capture_mode}) · USD 0 · observation_only=${sjw.observation_only}`,
+      },
+    );
+  }
+  if (ldr?.available) {
+    const crossoverText = ldr.dual_vs_single_crossover_base_fee_wei !== null
+      ? `${formatWeiToGwei3(ldr.dual_vs_single_crossover_base_fee_wei)} Gwei (ref=${ldr.crossover_reference_single_route})`
+      : `n/a (ref=${ldr.crossover_reference_single_route ?? "none"})`;
+    const smallProfText = ldr.smallest_profitable_reference_deposit_wei !== null
+      ? `${formatWeiToEth6(ldr.smallest_profitable_reference_deposit_wei)} ETH`
+      : "n/a";
+    const smallDualText = ldr.smallest_dual_2tx_winning_reference_deposit_wei !== null
+      ? `${formatWeiToEth6(ldr.smallest_dual_2tx_winning_reference_deposit_wei)} ETH`
+      : "n/a";
+    const tickGasText = ldr.dynamic_tick_gas_enabled
+      ? `ON (${fmtInt(ldr.ekubo_per_crossed_tick_gas)}/${fmtInt(ldr.wsteth_per_crossed_tick_gas)} gas/tick)`
+      : "OFF (0/0 gas/tick)";
+    statsCards.push(
+      {
+        label: "Live DepositPool Regime (Block / Balance / Actionability)",
+        value: `RocketDepositPool ${formatWeiToEth6(ldr.live_deposit_pool_wei)} ETH (${formatWeiToEth6(ldr.max_burnable_reth_wei)} rETH) · blk ${fmtInt(ldr.block_number)} @ ${formatWeiToGwei3(ldr.effective_base_fee_wei)} Gwei · actionability=${ldr.live_actionability} · winner=${ldr.live_winner} (${formatSignedWeiToEth6(ldr.live_net_profit_wei)} ETH)`,
+      },
+      {
+        label: "Live DepositPool Regime (Breakevens / 2-Tx Crossover / Floors)",
+        value: `BE overall=${formatWeiToGwei3(ldr.breakeven_base_fee_wei)} / Ekubo=${formatWeiToGwei3(ldr.ekubo_breakeven_base_fee_wei)} / wstETH=${formatWeiToGwei3(ldr.wsteth_breakeven_base_fee_wei)} / 2-tx=${formatWeiToGwei3(ldr.dual_2tx_breakeven_base_fee_wei)} Gwei · crossover=${crossoverText} · 2-tx gain=${formatSignedWeiToEth6(ldr.dual_2tx_gain_vs_best_single_wei)} ETH · min_prof_ref=${smallProfText} · min_2tx_ref=${smallDualText}`,
+      },
+      {
+        label: "Live DepositPool Regime (Tick-Gas / Frontier / Rust / Safety)",
+        value: `tick_gas=${tickGasText} · 0d=${fmtInt(ldr.ekubo_0d_gas)}/${fmtInt(ldr.wsteth_two_hop_0d_gas)}/${fmtInt(ldr.sequential_2tx_gas)} · frontier=${fmtInt(ldr.deposit_size_count)}x${fmtInt(ldr.base_fee_count)}=${fmtInt(ldr.frontier_cell_count)} (2tx=${fmtInt(ldr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(ldr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(ldr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(ldr.unprofitable_frontier_cell_count)}) · ${ldr.compute_backend} ${fmtInt(ldr.rust_eval_elapsed_us)} µs (parity=${ldr.python_parity_verified}) · USD 0 · observation_only=${ldr.observation_only}`,
       },
     );
   }
@@ -12477,6 +12871,73 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Saturn-1 CL+EL Joint Rolling Watch: Not loaded");
       tableRows.push([
         esc("Saturn-1 CL+EL Joint Rolling Watch"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (ldr?.available) {
+      const crossoverDetail = ldr.dual_vs_single_crossover_base_fee_wei !== null
+        ? `${formatWeiToGwei3(ldr.dual_vs_single_crossover_base_fee_wei)} Gwei (ref=${ldr.crossover_reference_single_route})`
+        : `n/a (ref=${ldr.crossover_reference_single_route ?? "none"})`;
+      const smallProfDetail = ldr.smallest_profitable_reference_deposit_wei !== null
+        ? `${formatWeiToEth6(ldr.smallest_profitable_reference_deposit_wei)} ETH`
+        : "n/a";
+      const smallDualDetail = ldr.smallest_dual_2tx_winning_reference_deposit_wei !== null
+        ? `${formatWeiToEth6(ldr.smallest_dual_2tx_winning_reference_deposit_wei)} ETH`
+        : "n/a";
+      const ldrLiveText = [
+        `blk=${fmtInt(ldr.block_number)}`,
+        `baseFee=${formatWeiToGwei3(ldr.effective_base_fee_wei)} Gwei`,
+        `RocketDepositPool=${formatWeiToEth6(ldr.live_deposit_pool_wei)} ETH (${formatWeiToEth6(ldr.max_burnable_reth_wei)} rETH, src=${ldr.deposit_pool_source})`,
+        `actionability=${ldr.live_actionability}`,
+        `winner=${ldr.live_winner} (${formatSignedWeiToEth6(ldr.live_net_profit_wei)} ETH)`,
+        `best_single=${ldr.best_single_tx_route} (${formatSignedWeiToEth6(ldr.best_single_tx_net_profit_wei)} ETH)`,
+        `dual_2tx=${formatSignedWeiToEth6(ldr.dual_2tx_net_profit_wei)} ETH (gain=${formatSignedWeiToEth6(ldr.dual_2tx_gain_vs_best_single_wei)} ETH)`,
+      ].join(" · ");
+      const ldrFrontierText = [
+        `BE(overall/ek/ws/2tx)=${formatWeiToGwei3(ldr.breakeven_base_fee_wei)}/${formatWeiToGwei3(ldr.ekubo_breakeven_base_fee_wei)}/${formatWeiToGwei3(ldr.wsteth_breakeven_base_fee_wei)}/${formatWeiToGwei3(ldr.dual_2tx_breakeven_base_fee_wei)} Gwei`,
+        `crossover=${crossoverDetail}`,
+        `min_prof_ref=${smallProfDetail}`,
+        `min_2tx_ref=${smallDualDetail}`,
+        `tick_gas=${ldr.dynamic_tick_gas_enabled} (${fmtInt(ldr.ekubo_per_crossed_tick_gas)}/${fmtInt(ldr.wsteth_per_crossed_tick_gas)} gas/tick)`,
+        `frontier=${fmtInt(ldr.deposit_size_count)}x${fmtInt(ldr.base_fee_count)}=${fmtInt(ldr.frontier_cell_count)} (2tx=${fmtInt(ldr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(ldr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(ldr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(ldr.unprofitable_frontier_cell_count)})`,
+        `rust=${fmtInt(ldr.rust_eval_elapsed_us)} µs (${ldr.compute_backend}, parity=${ldr.python_parity_verified})`,
+        `reqs=${fmtInt(ldr.capture_requests_used)} (${ldr.capture_mode})`,
+        "USD 0",
+        `observation_only=${ldr.observation_only}`,
+      ].join(" · ");
+      detailLines.push(
+        `Live DepositPool Exact-Size Regime [${shadowNonDirectBadge}] · ${ldrLiveText} · sha256=${short(ldr.report_sha256, 12)}`
+      );
+      detailLines.push(`Live DepositPool Exact-Size Regime Frontier & Tick-Gas: ${ldrFrontierText}`);
+      tableRows.push(
+        [
+          esc("Live DepositPool Regime (Live Assessment / Actionability)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(ldr.live_actionability),
+            badgeHtml(ldr.live_winner),
+            badgeHtml(`observation_only=${ldr.observation_only}`),
+          ].join(" "),
+          `${esc(ldrLiveText)} · ${digestHtml(ldr.report_sha256)}`,
+        ],
+        [
+          esc("Live DepositPool Regime (Breakevens / Crossover / Tick-Gas)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`tick_gas=${ldr.dynamic_tick_gas_enabled}`),
+            badgeHtml(`2tx_cells=${fmtInt(ldr.dual_2tx_winning_frontier_cell_count)}/${fmtInt(ldr.frontier_cell_count)}`),
+            badgeHtml(`${fmtInt(ldr.rust_eval_elapsed_us)} µs`),
+            badgeHtml("USD 0"),
+          ].join(" "),
+          esc(ldrFrontierText),
+        ],
+      );
+    } else if (ldr !== null) {
+      detailLines.push("Live DepositPool Exact-Size Regime: Not loaded");
+      tableRows.push([
+        esc("Live DepositPool Regime"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);

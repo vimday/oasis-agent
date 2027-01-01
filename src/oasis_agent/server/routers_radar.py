@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from ..fastpath.cl_multitick_router import UINT256_MAX as _LIVE_DEPOSIT_REGIME_UINT256_MAX
 from ..fastpath.reth_dual_deep_multiblock import (
     DRILL_SCHEMA as _DUAL_DEEP_MB_DRILL_SCHEMA,
 )
@@ -57,6 +58,21 @@ from ..fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from ..fastpath.reth_dual_deep_whale import (
+    MAX_PER_CROSSED_TICK_GAS as _LIVE_DEPOSIT_REGIME_MAX_TICK_GAS,
+)
+from ..fastpath.reth_dual_deep_whale import (
+    MAX_RUST_DUAL_DEEP_BASE_FEES as _LIVE_DEPOSIT_REGIME_MAX_BASE_FEES,
+)
+from ..fastpath.reth_dual_deep_whale import (
+    MAX_RUST_DUAL_DEEP_SURGES as _LIVE_DEPOSIT_REGIME_MAX_SURGES,
+)
+from ..fastpath.reth_dual_deep_whale import (
+    MIN_TX_GAS as _LIVE_DEPOSIT_REGIME_MIN_TX_GAS,
+)
+from ..fastpath.reth_dual_deep_whale import (
+    SINGLE_VENUES as _LIVE_DEPOSIT_REGIME_SINGLE_VENUES,
+)
+from ..fastpath.reth_dual_deep_whale import (
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX as _DUAL_DEEP_SHADOW_PLAN_2TX,
 )
 from ..fastpath.reth_dual_deep_whale import (
@@ -71,8 +87,32 @@ from ..fastpath.reth_dual_deep_whale import (
 from ..fastpath.reth_dual_deep_whale import (
     WINNER_NONE_PROFITABLE as _DUAL_DEEP_SHADOW_PLAN_NONE,
 )
+from ..fastpath.reth_live_deposit_regime import (
+    CAPTURE_MODE_OFFLINE as _LIVE_DEPOSIT_REGIME_CAPTURE_OFFLINE,
+)
+from ..fastpath.reth_live_deposit_regime import (
+    REPORT_SCHEMA as _LIVE_DEPOSIT_REGIME_SCHEMA,
+)
+from ..fastpath.reth_live_deposit_regime import (
+    VALID_CAPTURE_MODES as _LIVE_DEPOSIT_REGIME_CAPTURE_MODES,
+)
+from ..fastpath.reth_live_deposit_regime import (
+    VALID_COMPUTE_BACKENDS as _LIVE_DEPOSIT_REGIME_COMPUTE_BACKENDS,
+)
+from ..fastpath.reth_live_deposit_regime import (
+    VALID_DEPOSIT_POOL_SOURCES as _LIVE_DEPOSIT_REGIME_DEPOSIT_POOL_SOURCES,
+)
+from ..fastpath.reth_live_deposit_regime import (
+    VALID_LIVE_ACTIONABILITIES as _LIVE_DEPOSIT_REGIME_ACTIONABILITIES,
+)
+from ..fastpath.reth_live_deposit_regime import (
+    classify_live_actionability as _classify_live_deposit_regime_actionability,
+)
 from ..fastpath.reth_saturn_el_balance_watch import (
     EL_BALANCE_WATCH_SCHEMA as _SATURN_EL_BALANCE_WATCH_SCHEMA,
+)
+from ..fastpath.reth_saturn_el_balance_watch import (
+    ROCKET_DEPOSIT_POOL_ADDRESS as _LIVE_DEPOSIT_REGIME_DEPOSIT_POOL_ADDRESS,
 )
 from ..fastpath.reth_saturn_el_balance_watch import (
     compute_cl_window_approaching_or_crossed,
@@ -2022,6 +2062,83 @@ _SATURN_JOINT_WATCH_EMPTY_NON_AUTH_FIELDS = (
     "summary",
     "megapools",
 )
+_LIVE_DEPOSIT_REGIME_DEPLOYABLE_WINNERS = frozenset(
+    {
+        _DUAL_DEEP_SHADOW_PLAN_EKUBO,
+        _DUAL_DEEP_SHADOW_PLAN_WSTETH,
+        _DUAL_DEEP_SHADOW_PLAN_2TX,
+        _DUAL_DEEP_SHADOW_PLAN_NONE,
+    }
+)
+_LIVE_DEPOSIT_REGIME_SINGLE_ROUTES = frozenset(
+    {
+        *_LIVE_DEPOSIT_REGIME_SINGLE_VENUES,
+        _DUAL_DEEP_SHADOW_PLAN_NONE,
+    }
+)
+_LIVE_DEPOSIT_REGIME_CROSSOVER_ROUTES = frozenset(_LIVE_DEPOSIT_REGIME_SINGLE_VENUES)
+_LIVE_DEPOSIT_REGIME_EMPTY_NON_AUTH_FIELDS = (
+    "schema",
+    "report_sha256",
+    "capture_mode",
+    "compute_backend",
+    "python_parity_verified",
+    "deposit_pool_source",
+    "deposit_pool_address",
+    "capture_requests_used",
+    "rpc_cost_usd_micros",
+    "block_number",
+    "block_hash",
+    "block_timestamp",
+    "effective_base_fee_wei",
+    "pinned_base_fee_wei",
+    "exchange_rate_wad",
+    "same_block_verified",
+    "dynamic_tick_gas_enabled",
+    "ekubo_per_crossed_tick_gas",
+    "wsteth_per_crossed_tick_gas",
+    "ekubo_0d_gas",
+    "wsteth_two_hop_0d_gas",
+    "sequential_2tx_gas",
+    "live_deposit_pool_wei",
+    "max_burnable_reth_wei",
+    "live_actionability",
+    "live_winner",
+    "live_net_profit_wei",
+    "best_single_tx_route",
+    "best_single_tx_net_profit_wei",
+    "dual_2tx_net_profit_wei",
+    "dual_2tx_gain_vs_best_single_wei",
+    "ekubo_breakeven_base_fee_wei",
+    "wsteth_breakeven_base_fee_wei",
+    "dual_2tx_breakeven_base_fee_wei",
+    "breakeven_base_fee_wei",
+    "crossover_reference_single_route",
+    "dual_vs_single_crossover_base_fee_wei",
+    "smallest_profitable_reference_deposit_wei",
+    "smallest_dual_2tx_winning_reference_deposit_wei",
+    "deposit_size_count",
+    "reference_deposit_count",
+    "base_fee_count",
+    "frontier_cell_count",
+    "dual_2tx_winning_frontier_cell_count",
+    "ekubo_winning_frontier_cell_count",
+    "wsteth_winning_frontier_cell_count",
+    "unprofitable_frontier_cell_count",
+    "rust_eval_elapsed_us",
+    "shadow_only",
+    "observation_only",
+)
+_LIVE_DEPOSIT_REGIME_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_LIVE_DEPOSIT_REGIME_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -2053,6 +2170,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_saturn_unlock_watcher",
     "reth_saturn_el_balance_watch",
     "reth_saturn_joint_watch",
+    "reth_live_deposit_regime",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -2213,6 +2331,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_saturn_joint_watch" in engines:
         engines["reth_saturn_joint_watch"] = _build_reth_saturn_joint_watch(
             engines["reth_saturn_joint_watch"]
+        )
+    if "reth_live_deposit_regime" in engines:
+        engines["reth_live_deposit_regime"] = _build_reth_live_deposit_regime(
+            engines["reth_live_deposit_regime"]
         )
     return engines
 
@@ -3196,6 +3318,17 @@ def _empty_reth_saturn_joint_watch() -> dict[str, Any]:
         "material_activity_detected": None,
         "summary": None,
         "megapools": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_live_deposit_regime() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_LIVE_DEPOSIT_REGIME_EMPTY_NON_AUTH_FIELDS, None),
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -12278,6 +12411,323 @@ def _build_reth_saturn_joint_watch(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_reth_live_deposit_regime(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_live_deposit_regime`` fail-closed."""
+    label = "reth_live_deposit_regime"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(raw.get(field) is not None for field in _LIVE_DEPOSIT_REGIME_EMPTY_NON_AUTH_FIELDS):
+            raise ValueError("conflicting reth_live_deposit_regime availability")
+        return _empty_reth_live_deposit_regime()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _LIVE_DEPOSIT_REGIME_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("schema") != _LIVE_DEPOSIT_REGIME_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_LIVE_DEPOSIT_REGIME_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    capture_mode = raw.get("capture_mode")
+    compute_backend = raw.get("compute_backend")
+    python_parity_verified = _req_bool(raw, "python_parity_verified", label)
+    deposit_pool_source = raw.get("deposit_pool_source")
+    deposit_pool_address = raw.get("deposit_pool_address")
+    capture_requests_used = _req_nonneg_int(raw, "capture_requests_used", label)
+    if (
+        type(capture_mode) is not str
+        or capture_mode not in _LIVE_DEPOSIT_REGIME_CAPTURE_MODES
+        or type(compute_backend) is not str
+        or compute_backend not in _LIVE_DEPOSIT_REGIME_COMPUTE_BACKENDS
+        or type(deposit_pool_source) is not str
+        or deposit_pool_source not in _LIVE_DEPOSIT_REGIME_DEPOSIT_POOL_SOURCES
+        or deposit_pool_address != _LIVE_DEPOSIT_REGIME_DEPOSIT_POOL_ADDRESS
+    ):
+        raise ValueError(f"{label} provenance fields invalid")
+    if capture_mode == _LIVE_DEPOSIT_REGIME_CAPTURE_OFFLINE:
+        if capture_requests_used != 0:
+            raise ValueError(f"{label} offline capture_mode requires capture_requests_used == 0")
+    elif capture_requests_used < 1:
+        raise ValueError(f"{label} live capture_mode requires capture_requests_used >= 1")
+
+    block_number = _req_nonneg_int(raw, "block_number", label)
+    block_hash = raw.get("block_hash")
+    block_timestamp = raw.get("block_timestamp")
+    same_block_verified = _req_bool(raw, "same_block_verified", label)
+    if (
+        block_number < 1
+        or type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _DEPOSIT_PROBE_ZERO_HASH32
+        or (
+            block_timestamp is not None
+            and (type(block_timestamp) is not int or block_timestamp < 1)
+        )
+        or same_block_verified is not True
+    ):
+        raise ValueError(f"{label} block binding fields invalid")
+
+    effective_base_fee_s = _req_uint_str(raw, "effective_base_fee_wei", label)
+    pinned_base_fee_s = _opt_uint_str(raw, "pinned_base_fee_wei", label)
+    exchange_rate_s = _req_pos_uint_str(raw, "exchange_rate_wad", label)
+    effective_base_fee = int(effective_base_fee_s, 10)
+    exchange_rate_wad = int(exchange_rate_s, 10)
+    if (
+        effective_base_fee > _LIVE_DEPOSIT_REGIME_UINT256_MAX
+        or (
+            pinned_base_fee_s is not None
+            and int(pinned_base_fee_s, 10) > _LIVE_DEPOSIT_REGIME_UINT256_MAX
+        )
+        or exchange_rate_wad > _LIVE_DEPOSIT_REGIME_UINT256_MAX
+    ):
+        raise ValueError(f"{label} block binding numeric fields exceed uint256 max")
+
+    dynamic_tick_gas_enabled = _req_bool(raw, "dynamic_tick_gas_enabled", label)
+    ek_tick_gas = _req_nonneg_int(raw, "ekubo_per_crossed_tick_gas", label)
+    ws_tick_gas = _req_nonneg_int(raw, "wsteth_per_crossed_tick_gas", label)
+    ek_0d_gas = _req_nonneg_int(raw, "ekubo_0d_gas", label)
+    ws_0d_gas = _req_nonneg_int(raw, "wsteth_two_hop_0d_gas", label)
+    seq_2tx_gas = _req_nonneg_int(raw, "sequential_2tx_gas", label)
+    if (
+        ek_tick_gas > _LIVE_DEPOSIT_REGIME_MAX_TICK_GAS
+        or ws_tick_gas > _LIVE_DEPOSIT_REGIME_MAX_TICK_GAS
+        or dynamic_tick_gas_enabled is not (ek_tick_gas > 0 or ws_tick_gas > 0)
+        or ek_0d_gas < _LIVE_DEPOSIT_REGIME_MIN_TX_GAS
+        or ws_0d_gas < _LIVE_DEPOSIT_REGIME_MIN_TX_GAS
+        or seq_2tx_gas < 2 * _LIVE_DEPOSIT_REGIME_MIN_TX_GAS
+    ):
+        raise ValueError(f"{label} gas model / dynamic tick-gas invariants failed")
+
+    live_dp_s = _req_uint_str(raw, "live_deposit_pool_wei", label)
+    max_burn_s = _req_uint_str(raw, "max_burnable_reth_wei", label)
+    live_dp = int(live_dp_s, 10)
+    max_burn = int(max_burn_s, 10)
+    if live_dp > _LIVE_DEPOSIT_REGIME_UINT256_MAX or max_burn > _LIVE_DEPOSIT_REGIME_UINT256_MAX:
+        raise ValueError(f"{label} deposit/burnable amounts exceed uint256 max")
+    if max_burn != (live_dp * _DUAL_DEEP_SHADOW_WAD) // exchange_rate_wad:
+        raise ValueError(f"{label}.max_burnable_reth_wei conflicts with live_deposit_pool_wei")
+
+    live_actionability = raw.get("live_actionability")
+    live_winner = raw.get("live_winner")
+    best_single_route = raw.get("best_single_tx_route")
+    if (
+        type(live_actionability) is not str
+        or live_actionability not in _LIVE_DEPOSIT_REGIME_ACTIONABILITIES
+        or type(live_winner) is not str
+        or live_winner not in _LIVE_DEPOSIT_REGIME_DEPLOYABLE_WINNERS
+        or type(best_single_route) is not str
+        or best_single_route not in _LIVE_DEPOSIT_REGIME_SINGLE_ROUTES
+    ):
+        raise ValueError(f"{label} actionability or route enum invalid")
+    expected_actionability = _classify_live_deposit_regime_actionability(
+        live_deposit_pool_wei=live_dp,
+        max_burnable_reth_wei=max_burn,
+        live_winner=live_winner,
+    )
+    if live_actionability != expected_actionability:
+        raise ValueError(f"{label}.live_actionability conflicts with live_winner/deposit")
+
+    live_net_s = _req_uint_str(raw, "live_net_profit_wei", label)
+    bs_net_s = _req_uint_str(raw, "best_single_tx_net_profit_wei", label)
+    dual_net_s = _req_signed_int_str(raw, "dual_2tx_net_profit_wei", label)
+    dual_gain_s = _req_signed_int_str(raw, "dual_2tx_gain_vs_best_single_wei", label)
+    live_net = int(live_net_s, 10)
+    bs_net = int(bs_net_s, 10)
+    dual_net = int(dual_net_s, 10)
+    dual_gain = int(dual_gain_s, 10)
+
+    if best_single_route == _DUAL_DEEP_SHADOW_PLAN_NONE and bs_net != 0:
+        raise ValueError(f"{label} none_profitable single route must carry 0 net profit")
+    if live_winner == _DUAL_DEEP_SHADOW_PLAN_NONE:
+        if (
+            best_single_route != _DUAL_DEEP_SHADOW_PLAN_NONE
+            or live_net != 0
+            or bs_net != 0
+            or dual_gain != 0
+        ):
+            raise ValueError(f"{label} none_profitable winner conflicts with profit/gain fields")
+    elif live_winner == _DUAL_DEEP_SHADOW_PLAN_2TX:
+        if (
+            live_net != dual_net
+            or dual_gain != dual_net - bs_net
+            or (best_single_route != _DUAL_DEEP_SHADOW_PLAN_NONE and dual_gain <= 0)
+        ):
+            raise ValueError(f"{label} dual_2tx winner conflicts with net profit or gain")
+    else:
+        if (
+            best_single_route != live_winner
+            or live_net != bs_net
+            or dual_net > bs_net
+            or (dual_net < 0 and dual_gain != -bs_net)
+            or (dual_net >= 0 and dual_gain not in (dual_net - bs_net, -bs_net))
+        ):
+            raise ValueError(f"{label} single-tx winner conflicts with net profit or dual gain")
+
+    ek_be_s = _req_uint_str(raw, "ekubo_breakeven_base_fee_wei", label)
+    ws_be_s = _req_uint_str(raw, "wsteth_breakeven_base_fee_wei", label)
+    dual_be_s = _req_uint_str(raw, "dual_2tx_breakeven_base_fee_wei", label)
+    overall_be_s = _req_uint_str(raw, "breakeven_base_fee_wei", label)
+    ek_be = int(ek_be_s, 10)
+    ws_be = int(ws_be_s, 10)
+    dual_be = int(dual_be_s, 10)
+    overall_be = int(overall_be_s, 10)
+    if overall_be != max(ek_be, ws_be, dual_be) or overall_be > _LIVE_DEPOSIT_REGIME_UINT256_MAX:
+        raise ValueError(f"{label}.breakeven_base_fee_wei conflicts with per-route breakevens")
+
+    crossover_ref = raw.get("crossover_reference_single_route")
+    if crossover_ref is not None and (
+        type(crossover_ref) is not str or crossover_ref not in _LIVE_DEPOSIT_REGIME_CROSSOVER_ROUTES
+    ):
+        raise ValueError(f"{label}.crossover_reference_single_route invalid")
+    if (
+        best_single_route in _LIVE_DEPOSIT_REGIME_CROSSOVER_ROUTES
+        and crossover_ref != best_single_route
+    ):
+        raise ValueError(
+            f"{label}.crossover_reference_single_route conflicts with best_single_tx_route"
+        )
+    crossover_bf_s = _opt_uint_str(raw, "dual_vs_single_crossover_base_fee_wei", label)
+    if crossover_ref is None and crossover_bf_s is not None:
+        raise ValueError(
+            f"{label}.dual_vs_single_crossover_base_fee_wei must be null without reference route"
+        )
+    if crossover_bf_s is not None and int(crossover_bf_s, 10) > _LIVE_DEPOSIT_REGIME_UINT256_MAX:
+        raise ValueError(f"{label}.dual_vs_single_crossover_base_fee_wei exceeds uint256 max")
+
+    if max_burn == 0 and (
+        live_winner != _DUAL_DEEP_SHADOW_PLAN_NONE
+        or dual_net != 0
+        or overall_be != 0
+        or crossover_ref is not None
+        or crossover_bf_s is not None
+    ):
+        raise ValueError(f"{label} zero-burnable deposit conflicts with non-zero live assessment")
+
+    raw_small_prof = raw.get("smallest_profitable_reference_deposit_wei")
+    raw_small_dual = raw.get("smallest_dual_2tx_winning_reference_deposit_wei")
+    small_prof_s = (
+        None
+        if raw_small_prof is None
+        else _req_pos_uint_str(raw, "smallest_profitable_reference_deposit_wei", label)
+    )
+    small_dual_s = (
+        None
+        if raw_small_dual is None
+        else _req_pos_uint_str(raw, "smallest_dual_2tx_winning_reference_deposit_wei", label)
+    )
+    if small_prof_s is not None and int(small_prof_s, 10) > _LIVE_DEPOSIT_REGIME_UINT256_MAX:
+        raise ValueError(f"{label}.smallest_profitable_reference_deposit_wei exceeds uint256 max")
+    if small_dual_s is not None and (
+        int(small_dual_s, 10) > _LIVE_DEPOSIT_REGIME_UINT256_MAX
+        or small_prof_s is None
+        or int(small_prof_s, 10) > int(small_dual_s, 10)
+    ):
+        raise ValueError(f"{label} smallest reference deposit thresholds are inconsistent")
+
+    dep_count = _req_nonneg_int(raw, "deposit_size_count", label)
+    ref_dep_count = _req_nonneg_int(raw, "reference_deposit_count", label)
+    bf_count = _req_nonneg_int(raw, "base_fee_count", label)
+    frontier_cells = _req_nonneg_int(raw, "frontier_cell_count", label)
+    dual_cells = _req_nonneg_int(raw, "dual_2tx_winning_frontier_cell_count", label)
+    ek_cells = _req_nonneg_int(raw, "ekubo_winning_frontier_cell_count", label)
+    ws_cells = _req_nonneg_int(raw, "wsteth_winning_frontier_cell_count", label)
+    unprof_cells = _req_nonneg_int(raw, "unprofitable_frontier_cell_count", label)
+    rust_elapsed_us = _req_nonneg_int(raw, "rust_eval_elapsed_us", label)
+
+    max_dep_count = (
+        _LIVE_DEPOSIT_REGIME_MAX_SURGES + 1 if max_burn == 0 else _LIVE_DEPOSIT_REGIME_MAX_SURGES
+    )
+    if (
+        ref_dep_count < 1
+        or dep_count < ref_dep_count
+        or dep_count > ref_dep_count + 1
+        or dep_count > max_dep_count
+        or bf_count < 1
+        or bf_count > _LIVE_DEPOSIT_REGIME_MAX_BASE_FEES
+        or frontier_cells != dep_count * bf_count
+        or dual_cells + ek_cells + ws_cells + unprof_cells != frontier_cells
+    ):
+        raise ValueError(f"{label} frontier cell counts are inconsistent")
+
+    if (
+        (live_winner == _DUAL_DEEP_SHADOW_PLAN_2TX and dual_cells < 1)
+        or (live_winner == _DUAL_DEEP_SHADOW_PLAN_EKUBO and ek_cells < 1)
+        or (live_winner == _DUAL_DEEP_SHADOW_PLAN_WSTETH and ws_cells < 1)
+        or (live_winner == _DUAL_DEEP_SHADOW_PLAN_NONE and unprof_cells < 1)
+        or (max_burn == 0 and unprof_cells < bf_count)
+        or (small_dual_s is not None and dual_cells < 1)
+        or (small_prof_s is not None and dual_cells + ek_cells + ws_cells < 1)
+    ):
+        raise ValueError(f"{label} frontier winner cell counts conflict with live/ref winners")
+
+    return {
+        "available": True,
+        "schema": _LIVE_DEPOSIT_REGIME_SCHEMA,
+        "report_sha256": report_sha256,
+        "capture_mode": capture_mode,
+        "compute_backend": compute_backend,
+        "python_parity_verified": python_parity_verified,
+        "deposit_pool_source": deposit_pool_source,
+        "deposit_pool_address": deposit_pool_address,
+        "capture_requests_used": capture_requests_used,
+        "rpc_cost_usd_micros": 0,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "block_timestamp": block_timestamp,
+        "effective_base_fee_wei": effective_base_fee_s,
+        "pinned_base_fee_wei": pinned_base_fee_s,
+        "exchange_rate_wad": exchange_rate_s,
+        "same_block_verified": True,
+        "dynamic_tick_gas_enabled": dynamic_tick_gas_enabled,
+        "ekubo_per_crossed_tick_gas": ek_tick_gas,
+        "wsteth_per_crossed_tick_gas": ws_tick_gas,
+        "ekubo_0d_gas": ek_0d_gas,
+        "wsteth_two_hop_0d_gas": ws_0d_gas,
+        "sequential_2tx_gas": seq_2tx_gas,
+        "live_deposit_pool_wei": live_dp_s,
+        "max_burnable_reth_wei": max_burn_s,
+        "live_actionability": live_actionability,
+        "live_winner": live_winner,
+        "live_net_profit_wei": live_net_s,
+        "best_single_tx_route": best_single_route,
+        "best_single_tx_net_profit_wei": bs_net_s,
+        "dual_2tx_net_profit_wei": dual_net_s,
+        "dual_2tx_gain_vs_best_single_wei": dual_gain_s,
+        "ekubo_breakeven_base_fee_wei": ek_be_s,
+        "wsteth_breakeven_base_fee_wei": ws_be_s,
+        "dual_2tx_breakeven_base_fee_wei": dual_be_s,
+        "breakeven_base_fee_wei": overall_be_s,
+        "crossover_reference_single_route": crossover_ref,
+        "dual_vs_single_crossover_base_fee_wei": crossover_bf_s,
+        "smallest_profitable_reference_deposit_wei": small_prof_s,
+        "smallest_dual_2tx_winning_reference_deposit_wei": small_dual_s,
+        "deposit_size_count": dep_count,
+        "reference_deposit_count": ref_dep_count,
+        "base_fee_count": bf_count,
+        "frontier_cell_count": frontier_cells,
+        "dual_2tx_winning_frontier_cell_count": dual_cells,
+        "ekubo_winning_frontier_cell_count": ek_cells,
+        "wsteth_winning_frontier_cell_count": ws_cells,
+        "unprofitable_frontier_cell_count": unprof_cells,
+        "rust_eval_elapsed_us": rust_elapsed_us,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -12330,6 +12780,7 @@ def _validate_manifest_reth_digests(
         ("reth_saturn_unlock_watcher_sha256", "reth_saturn_unlock_watcher"),
         ("reth_saturn_el_balance_watch_sha256", "reth_saturn_el_balance_watch"),
         ("reth_saturn_joint_watch_sha256", "reth_saturn_joint_watch"),
+        ("reth_live_deposit_regime_sha256", "reth_live_deposit_regime"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

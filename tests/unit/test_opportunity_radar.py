@@ -71,6 +71,40 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     analyze_dual_deep_whale_splits,
     verify_dual_deep_whale_report,
 )
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_PROFITABLE_DUAL_DEEP_2TX as LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_PROFITABLE_SINGLE_TX_EKUBO as LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_UNPROFITABLE_AT_LIVE_BASE_FEE as LIVE_DEPOSIT_REGIME_ACT_UNPROFITABLE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_ZERO_DEPOSIT_POOL as LIVE_DEPOSIT_REGIME_ACT_ZERO_DP,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    CAPTURE_MODE_LIVE_MULTICALL3 as LIVE_DEPOSIT_REGIME_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    CAPTURE_MODE_OFFLINE as LIVE_DEPOSIT_REGIME_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    DEPOSIT_POOL_SOURCE_LIVE_MULTICALL3 as LIVE_DEPOSIT_REGIME_DP_SRC_LIVE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    GWEI as LIVE_DEPOSIT_REGIME_GWEI,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    REPORT_SCHEMA as LIVE_DEPOSIT_REGIME_SCHEMA,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    WAD as LIVE_DEPOSIT_REGIME_WAD,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    analyze_live_deposit_regime,
+    verify_live_deposit_regime_report,
+)
 from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     CAPTURE_MODE_LIVE_EL_PROBE as SATURN_EL_WATCH_CAPTURE_LIVE,
 )
@@ -294,6 +328,27 @@ from .test_reth_dual_deep_shadow_monitor import (
 )
 from .test_reth_dual_deep_shadow_monitor import (
     _make_shadow_bundle as _make_w55_monitor_shadow_bundle,
+)
+from .test_reth_live_deposit_regime import (
+    CALIBRATED_TICK_GAS as _W58_REGIME_CALIBRATED_TICK_GAS,
+)
+from .test_reth_live_deposit_regime import (
+    PINNED_BLOCK as _W58_REGIME_PINNED_BLOCK,
+)
+from .test_reth_live_deposit_regime import (
+    WAVE55_LIVE_DEPOSIT_POOL_WEI as _W58_REGIME_WAVE55_DP_WEI,
+)
+from .test_reth_live_deposit_regime import (
+    _make_cl_probe as _make_w58_regime_cl_probe,
+)
+from .test_reth_live_deposit_regime import (
+    _make_el_balance_watch_report as _make_w58_regime_el_watch,
+)
+from .test_reth_live_deposit_regime import (
+    _make_osaka_whale_drill as _make_w58_regime_osaka_drill,
+)
+from .test_reth_live_deposit_regime import (
+    _make_wsteth_pools_snapshot as _make_w58_regime_wsteth_pools,
 )
 from .test_reth_saturn_el_balance_watch import (
     BASE_RATE_WAD as _W56_EL_BASE_RATE_WAD,
@@ -11766,7 +11821,7 @@ def test_opportunity_radar_ingests_wave57_29th_saturn_joint_watch(tmp_path: Path
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 29
+    assert len(parser_flags) >= 29
     assert "--reth-saturn-joint-watch-json" in parser_flags
 
     # 2. Ingest 29th alongside 28th and verify manifest expands cleanly by +1 key (37 -> 38 max).
@@ -11996,6 +12051,364 @@ def test_opportunity_radar_refuses_tampered_wave57_saturn_joint_watch(
             "--bench-iters",
             "5",
             "--reth-saturn-joint-watch-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _w58_fixed_perf_counter(elapsed_us: int) -> Callable[[], int]:
+    ticks = iter((1_000_000, 1_000_000 + elapsed_us * 1_000))
+    return lambda: next(ticks)
+
+
+def _sample_wave58_live_deposit_regime_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 58 30th Live DepositPool exact-size regime reports."""
+    base_probe = _make_w58_regime_cl_probe()
+    split_probe = _make_w58_regime_cl_probe(ekubo_liquidity=6_000 * LIVE_DEPOSIT_REGIME_WAD)
+    base_pools = _make_w58_regime_wsteth_pools(multi_v4=True)
+    drill = _make_w58_regime_osaka_drill()
+    el_watch_16 = _make_w58_regime_el_watch(deposit_pool_balance_wei=_W58_REGIME_WAVE55_DP_WEI)
+
+    dual_2tx_live_calibrated = analyze_live_deposit_regime(
+        split_probe,
+        base_pools,
+        live_deposit_pool_wei=72 * LIVE_DEPOSIT_REGIME_WAD,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=LIVE_DEPOSIT_REGIME_CAPTURE_LIVE,
+        capture_requests_used=4,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        deposit_pool_source_override=LIVE_DEPOSIT_REGIME_DP_SRC_LIVE,
+        perf_counter_ns=_w58_fixed_perf_counter(125),
+    )
+    assert verify_live_deposit_regime_report(dual_2tx_live_calibrated) is True
+    assert (
+        dual_2tx_live_calibrated["live_deposit_pool_assessment"]["live_actionability"]
+        == LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX
+    )
+
+    ekubo_single_live = analyze_live_deposit_regime(
+        base_probe,
+        base_pools,
+        el_balance_watch=el_watch_16,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=LIVE_DEPOSIT_REGIME_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        perf_counter_ns=_w58_fixed_perf_counter(98),
+    )
+    assert verify_live_deposit_regime_report(ekubo_single_live) is True
+    assert (
+        ekubo_single_live["live_deposit_pool_assessment"]["live_actionability"]
+        == LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO
+    )
+
+    high_bf = (
+        int(ekubo_single_live["live_deposit_pool_assessment"]["breakeven_base_fee_wei"], 10)
+        + 10_000 * LIVE_DEPOSIT_REGIME_GWEI
+    )
+    unprofitable_high_bf = analyze_live_deposit_regime(
+        base_probe,
+        base_pools,
+        live_deposit_pool_wei=_W58_REGIME_WAVE55_DP_WEI,
+        base_fee_wei_override=high_bf,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        perf_counter_ns=_w58_fixed_perf_counter(110),
+    )
+    assert verify_live_deposit_regime_report(unprofitable_high_bf) is True
+    assert (
+        unprofitable_high_bf["live_deposit_pool_assessment"]["live_actionability"]
+        == LIVE_DEPOSIT_REGIME_ACT_UNPROFITABLE
+    )
+
+    zero_deposit_pool = analyze_live_deposit_regime(
+        base_probe,
+        base_pools,
+        live_deposit_pool_wei=0,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        allow_python_fallback=True,
+        perf_counter_ns=_w58_fixed_perf_counter(75),
+    )
+    assert verify_live_deposit_regime_report(zero_deposit_pool) is True
+    assert (
+        zero_deposit_pool["live_deposit_pool_assessment"]["live_actionability"]
+        == LIVE_DEPOSIT_REGIME_ACT_ZERO_DP
+    )
+
+    return {
+        "dual_2tx_live_calibrated": dual_2tx_live_calibrated,
+        "ekubo_single_live": ekubo_single_live,
+        "unprofitable_high_bf": unprofitable_high_bf,
+        "zero_deposit_pool": zero_deposit_pool,
+    }
+
+
+def test_opportunity_radar_ingests_wave58_30th_live_deposit_regime(tmp_path: Path) -> None:
+    """Wave 58 expands parser flags 29 -> 30 & manifest keys 38 -> 39 with full verification."""
+    regime_samples = _sample_wave58_live_deposit_regime_reports()
+    joint_samples = _sample_wave57_saturn_joint_watch_reports(tmp_path)
+
+    # 1. Verify parser exposes all 30 optional artifact flags (9 base + 30 = 39 manifest keys max).
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 30
+    assert "--reth-live-deposit-regime-json" in parser_flags
+
+    # 2. Ingest 30th alongside 29th and verify manifest expands cleanly by +1 key (38 -> 39 max).
+    joint_path = tmp_path / "saturn_joint_watch_29.json"
+    joint_path.write_bytes(canonical_json(joint_samples["live_activity_t2"]))
+    regime_path = tmp_path / "live_deposit_regime_30.json"
+    regime_path.write_bytes(canonical_json(regime_samples["dual_2tx_live_calibrated"]))
+
+    out_29 = tmp_path / "radar-w58-with-29th-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_29),
+                "--now-ms",
+                "1795800000000",
+                "--bench-iters",
+                "5",
+                "--reth-saturn-joint-watch-json",
+                str(joint_path),
+            ]
+        )
+        == 0
+    )
+    manifest_29 = json.loads((out_29 / "evidence_manifest.json").read_bytes())
+
+    out_30 = tmp_path / "radar-w58-with-29th-and-30th"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_30),
+                "--now-ms",
+                "1795800000000",
+                "--bench-iters",
+                "5",
+                "--reth-saturn-joint-watch-json",
+                str(joint_path),
+                "--reth-live-deposit-regime-json",
+                str(regime_path),
+            ]
+        )
+        == 0
+    )
+    manifest_30 = json.loads((out_30 / "evidence_manifest.json").read_bytes())
+    report_30 = json.loads((out_30 / "radar_report.json").read_bytes())
+    assert len(manifest_30) == len(manifest_29) + 1
+    assert (
+        manifest_30["reth_live_deposit_regime_sha256"]
+        == regime_samples["dual_2tx_live_calibrated"]["report_sha256"]
+    )
+
+    # Verify all 55 fields in the extracted 30th summary section, zero floats, locked flags.
+    sec = report_30["reth_live_deposit_regime"]
+    src = regime_samples["dual_2tx_live_calibrated"]
+    assert sec["available"] is True
+    assert sec["schema"] == LIVE_DEPOSIT_REGIME_SCHEMA
+    assert sec["report_sha256"] == src["report_sha256"]
+    assert sec["capture_mode"] == LIVE_DEPOSIT_REGIME_CAPTURE_LIVE
+    assert sec["compute_backend"] == src["provenance"]["compute_backend"]
+    assert sec["python_parity_verified"] is False
+    assert sec["deposit_pool_source"] == LIVE_DEPOSIT_REGIME_DP_SRC_LIVE
+    assert sec["deposit_pool_address"] == src["provenance"]["deposit_pool_address"]
+    assert sec["capture_requests_used"] == 4
+    assert sec["rpc_cost_usd_micros"] == 0
+    assert sec["block_number"] == _W58_REGIME_PINNED_BLOCK
+    assert sec["same_block_verified"] is True
+    assert sec["dynamic_tick_gas_enabled"] is True
+    assert sec["ekubo_per_crossed_tick_gas"] == _W58_REGIME_CALIBRATED_TICK_GAS
+    assert sec["wsteth_per_crossed_tick_gas"] == _W58_REGIME_CALIBRATED_TICK_GAS
+    assert sec["ekubo_0d_gas"] == src["gas_model"]["ekubo_0d_gas"]
+    assert sec["wsteth_two_hop_0d_gas"] == src["gas_model"]["wsteth_two_hop_0d_gas"]
+    assert sec["sequential_2tx_gas"] == src["gas_model"]["sequential_2tx_gas"]
+    assert sec["live_deposit_pool_wei"] == str(72 * LIVE_DEPOSIT_REGIME_WAD)
+    assert sec["live_actionability"] == LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX
+    assert sec["live_winner"] == "dual_deep_sequential_2tx"
+    assert int(sec["live_net_profit_wei"], 10) > 0
+    assert int(sec["dual_2tx_gain_vs_best_single_wei"], 10) > 0
+    assert int(sec["dual_2tx_gain_vs_best_single_wei"], 10) == int(
+        sec["dual_2tx_net_profit_wei"], 10
+    ) - int(sec["best_single_tx_net_profit_wei"], 10)
+    assert sec["dual_vs_single_crossover_base_fee_wei"] is not None
+    assert sec["smallest_profitable_reference_deposit_wei"] is not None
+    assert sec["smallest_dual_2tx_winning_reference_deposit_wei"] is not None
+    assert sec["frontier_cell_count"] == sec["deposit_size_count"] * sec["base_fee_count"]
+    assert (
+        sec["dual_2tx_winning_frontier_cell_count"]
+        + sec["ekubo_winning_frontier_cell_count"]
+        + sec["wsteth_winning_frontier_cell_count"]
+        + sec["unprofitable_frontier_cell_count"]
+        == sec["frontier_cell_count"]
+    )
+    assert sec["rust_eval_elapsed_us"] == 125
+    assert sec["shadow_only"] is True
+    assert sec["observation_only"] is True
+    assert sec["execution_eligible"] is False
+    assert sec["release_permitted"] is False
+    assert sec["promotion_evaluated"] is False
+    assert sec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in sec.values())
+
+    # 3. Alternate variants (ekubo_single_live, unprofitable_high_bf, zero_deposit_pool) ingest.
+    for variant_name, expected_act in (
+        ("ekubo_single_live", LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO),
+        ("unprofitable_high_bf", LIVE_DEPOSIT_REGIME_ACT_UNPROFITABLE),
+        ("zero_deposit_pool", LIVE_DEPOSIT_REGIME_ACT_ZERO_DP),
+    ):
+        rp = tmp_path / f"live_deposit_regime_{variant_name}.json"
+        rp.write_bytes(canonical_json(regime_samples[variant_name]))
+        out_var = tmp_path / f"radar-w58-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_var),
+                    "--now-ms",
+                    "1795800000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-live-deposit-regime-json",
+                    str(rp),
+                ]
+            )
+            == 0
+        )
+        rep_var = json.loads((out_var / "radar_report.json").read_bytes())
+        assert rep_var["reth_live_deposit_regime"]["live_actionability"] == expected_act
+
+    # 4. Legacy Wave 57 omission: omitting 30th flag keeps keys cleanly absent.
+    assert "reth_live_deposit_regime_sha256" not in manifest_29
+    report_29 = json.loads((out_29 / "radar_report.json").read_bytes())
+    assert "reth_live_deposit_regime" not in report_29
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_rust_eval_elapsed_us",
+        "float_ekubo_0d_gas",
+        "resealed_live_actionability_mismatch",
+        "resealed_frontier_cell_count_mismatch",
+        "resealed_dynamic_tick_gas_flag_mismatch",
+        "resealed_dual_gain_arithmetic",
+        "resealed_breakeven_mismatch",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave58_live_deposit_regime(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    samples = _sample_wave58_live_deposit_regime_reports()
+    report = copy.deepcopy(samples["dual_2tx_live_calibrated"])
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w58_regime_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "missing_report_sha256":
+        artifact_path.write_bytes(canonical_json(body))
+    elif tamper_case == "float_rust_eval_elapsed_us":
+        raw = canonical_json(report)
+        artifact_path.write_bytes(
+            raw.replace(b'"rust_eval_elapsed_us":125', b'"rust_eval_elapsed_us":125.5', 1)
+        )
+    elif tamper_case == "float_ekubo_0d_gas":
+        raw = canonical_json(report)
+        ek_gas = report["gas_model"]["ekubo_0d_gas"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"ekubo_0d_gas":{ek_gas}'.encode(),
+                f'"ekubo_0d_gas":{ek_gas}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-live-deposit-regime.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "observation_only_false":
+            body["observation_only"] = False
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "resealed_live_actionability_mismatch":
+            body["live_deposit_pool_assessment"]["live_actionability"] = (
+                LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO
+            )
+            body["summary"]["live_actionability"] = LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO
+        elif tamper_case == "resealed_frontier_cell_count_mismatch":
+            body["summary"]["frontier_cell_count"] += 1
+        elif tamper_case == "resealed_dynamic_tick_gas_flag_mismatch":
+            body["parameters"]["dynamic_tick_gas_enabled"] = False
+        elif tamper_case == "resealed_dual_gain_arithmetic":
+            body["live_deposit_pool_assessment"]["dual_2tx_gain_vs_best_single_wei"] = str(
+                int(body["live_deposit_pool_assessment"]["dual_2tx_gain_vs_best_single_wei"], 10)
+                + 1
+            )
+        elif tamper_case == "resealed_breakeven_mismatch":
+            body["live_deposit_pool_assessment"]["breakeven_base_fee_wei"] = str(
+                int(body["live_deposit_pool_assessment"]["breakeven_base_fee_wei"], 10) + 1
+            )
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w58_regime_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795800000000",
+            "--bench-iters",
+            "5",
+            "--reth-live-deposit-regime-json",
             str(artifact_path),
         ]
     )

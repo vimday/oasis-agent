@@ -43,6 +43,39 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import analyze_dual_deep_whale_splits
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_PROFITABLE_DUAL_DEEP_2TX as LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_PROFITABLE_SINGLE_TX_EKUBO as LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_UNPROFITABLE_AT_LIVE_BASE_FEE as LIVE_DEPOSIT_REGIME_ACT_UNPROFITABLE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    ACTIONABILITY_ZERO_DEPOSIT_POOL as LIVE_DEPOSIT_REGIME_ACT_ZERO_DP,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    CAPTURE_MODE_LIVE_MULTICALL3 as LIVE_DEPOSIT_REGIME_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    CAPTURE_MODE_OFFLINE as LIVE_DEPOSIT_REGIME_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    DEPOSIT_POOL_SOURCE_LIVE_MULTICALL3 as LIVE_DEPOSIT_REGIME_DP_SRC_LIVE,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    GWEI as LIVE_DEPOSIT_REGIME_GWEI,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    REPORT_SCHEMA as LIVE_DEPOSIT_REGIME_SCHEMA,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    WAD as LIVE_DEPOSIT_REGIME_WAD,
+)
+from oasis_agent.fastpath.reth_live_deposit_regime import (
+    analyze_live_deposit_regime,
+)
 from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     CAPTURE_MODE_LIVE_EL_PROBE as SATURN_EL_WATCH_CAPTURE_LIVE,
 )
@@ -160,6 +193,24 @@ from .test_reth_dual_deep_shadow_monitor import (
 )
 from .test_reth_dual_deep_shadow_monitor import (
     _make_shadow_bundle as _make_w55_monitor_shadow_bundle,
+)
+from .test_reth_live_deposit_regime import (
+    CALIBRATED_TICK_GAS as _W58_REGIME_CALIBRATED_TICK_GAS,
+)
+from .test_reth_live_deposit_regime import (
+    WAVE55_LIVE_DEPOSIT_POOL_WEI as _W58_REGIME_WAVE55_DP_WEI,
+)
+from .test_reth_live_deposit_regime import (
+    _make_cl_probe as _make_w58_regime_cl_probe,
+)
+from .test_reth_live_deposit_regime import (
+    _make_el_balance_watch_report as _make_w58_regime_el_watch,
+)
+from .test_reth_live_deposit_regime import (
+    _make_osaka_whale_drill as _make_w58_regime_osaka_drill,
+)
+from .test_reth_live_deposit_regime import (
+    _make_wsteth_pools_snapshot as _make_w58_regime_wsteth_pools,
 )
 from .test_reth_saturn_el_balance_watch import (
     BASE_RATE_WAD as _W56_EL_BASE_RATE_WAD,
@@ -12963,6 +13014,467 @@ def test_wave57_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
     # 4. Orphan manifest digest when section is absent from radar_report.json.
     run_orphan, _ = _write_radar_bundle(
         tmp_path / "radar-bad-w57-orphan",
+        _v2_report(),
+        manifest_overrides=base_manifest,
+    )
+    with _radar_client(tmp_path, run_orphan) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _w58_fixed_perf_counter(elapsed_us: int) -> Callable[[], int]:
+    ticks = iter((1_000_000, 1_000_000 + elapsed_us * 1_000))
+    return lambda: next(ticks)
+
+
+def _sample_wave58_live_deposit_regime_cli_artifacts() -> dict[str, dict[str, Any]]:
+    base_probe = _make_w58_regime_cl_probe()
+    split_probe = _make_w58_regime_cl_probe(ekubo_liquidity=6_000 * LIVE_DEPOSIT_REGIME_WAD)
+    base_pools = _make_w58_regime_wsteth_pools(multi_v4=True)
+    drill = _make_w58_regime_osaka_drill()
+    el_watch_16 = _make_w58_regime_el_watch(deposit_pool_balance_wei=_W58_REGIME_WAVE55_DP_WEI)
+
+    dual_2tx_live_calibrated = analyze_live_deposit_regime(
+        split_probe,
+        base_pools,
+        live_deposit_pool_wei=72 * LIVE_DEPOSIT_REGIME_WAD,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=LIVE_DEPOSIT_REGIME_CAPTURE_LIVE,
+        capture_requests_used=4,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        deposit_pool_source_override=LIVE_DEPOSIT_REGIME_DP_SRC_LIVE,
+        perf_counter_ns=_w58_fixed_perf_counter(125),
+    )
+    ekubo_single_live = analyze_live_deposit_regime(
+        base_probe,
+        base_pools,
+        el_balance_watch=el_watch_16,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=LIVE_DEPOSIT_REGIME_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        perf_counter_ns=_w58_fixed_perf_counter(98),
+    )
+    high_bf = (
+        int(ekubo_single_live["live_deposit_pool_assessment"]["breakeven_base_fee_wei"], 10)
+        + 10_000 * LIVE_DEPOSIT_REGIME_GWEI
+    )
+    unprofitable_high_bf = analyze_live_deposit_regime(
+        base_probe,
+        base_pools,
+        live_deposit_pool_wei=_W58_REGIME_WAVE55_DP_WEI,
+        base_fee_wei_override=high_bf,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        perf_counter_ns=_w58_fixed_perf_counter(110),
+    )
+    zero_deposit_pool = analyze_live_deposit_regime(
+        base_probe,
+        base_pools,
+        live_deposit_pool_wei=0,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        allow_python_fallback=True,
+        perf_counter_ns=_w58_fixed_perf_counter(75),
+    )
+    return {
+        "dual_2tx_live_calibrated": dual_2tx_live_calibrated,
+        "ekubo_single_live": ekubo_single_live,
+        "unprofitable_high_bf": unprofitable_high_bf,
+        "zero_deposit_pool": zero_deposit_pool,
+    }
+
+
+def _valid_reth_live_deposit_regime(*, variant: str = "dual_2tx_live_calibrated") -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "live_deposit_regime.json"
+        path.write_bytes(
+            canonical_json(_sample_wave58_live_deposit_regime_cli_artifacts()[variant])
+        )
+        return radar_cli._ingest_reth_live_deposit_regime(path)
+
+
+_W58_BASE_REGIME = _valid_reth_live_deposit_regime(variant="dual_2tx_live_calibrated")
+_W58_EKUBO_REGIME = _valid_reth_live_deposit_regime(variant="ekubo_single_live")
+_W58_UNPROF_REGIME = _valid_reth_live_deposit_regime(variant="unprofitable_high_bf")
+_W58_ZERO_REGIME = _valid_reth_live_deposit_regime(variant="zero_deposit_pool")
+
+
+WAVE58_LIVE_DEPOSIT_REGIME_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "bad_report_sha256_format": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"report_sha256": "not-a-sha256"})
+    ),
+    "bad_schema": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"schema": "oasis.reth-live-deposit-regime.v99"})
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_release_permitted": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"release_permitted": True})
+    ),
+    "unlock_promotion_evaluated": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"promotion_evaluated": True})
+    ),
+    "unlock_direct_gate": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "shadow_false": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"shadow_only": False})
+    ),
+    "observation_only_false": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"observation_only": False})
+    ),
+    "nonzero_rpc_cost": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"rpc_cost_usd_micros": 1})
+    ),
+    "bad_capture_mode": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"capture_mode": "unknown_mode"})
+    ),
+    "offline_nonzero_requests": _mutate_wave52_section(
+        _W58_EKUBO_REGIME, lambda s: s.update({"capture_requests_used": 1})
+    ),
+    "live_zero_requests": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"capture_requests_used": 0})
+    ),
+    "bad_deposit_pool_address": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"deposit_pool_address": "0x" + "11" * 20})
+    ),
+    "same_block_verified_false": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"same_block_verified": False})
+    ),
+    "dynamic_tick_gas_flag_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"dynamic_tick_gas_enabled": False})
+    ),
+    "zero_tick_gas_but_dynamic_true": _mutate_wave52_section(
+        _W58_ZERO_REGIME, lambda s: s.update({"dynamic_tick_gas_enabled": True})
+    ),
+    "low_ekubo_0d_gas": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"ekubo_0d_gas": 20_999})
+    ),
+    "low_seq_2tx_gas": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"sequential_2tx_gas": 41_999})
+    ),
+    "max_burnable_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update({"max_burnable_reth_wei": str(int(s["max_burnable_reth_wei"], 10) + 1)}),
+    ),
+    "actionability_winner_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update({"live_actionability": LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO}),
+    ),
+    "zero_deposit_with_nonzero_winner": _mutate_wave52_section(
+        _W58_ZERO_REGIME,
+        lambda s: s.update({"live_winner": "ekubo_direct_only"}),
+    ),
+    "dual_gain_arithmetic_tamper": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update(
+            {
+                "dual_2tx_gain_vs_best_single_wei": str(
+                    int(s["dual_2tx_gain_vs_best_single_wei"], 10) + 1
+                )
+            }
+        ),
+    ),
+    "live_net_profit_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update({"live_net_profit_wei": str(int(s["live_net_profit_wei"], 10) + 1)}),
+    ),
+    "none_profitable_nonzero_gain": _mutate_wave52_section(
+        _W58_UNPROF_REGIME,
+        lambda s: s.update({"dual_2tx_gain_vs_best_single_wei": "1"}),
+    ),
+    "breakeven_max_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update(
+            {"breakeven_base_fee_wei": str(int(s["breakeven_base_fee_wei"], 10) + 1)}
+        ),
+    ),
+    "crossover_bf_without_ref_route": _mutate_wave52_section(
+        _W58_ZERO_REGIME,
+        lambda s: s.update({"dual_vs_single_crossover_base_fee_wei": "100000000"}),
+    ),
+    "crossover_ref_mismatch_best_single": _mutate_wave52_section(
+        _W58_EKUBO_REGIME,
+        lambda s: s.update({"crossover_reference_single_route": "wsteth_two_hop_only"}),
+    ),
+    "small_dual_without_small_prof": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update({"smallest_profitable_reference_deposit_wei": None}),
+    ),
+    "small_dual_lt_small_prof": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update(
+            {
+                "smallest_profitable_reference_deposit_wei": str(
+                    int(s["smallest_dual_2tx_winning_reference_deposit_wei"], 10) + 1
+                )
+            }
+        ),
+    ),
+    "frontier_cell_product_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update(
+            {
+                "frontier_cell_count": s["frontier_cell_count"] + 1,
+                "unprofitable_frontier_cell_count": s["unprofitable_frontier_cell_count"] + 1,
+            }
+        ),
+    ),
+    "frontier_cell_sum_mismatch": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update(
+            {"unprofitable_frontier_cell_count": s["unprofitable_frontier_cell_count"] + 1}
+        ),
+    ),
+    "live_winner_zero_frontier_cells": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update(
+            {
+                "unprofitable_frontier_cell_count": (
+                    s["unprofitable_frontier_cell_count"]
+                    + s["dual_2tx_winning_frontier_cell_count"]
+                ),
+                "dual_2tx_winning_frontier_cell_count": 0,
+                "smallest_dual_2tx_winning_reference_deposit_wei": None,
+            }
+        ),
+    ),
+    "deposit_count_gap_gt_1": _mutate_wave52_section(
+        _W58_BASE_REGIME,
+        lambda s: s.update({"reference_deposit_count": s["deposit_size_count"] - 2}),
+    ),
+    "float_rust_eval_elapsed_us": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"rust_eval_elapsed_us": 125.5})
+    ),
+    "bool_for_int_block_number": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"block_number": True})
+    ),
+    "extra_top_level_key": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"unexpected": 1})
+    ),
+    "missing_top_level_key": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.pop("rust_eval_elapsed_us")
+    ),
+    "conflicting_unavailable_with_payload": _mutate_wave52_section(
+        _W58_BASE_REGIME, lambda s: s.update({"available": False})
+    ),
+}
+
+
+def test_wave58_30th_live_deposit_regime_e2e_api_routes(tmp_path: Path) -> None:
+    """E2E: 30th artifact serves identically across summary/engines/reth-burn (6/6 HTTP 200)."""
+    regime_samples = _sample_wave58_live_deposit_regime_cli_artifacts()
+    joint_samples = _sample_wave57_saturn_joint_watch_cli_artifacts()
+
+    joint_path = tmp_path / "saturn_joint_watch_29.json"
+    joint_path.write_bytes(canonical_json(joint_samples["live_activity_t2"]))
+    regime_path = tmp_path / "live_deposit_regime_30.json"
+    regime_path.write_bytes(canonical_json(regime_samples["dual_2tx_live_calibrated"]))
+
+    # 1. Full Wave 58 bundle with 29th + 30th serves 6/6 HTTP 200 with exact parity.
+    run_dir = tmp_path / "radar-w58-e2e-full"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_joint_watch_json=joint_path,
+        reth_live_deposit_regime_json=regime_path,
+    )
+    assert (
+        manifest["reth_live_deposit_regime_sha256"]
+        == regime_samples["dual_2tx_live_calibrated"]["report_sha256"]
+    )
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, route
+        summary_j = responses["/api/v1/radar/summary"].json()
+        engines_j = responses["/api/v1/radar/engines"].json()["engines"]
+        reth_j = responses["/api/v1/radar/reth-burn"].json()
+
+        key = "reth_live_deposit_regime"
+        assert summary_j[key] == engines_j[key] == reth_j[key]
+        sec = reth_j[key]
+        assert sec["available"] is True
+        assert sec["schema"] == LIVE_DEPOSIT_REGIME_SCHEMA
+        assert sec["shadow_only"] is True
+        assert sec["observation_only"] is True
+        assert sec["rpc_cost_usd_micros"] == 0
+        assert sec["execution_eligible"] is False
+        assert sec["release_permitted"] is False
+        assert sec["promotion_evaluated"] is False
+        assert sec["counts_toward_direct_5bps_gate"] is False
+        assert sec["live_actionability"] == LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX
+        assert sec["live_winner"] == "dual_deep_sequential_2tx"
+        assert sec["dynamic_tick_gas_enabled"] is True
+        assert sec["ekubo_per_crossed_tick_gas"] == _W58_REGIME_CALIBRATED_TICK_GAS
+        assert sec["rust_eval_elapsed_us"] == 125
+
+    # 2. Alternate variants serve 6/6 HTTP 200 with exact parity.
+    for variant_name, expected_act in (
+        ("ekubo_single_live", LIVE_DEPOSIT_REGIME_ACT_SINGLE_EKUBO),
+        ("unprofitable_high_bf", LIVE_DEPOSIT_REGIME_ACT_UNPROFITABLE),
+        ("zero_deposit_pool", LIVE_DEPOSIT_REGIME_ACT_ZERO_DP),
+    ):
+        rp = tmp_path / f"live_deposit_regime_{variant_name}.json"
+        rp.write_bytes(canonical_json(regime_samples[variant_name]))
+        out_var = tmp_path / f"radar-w58-e2e-{variant_name}"
+        radar_cli.run_radar(
+            mode="synthetic",
+            out_dir=out_var,
+            now_ms=NOW_MS,
+            bench_iters=5,
+            reth_live_deposit_regime_json=rp,
+        )
+        with _radar_client(tmp_path, out_var) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 200, (variant_name, route)
+            summary_v = client.get("/api/v1/radar/summary").json()
+            engines_v = client.get("/api/v1/radar/engines").json()["engines"]
+            reth_v = client.get("/api/v1/radar/reth-burn").json()
+            assert (
+                summary_v["reth_live_deposit_regime"]
+                == engines_v["reth_live_deposit_regime"]
+                == reth_v["reth_live_deposit_regime"]
+            )
+            assert reth_v["reth_live_deposit_regime"]["live_actionability"] == expected_act
+
+    # 3. Legacy Wave 57 bundle omitting 30th serves 6/6 HTTP 200 cleanly without 30th key.
+    run_w57_legacy = tmp_path / "radar-w58-legacy-w57"
+    radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_w57_legacy,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_joint_watch_json=joint_path,
+    )
+    with _radar_client(tmp_path, run_w57_legacy) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_leg = client.get("/api/v1/radar/reth-burn").json()
+        assert "reth_saturn_joint_watch" in reth_leg
+        assert "reth_live_deposit_regime" not in reth_leg
+
+    # 4. Explicit unavailable sentinel section serves 6/6 HTTP 200 cleanly.
+    unavail_report = _v2_report()
+    unavail_report["reth_live_deposit_regime"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    unavail_dir, _ = _write_radar_bundle(tmp_path / "radar-w58-unavail", unavail_report)
+    with _radar_client(tmp_path, unavail_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_unavail = client.get("/api/v1/radar/reth-burn").json()
+        assert reth_unavail["reth_live_deposit_regime"]["available"] is False
+        assert reth_unavail["reth_live_deposit_regime"]["report_sha256"] is None
+
+
+@pytest.mark.parametrize("case", sorted(WAVE58_LIVE_DEPOSIT_REGIME_CORRUPT_CASES))
+def test_wave58_live_deposit_regime_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Manifest-resealed semantic tampers on 30th MUST return HTTP 503 across all 6 routes."""
+    corrupt_sec = WAVE58_LIVE_DEPOSIT_REGIME_CORRUPT_CASES[case]
+    report = _v2_report()
+    report["reth_live_deposit_regime"] = corrupt_sec
+    manifest_overrides: dict[str, Any] = {}
+    if isinstance(corrupt_sec.get("report_sha256"), str):
+        manifest_overrides["reth_live_deposit_regime_sha256"] = corrupt_sec["report_sha256"]
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w58-regime-{case}",
+        report,
+        manifest_overrides=manifest_overrides,
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503, (case, route)
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave58_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
+    tmp_path: Path,
+) -> None:
+    """Raw un-resealed tampers & manifest digest mismatches on 30th fail closed 6/6."""
+    report = _v2_report()
+    report["reth_live_deposit_regime"] = copy.deepcopy(_W58_BASE_REGIME)
+    base_manifest = {
+        "reth_live_deposit_regime_sha256": _W58_BASE_REGIME["report_sha256"],
+    }
+
+    # 1. Raw un-resealed tamper on live_actionability.
+    run_raw_act, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w58-raw-act",
+        report,
+        manifest_overrides=base_manifest,
+    )
+    raw_bytes = (run_raw_act / "radar_report.json").read_bytes()
+    tampered_act = raw_bytes.replace(
+        b'"live_actionability":"profitable_dual_deep_2tx"',
+        b'"live_actionability":"profitable_single_tx_ekubo"',
+        1,
+    )
+    assert tampered_act != raw_bytes
+    (run_raw_act / "radar_report.json").write_bytes(tampered_act)
+    with _radar_client(tmp_path, run_raw_act) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # 2. Raw un-resealed tamper on live_deposit_pool_wei.
+    run_raw_dp, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w58-raw-dp",
+        report,
+        manifest_overrides=base_manifest,
+    )
+    raw_dp_bytes = (run_raw_dp / "radar_report.json").read_bytes()
+    dp_str = f'"live_deposit_pool_wei":"{72 * LIVE_DEPOSIT_REGIME_WAD}"'.encode()
+    tampered_dp = raw_dp_bytes.replace(
+        dp_str,
+        f'"live_deposit_pool_wei":"{73 * LIVE_DEPOSIT_REGIME_WAD}"'.encode(),
+        1,
+    )
+    assert tampered_dp != raw_dp_bytes
+    (run_raw_dp / "radar_report.json").write_bytes(tampered_dp)
+    with _radar_client(tmp_path, run_raw_dp) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # 3. Manifest digest mismatch for 30th (even with valid radar_report_sha256).
+    run_mm, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w58-mm",
+        report,
+        manifest_overrides={"reth_live_deposit_regime_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_mm) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # 4. Orphan manifest digest when section is absent from radar_report.json.
+    run_orphan, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w58-orphan",
         _v2_report(),
         manifest_overrides=base_manifest,
     )
