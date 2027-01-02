@@ -49,6 +49,42 @@ from ..fastpath.reth_burnable_collateral_regime import (
 from ..fastpath.reth_burnable_collateral_regime import (
     classify_immediate_actionability as _classify_burnable_collateral_actionability,
 )
+from ..fastpath.reth_curve_venues import (
+    ADAPTER_VERDICT_SET as _CURVE_VENUES_ADAPTER_VERDICTS,
+)
+from ..fastpath.reth_curve_venues import (
+    CANONICAL_CURVE_POOL_KEYS as _CURVE_VENUES_CANONICAL_POOL_KEYS,
+)
+from ..fastpath.reth_curve_venues import (
+    CANONICAL_CURVE_POOLS as _CURVE_VENUES_CANONICAL_POOLS,
+)
+from ..fastpath.reth_curve_venues import (
+    CAPTURE_MODE_OFFLINE_SNAPSHOT as _CURVE_VENUES_CAPTURE_OFFLINE,
+)
+from ..fastpath.reth_curve_venues import (
+    CAPTURE_MODES as _CURVE_VENUES_CAPTURE_MODES,
+)
+from ..fastpath.reth_curve_venues import (
+    CURVE_VENUES_PROBE_SCHEMA as _CURVE_VENUES_PROBE_SCHEMA,
+)
+from ..fastpath.reth_curve_venues import (
+    EXECUTOR_EIP170_BYTECODE_MARGIN_BYTES as _CURVE_VENUES_EIP170_MARGIN_BYTES,
+)
+from ..fastpath.reth_curve_venues import (
+    LIVE_THREE_RPC_EXPECTED_REQUESTS as _CURVE_VENUES_LIVE_3RPC,
+)
+from ..fastpath.reth_curve_venues import (
+    LIVE_TWO_RPC_EXPECTED_REQUESTS as _CURVE_VENUES_LIVE_2RPC,
+)
+from ..fastpath.reth_curve_venues import (
+    ROLE_DIRECT_WETH_RETH as _CURVE_VENUES_ROLE_DIRECT,
+)
+from ..fastpath.reth_curve_venues import (
+    ROLE_SECOND_LEG_WSTETH_RETH as _CURVE_VENUES_ROLE_WSTETH,
+)
+from ..fastpath.reth_curve_venues import (
+    compute_adapter_verdict as _compute_curve_adapter_verdict,
+)
 from ..fastpath.reth_dual_deep_multiblock import (
     DRILL_SCHEMA as _DUAL_DEEP_MB_DRILL_SCHEMA,
 )
@@ -80,7 +116,13 @@ from ..fastpath.reth_dual_deep_multiblock import (
     WIN_RATE_BPS_FORMULA as _DUAL_DEEP_MB_WIN_RATE_FORMULA,
 )
 from ..fastpath.reth_dual_deep_shadow import (
+    CAPTURE_MODE_OFFLINE as _DUAL_DEEP_SWEEP_CAPTURE_OFFLINE,
+)
+from ..fastpath.reth_dual_deep_shadow import (
     SHADOW_BUNDLE_SCHEMA as _DUAL_DEEP_SHADOW_BUNDLE_SCHEMA,
+)
+from ..fastpath.reth_dual_deep_shadow import (
+    VALID_CAPTURE_MODES as _DUAL_DEEP_SWEEP_CAPTURE_MODES,
 )
 from ..fastpath.reth_dual_deep_shadow import (
     verify_dual_deep_2tx_shadow_bundle_report,
@@ -2406,6 +2448,105 @@ _SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS = frozenset(
         "counts_toward_direct_5bps_gate",
     }
 )
+_CURVE_VENUES_PROBE_DIRECT_POOL_KEYS = frozenset(
+    spec.pool_key
+    for spec in _CURVE_VENUES_CANONICAL_POOLS
+    if spec.leg_role == _CURVE_VENUES_ROLE_DIRECT
+)
+_CURVE_VENUES_PROBE_WSTETH_POOL_KEYS = frozenset(
+    spec.pool_key
+    for spec in _CURVE_VENUES_CANONICAL_POOLS
+    if spec.leg_role == _CURVE_VENUES_ROLE_WSTETH
+)
+_CURVE_VENUES_PROBE_CANONICAL_ORDER = {
+    key: idx for idx, key in enumerate(_CURVE_VENUES_CANONICAL_POOL_KEYS)
+}
+_CURVE_VENUES_PROBE_EDGE_BPS_MIN = -10_000
+_CURVE_VENUES_PROBE_EDGE_BPS_MAX = 10_000_000
+_CURVE_VENUES_PROBE_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "source_file_sha256",
+    "block_number",
+    "block_hash",
+    "probe_mode",
+    "rpc_requests_used",
+    "pool_count",
+    "verified_pool_count",
+    "total_reth_reserve_wei",
+    "total_tvl_eth_wei",
+    "adapter_verdict",
+    "best_direct_pool_key",
+    "best_direct_edge_bps",
+    "best_wsteth_pool_key",
+    "best_wsteth_edge_bps",
+    "qualifying_pool_keys",
+    "eip170_remaining_bytes",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "observation_only",
+)
+_CURVE_VENUES_PROBE_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_CURVE_VENUES_PROBE_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
+_DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA = "oasis.reth-dual-deep-2tx-crossover-sweep.v1"
+_DUAL_DEEP_CROSSOVER_SWEEP_MIN_SURGES = 2
+_DUAL_DEEP_CROSSOVER_SWEEP_MAX_SURGES = 16
+_DUAL_DEEP_CROSSOVER_SWEEP_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "source_file_sha256",
+    "block_number",
+    "block_hash",
+    "sweep_capture_mode",
+    "total_rpc_requests_used",
+    "osaka_drill_invocations",
+    "surge_count",
+    "min_surge_eth_wei",
+    "max_surge_eth_wei",
+    "effective_base_fee_wei",
+    "concentrate_bribe_on_final_tx",
+    "crossover_detected",
+    "highest_single_tx_surge_eth_wei",
+    "lowest_dual_2tx_surge_eth_wei",
+    "monotonic_crossover",
+    "max_dual_2tx_gain_wei",
+    "max_final_tx_bribe_share_bps",
+    "osaka_parity_evaluated",
+    "all_osaka_winner_agreed",
+    "max_osaka_drift_bps",
+    "all_safety_invariants_passed",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "unsigned_only",
+    "raw_signed_tx_present",
+    "broadcast_attempted",
+)
+_DUAL_DEEP_CROSSOVER_SWEEP_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_DUAL_DEEP_CROSSOVER_SWEEP_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
+_NULLABLE_WAVE_MANIFEST_KEYS = frozenset(
+    {
+        "reth_curve_venues_probe_sha256",
+        "reth_dual_deep_crossover_sweep_sha256",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -2440,6 +2581,8 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_live_deposit_regime",
     "reth_burnable_collateral_regime",
     "reth_saturn_exit_settlement_forecast",
+    "reth_curve_venues_probe",
+    "reth_dual_deep_crossover_sweep",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -2614,6 +2757,14 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
             _build_reth_saturn_exit_settlement_forecast(
                 engines["reth_saturn_exit_settlement_forecast"]
             )
+        )
+    if "reth_curve_venues_probe" in engines:
+        engines["reth_curve_venues_probe"] = _build_reth_curve_venues_probe(
+            engines["reth_curve_venues_probe"]
+        )
+    if "reth_dual_deep_crossover_sweep" in engines:
+        engines["reth_dual_deep_crossover_sweep"] = _build_reth_dual_deep_crossover_sweep(
+            engines["reth_dual_deep_crossover_sweep"]
         )
     return engines
 
@@ -3630,6 +3781,28 @@ def _empty_reth_saturn_exit_settlement_forecast() -> dict[str, Any]:
     return {
         "available": False,
         **dict.fromkeys(_SATURN_EXIT_SETTLEMENT_FORECAST_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_curve_venues_probe() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_CURVE_VENUES_PROBE_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_dual_deep_crossover_sweep() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_DUAL_DEEP_CROSSOVER_SWEEP_EMPTY_NON_AUTH_FIELDS, None),
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -14075,6 +14248,353 @@ def _build_reth_saturn_exit_settlement_forecast(raw: dict[str, Any]) -> dict[str
     }
 
 
+def _build_reth_curve_venues_probe(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_curve_venues_probe`` fail-closed."""
+    label = "reth_curve_venues_probe"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_CURVE_VENUES_PROBE_SECTION_KEYS) or any(
+            raw.get(field) is not None for field in _CURVE_VENUES_PROBE_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_curve_venues_probe availability")
+        return _empty_reth_curve_venues_probe()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _CURVE_VENUES_PROBE_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _CURVE_VENUES_PROBE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CURVE_VENUES_PROBE_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    block_number = _req_nonneg_int(raw, "block_number", label)
+    block_hash = raw.get("block_hash")
+    probe_mode = raw.get("probe_mode")
+    rpc_requests_used = _req_nonneg_int(raw, "rpc_requests_used", label)
+    if (
+        block_number < 1
+        or block_number > _SATURN_EXIT_FORECAST_UINT64_MAX
+        or type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _SATURN_EXIT_FORECAST_ZERO_HASH32
+        or type(probe_mode) is not str
+        or probe_mode not in _CURVE_VENUES_CAPTURE_MODES
+    ):
+        raise ValueError(f"{label} block binding or probe_mode invalid")
+    if probe_mode == _CURVE_VENUES_CAPTURE_OFFLINE:
+        if rpc_requests_used != 0:
+            raise ValueError(f"{label} offline probe_mode requires rpc_requests_used == 0")
+    elif rpc_requests_used not in (_CURVE_VENUES_LIVE_2RPC, _CURVE_VENUES_LIVE_3RPC):
+        raise ValueError(f"{label} live probe_mode requires rpc_requests_used in (2, 3)")
+
+    pool_count = _req_nonneg_int(raw, "pool_count", label)
+    verified_pool_count = _req_nonneg_int(raw, "verified_pool_count", label)
+    expected_pools = len(_CURVE_VENUES_CANONICAL_POOLS)
+    if pool_count != expected_pools or verified_pool_count != pool_count:
+        raise ValueError(f"{label} pool counts must equal {expected_pools}")
+
+    total_reth_s = _req_uint_str(raw, "total_reth_reserve_wei", label)
+    total_tvl_s = _opt_uint_str(raw, "total_tvl_eth_wei", label)
+    total_reth = int(total_reth_s, 10)
+    total_tvl = None if total_tvl_s is None else int(total_tvl_s, 10)
+    if total_reth > _SATURN_EXIT_FORECAST_UINT256_MAX or (
+        total_tvl is not None and total_tvl > _SATURN_EXIT_FORECAST_UINT256_MAX
+    ):
+        raise ValueError(f"{label} reserve or TVL exceeds uint256 max")
+
+    adapter_verdict = raw.get("adapter_verdict")
+    if type(adapter_verdict) is not str or adapter_verdict not in _CURVE_VENUES_ADAPTER_VERDICTS:
+        raise ValueError(f"{label}.adapter_verdict invalid")
+
+    raw_qualifying = raw.get("qualifying_pool_keys")
+    if not isinstance(raw_qualifying, list) or any(
+        type(k) is not str or k not in _CURVE_VENUES_PROBE_CANONICAL_ORDER for k in raw_qualifying
+    ):
+        raise ValueError(f"{label}.qualifying_pool_keys must be a list of canonical pool keys")
+    qualifying_pool_keys = [str(k) for k in raw_qualifying]
+    if len(set(qualifying_pool_keys)) != len(qualifying_pool_keys):
+        raise ValueError(f"{label}.qualifying_pool_keys contains duplicate entries")
+    canonical_orders = [_CURVE_VENUES_PROBE_CANONICAL_ORDER[k] for k in qualifying_pool_keys]
+    if canonical_orders != sorted(canonical_orders):
+        raise ValueError(f"{label}.qualifying_pool_keys must preserve canonical pool order")
+    qualifying_direct = [
+        k for k in qualifying_pool_keys if k in _CURVE_VENUES_PROBE_DIRECT_POOL_KEYS
+    ]
+    qualifying_wsteth = [
+        k for k in qualifying_pool_keys if k in _CURVE_VENUES_PROBE_WSTETH_POOL_KEYS
+    ]
+    expected_verdict = _compute_curve_adapter_verdict(
+        qualifying_direct_pools=qualifying_direct,
+        qualifying_wsteth_second_leg_pools=qualifying_wsteth,
+    )
+    if adapter_verdict != expected_verdict:
+        raise ValueError(f"{label}.adapter_verdict conflicts with qualifying_pool_keys")
+    if qualifying_pool_keys and total_reth == 0:
+        raise ValueError(f"{label} qualifying pools require positive total_reth_reserve_wei")
+
+    best_direct_pool = raw.get("best_direct_pool_key")
+    best_direct_edge = raw.get("best_direct_edge_bps")
+    if best_direct_pool is None:
+        if best_direct_edge is not None:
+            raise ValueError(f"{label} best_direct_edge_bps must be null when pool is null")
+    else:
+        if (
+            type(best_direct_pool) is not str
+            or best_direct_pool not in _CURVE_VENUES_PROBE_DIRECT_POOL_KEYS
+            or type(best_direct_edge) is not int
+            or not (
+                _CURVE_VENUES_PROBE_EDGE_BPS_MIN
+                <= best_direct_edge
+                <= _CURVE_VENUES_PROBE_EDGE_BPS_MAX
+            )
+        ):
+            raise ValueError(f"{label} best_direct pool or edge invalid")
+
+    best_wsteth_pool = raw.get("best_wsteth_pool_key")
+    best_wsteth_edge = raw.get("best_wsteth_edge_bps")
+    if best_wsteth_pool is None:
+        if best_wsteth_edge is not None:
+            raise ValueError(f"{label} best_wsteth_edge_bps must be null when pool is null")
+    else:
+        if (
+            type(best_wsteth_pool) is not str
+            or best_wsteth_pool not in _CURVE_VENUES_PROBE_WSTETH_POOL_KEYS
+            or type(best_wsteth_edge) is not int
+            or not (
+                _CURVE_VENUES_PROBE_EDGE_BPS_MIN
+                <= best_wsteth_edge
+                <= _CURVE_VENUES_PROBE_EDGE_BPS_MAX
+            )
+        ):
+            raise ValueError(f"{label} best_wsteth pool or edge invalid")
+
+    eip170_remaining = _req_nonneg_int(raw, "eip170_remaining_bytes", label)
+    if eip170_remaining != _CURVE_VENUES_EIP170_MARGIN_BYTES:
+        raise ValueError(
+            f"{label}.eip170_remaining_bytes must be {_CURVE_VENUES_EIP170_MARGIN_BYTES}"
+        )
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _CURVE_VENUES_PROBE_SCHEMA,
+        "report_sha256": report_sha256,
+        "source_file_sha256": source_file_sha256,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "probe_mode": probe_mode,
+        "rpc_requests_used": rpc_requests_used,
+        "pool_count": pool_count,
+        "verified_pool_count": verified_pool_count,
+        "total_reth_reserve_wei": total_reth_s,
+        "total_tvl_eth_wei": total_tvl_s,
+        "adapter_verdict": adapter_verdict,
+        "best_direct_pool_key": best_direct_pool,
+        "best_direct_edge_bps": best_direct_edge,
+        "best_wsteth_pool_key": best_wsteth_pool,
+        "best_wsteth_edge_bps": best_wsteth_edge,
+        "qualifying_pool_keys": qualifying_pool_keys,
+        "eip170_remaining_bytes": eip170_remaining,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _build_reth_dual_deep_crossover_sweep(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_dual_deep_crossover_sweep`` fail-closed."""
+    label = "reth_dual_deep_crossover_sweep"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_DUAL_DEEP_CROSSOVER_SWEEP_SECTION_KEYS) or any(
+            raw.get(field) is not None for field in _DUAL_DEEP_CROSSOVER_SWEEP_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_dual_deep_crossover_sweep availability")
+        return _empty_reth_dual_deep_crossover_sweep()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _DUAL_DEEP_CROSSOVER_SWEEP_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("unsigned_only") is not True
+        or raw.get("raw_signed_tx_present") is not False
+        or raw.get("broadcast_attempted") is not False
+        or raw.get("all_safety_invariants_passed") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock unsigned/shadow/zero-broadcast/USD-0")
+
+    block_number = _req_nonneg_int(raw, "block_number", label)
+    block_hash = raw.get("block_hash")
+    sweep_capture_mode = raw.get("sweep_capture_mode")
+    total_rpc_requests = _req_nonneg_int(raw, "total_rpc_requests_used", label)
+    if (
+        block_number < 1
+        or block_number > _SATURN_EXIT_FORECAST_UINT64_MAX
+        or type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _SATURN_EXIT_FORECAST_ZERO_HASH32
+        or type(sweep_capture_mode) is not str
+        or sweep_capture_mode not in _DUAL_DEEP_SWEEP_CAPTURE_MODES
+        or total_rpc_requests > _SATURN_EXIT_FORECAST_UINT64_MAX
+    ):
+        raise ValueError(f"{label} block binding or capture mode invalid")
+    if sweep_capture_mode == _DUAL_DEEP_SWEEP_CAPTURE_OFFLINE and total_rpc_requests != 0:
+        raise ValueError(f"{label} offline capture mode requires total_rpc_requests_used == 0")
+
+    surge_count = _req_nonneg_int(raw, "surge_count", label)
+    if not (
+        _DUAL_DEEP_CROSSOVER_SWEEP_MIN_SURGES
+        <= surge_count
+        <= _DUAL_DEEP_CROSSOVER_SWEEP_MAX_SURGES
+    ):
+        raise ValueError(f"{label}.surge_count out of bounds")
+
+    min_surge_s = _req_pos_uint_str(raw, "min_surge_eth_wei", label)
+    max_surge_s = _req_pos_uint_str(raw, "max_surge_eth_wei", label)
+    base_fee_s = _req_uint_str(raw, "effective_base_fee_wei", label)
+    min_surge = int(min_surge_s, 10)
+    max_surge = int(max_surge_s, 10)
+    base_fee = int(base_fee_s, 10)
+    if (
+        min_surge > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or max_surge > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or base_fee > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or min_surge >= max_surge
+    ):
+        raise ValueError(f"{label} surge range or effective_base_fee_wei invalid")
+
+    concentrate_bribe = _req_bool(raw, "concentrate_bribe_on_final_tx", label)
+    crossover_detected = _req_bool(raw, "crossover_detected", label)
+    monotonic_crossover = _req_bool(raw, "monotonic_crossover", label)
+
+    high_single_raw = raw.get("highest_single_tx_surge_eth_wei")
+    if high_single_raw is None:
+        high_single_s: str | None = None
+        high_single: int | None = None
+    else:
+        high_single_s = _req_pos_uint_str(raw, "highest_single_tx_surge_eth_wei", label)
+        high_single = int(high_single_s, 10)
+        if not (min_surge <= high_single <= max_surge):
+            raise ValueError(f"{label}.highest_single_tx_surge_eth_wei outside sweep range")
+
+    low_dual_raw = raw.get("lowest_dual_2tx_surge_eth_wei")
+    if low_dual_raw is None:
+        low_dual_s: str | None = None
+        low_dual: int | None = None
+    else:
+        low_dual_s = _req_pos_uint_str(raw, "lowest_dual_2tx_surge_eth_wei", label)
+        low_dual = int(low_dual_s, 10)
+        if not (min_surge <= low_dual <= max_surge):
+            raise ValueError(f"{label}.lowest_dual_2tx_surge_eth_wei outside sweep range")
+
+    expected_crossover = high_single is not None and low_dual is not None
+    if crossover_detected is not expected_crossover:
+        raise ValueError(f"{label}.crossover_detected disagrees with boundary surges")
+    if expected_crossover:
+        if (
+            high_single is None
+            or low_dual is None
+            or high_single == low_dual
+            or monotonic_crossover is not (high_single < low_dual)
+        ):
+            raise ValueError(f"{label} crossover monotonicity invariant failed")
+    elif monotonic_crossover is not True:
+        raise ValueError(f"{label}.monotonic_crossover must be true when crossover_detected=false")
+
+    max_gain_s = _req_signed_int_str(raw, "max_dual_2tx_gain_wei", label)
+    max_gain = int(max_gain_s, 10)
+    if abs(max_gain) > _SATURN_EXIT_FORECAST_UINT256_MAX:
+        raise ValueError(f"{label}.max_dual_2tx_gain_wei exceeds uint256 magnitude")
+
+    max_bribe_share_bps = _req_nonneg_int(raw, "max_final_tx_bribe_share_bps", label)
+    if max_bribe_share_bps > _BPS_DENOM:
+        raise ValueError(f"{label}.max_final_tx_bribe_share_bps exceeds {_BPS_DENOM}")
+
+    osaka_invocations = _req_nonneg_int(raw, "osaka_drill_invocations", label)
+    osaka_evaluated = _req_bool(raw, "osaka_parity_evaluated", label)
+    all_winner_agreed = raw.get("all_osaka_winner_agreed")
+    max_drift_bps = raw.get("max_osaka_drift_bps")
+    if osaka_invocations not in (0, 1) or osaka_evaluated is not (osaka_invocations == 1):
+        raise ValueError(f"{label} osaka_drill_invocations conflicts with osaka_parity_evaluated")
+    if not osaka_evaluated:
+        if all_winner_agreed is not None or max_drift_bps is not None:
+            raise ValueError(
+                f"{label} Osaka parity fields must be null when osaka_parity_evaluated=false"
+            )
+    elif (
+        type(all_winner_agreed) is not bool
+        or type(max_drift_bps) is not int
+        or max_drift_bps < 0
+        or max_drift_bps > _SATURN_EXIT_FORECAST_UINT64_MAX
+    ):
+        raise ValueError(f"{label} Osaka parity fields invalid when osaka_parity_evaluated=true")
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA,
+        "report_sha256": report_sha256,
+        "source_file_sha256": source_file_sha256,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "sweep_capture_mode": sweep_capture_mode,
+        "total_rpc_requests_used": total_rpc_requests,
+        "osaka_drill_invocations": osaka_invocations,
+        "surge_count": surge_count,
+        "min_surge_eth_wei": min_surge_s,
+        "max_surge_eth_wei": max_surge_s,
+        "effective_base_fee_wei": base_fee_s,
+        "concentrate_bribe_on_final_tx": concentrate_bribe,
+        "crossover_detected": crossover_detected,
+        "highest_single_tx_surge_eth_wei": high_single_s,
+        "lowest_dual_2tx_surge_eth_wei": low_dual_s,
+        "monotonic_crossover": monotonic_crossover,
+        "max_dual_2tx_gain_wei": max_gain_s,
+        "max_final_tx_bribe_share_bps": max_bribe_share_bps,
+        "osaka_parity_evaluated": osaka_evaluated,
+        "all_osaka_winner_agreed": all_winner_agreed,
+        "max_osaka_drift_bps": max_drift_bps,
+        "all_safety_invariants_passed": True,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "unsigned_only": True,
+        "raw_signed_tx_present": False,
+        "broadcast_attempted": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -14133,12 +14653,18 @@ def _validate_manifest_reth_digests(
             "reth_saturn_exit_settlement_forecast_sha256",
             "reth_saturn_exit_settlement_forecast",
         ),
+        ("reth_curve_venues_probe_sha256", "reth_curve_venues_probe"),
+        ("reth_dual_deep_crossover_sweep_sha256", "reth_dual_deep_crossover_sweep"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
             continue
-        expected = _req_sha256(manifest, manifest_key, "evidence_manifest")
         wave_section = engines.get(section_key)
+        if manifest_key in _NULLABLE_WAVE_MANIFEST_KEYS and manifest[manifest_key] is None:
+            if wave_section is not None and wave_section.get("available") is True:
+                raise ValueError(f"manifest {manifest_key} conflicts with radar_report.json")
+            continue
+        expected = _req_sha256(manifest, manifest_key, "evidence_manifest")
         if (
             wave_section is None
             or wave_section.get("available") is not True

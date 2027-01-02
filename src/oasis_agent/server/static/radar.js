@@ -2511,6 +2511,112 @@ const saturnExitSettlementForecastSectionKeys = [
   "counts_toward_direct_5bps_gate",
 ];
 const saturnExitSettlementForecastSectionKeySet = new Set(saturnExitSettlementForecastSectionKeys);
+const curveVenuesProbeSchema = "oasis.reth-curve-venues-probe.v1";
+const curveVenuesProbeModes = new Set(["offline_snapshot", "live_el_probe"]);
+const curveVenuesProbePoolCount = 4;
+const curveVenuesProbeEip170MarginBytes = 2_429;
+const curveVenuesProbeEdgeBpsMin = -10_000;
+const curveVenuesProbeEdgeBpsMax = 10_000_000;
+const curveVenuesProbeDirectPoolKeys = new Set([
+  "curve_weth_reth_ng",
+  "curve_weth_reth_crypto",
+]);
+const curveVenuesProbeWstethPoolKeys = new Set([
+  "curve_reth_wsteth_stable",
+  "curve_wsteth_reth_crypto",
+]);
+const curveVenuesProbeCanonicalOrder = {
+  curve_weth_reth_ng: 0,
+  curve_weth_reth_crypto: 1,
+  curve_reth_wsteth_stable: 2,
+  curve_wsteth_reth_crypto: 3,
+};
+const curveVenuesProbeVerdicts = new Set([
+  "keep_ekubo_univ4_only",
+  "evaluate_curve_direct_adapter",
+  "evaluate_curve_wsteth_second_leg_adapter",
+  "evaluate_both_curve_adapters",
+]);
+const curveVenuesProbeEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "source_file_sha256",
+  "block_number",
+  "block_hash",
+  "probe_mode",
+  "rpc_requests_used",
+  "pool_count",
+  "verified_pool_count",
+  "total_reth_reserve_wei",
+  "total_tvl_eth_wei",
+  "adapter_verdict",
+  "best_direct_pool_key",
+  "best_direct_edge_bps",
+  "best_wsteth_pool_key",
+  "best_wsteth_edge_bps",
+  "qualifying_pool_keys",
+  "eip170_remaining_bytes",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "observation_only",
+];
+const curveVenuesProbeSectionKeys = [
+  "available",
+  ...curveVenuesProbeEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const curveVenuesProbeSectionKeySet = new Set(curveVenuesProbeSectionKeys);
+const dualDeepCrossoverSweepSchema = "oasis.reth-dual-deep-2tx-crossover-sweep.v1";
+const dualDeepCrossoverSweepCaptureModes = new Set([
+  "offline_snapshots",
+  "live_same_block_multicall3",
+]);
+const dualDeepCrossoverSweepMinSurges = 2;
+const dualDeepCrossoverSweepMaxSurges = 16;
+const dualDeepCrossoverSweepEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "source_file_sha256",
+  "block_number",
+  "block_hash",
+  "sweep_capture_mode",
+  "total_rpc_requests_used",
+  "osaka_drill_invocations",
+  "surge_count",
+  "min_surge_eth_wei",
+  "max_surge_eth_wei",
+  "effective_base_fee_wei",
+  "concentrate_bribe_on_final_tx",
+  "crossover_detected",
+  "highest_single_tx_surge_eth_wei",
+  "lowest_dual_2tx_surge_eth_wei",
+  "monotonic_crossover",
+  "max_dual_2tx_gain_wei",
+  "max_final_tx_bribe_share_bps",
+  "osaka_parity_evaluated",
+  "all_osaka_winner_agreed",
+  "max_osaka_drift_bps",
+  "all_safety_invariants_passed",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "unsigned_only",
+  "raw_signed_tx_present",
+  "broadcast_attempted",
+];
+const dualDeepCrossoverSweepSectionKeys = [
+  "available",
+  ...dualDeepCrossoverSweepEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const dualDeepCrossoverSweepSectionKeySet = new Set(dualDeepCrossoverSweepSectionKeys);
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -2529,6 +2635,10 @@ function isPosSafeInt(value) {
 
 function isUintStr(value) {
   return typeof value === "string" && uintStrPattern.test(value);
+}
+
+function isPosUintStr(value) {
+  return typeof value === "string" && posUintStrPattern.test(value);
 }
 
 function isSignedIntStr(value) {
@@ -2626,6 +2736,37 @@ function formatNoExclusiveDuration(secs) {
     return `${fmtInt(secs / 86_400)}d`;
   }
   return formatCountdownSeconds(secs);
+}
+
+function formatSignedBps(bps) {
+  if (bps === null || bps === undefined) return "n/a";
+  return bps > 0 ? `+${fmtInt(bps)} bps` : `${fmtInt(bps)} bps`;
+}
+
+function formatSurgeWeiToEth(weiStr) {
+  const wei = BigInt(weiStr);
+  const scale = 1_000_000_000_000_000_000n;
+  const whole = wei / scale;
+  const rem = wei % scale;
+  if (rem === 0n) return `${fmtInt(whole.toString())} ETH`;
+  const frac = rem.toString().padStart(18, "0").replace(/0+$/, "");
+  return `${fmtInt(whole.toString())}.${frac} ETH`;
+}
+
+function formatBpsPct2(bps) {
+  const whole = Math.trunc(bps / 100);
+  const frac = String(bps % 100).padStart(2, "0");
+  return `${whole}.${frac}%`;
+}
+
+function formatCurveAdapterVerdictLabel(verdict) {
+  if (verdict === "keep_ekubo_univ4_only") return "KEEP EKUBO/UNIV4 ONLY";
+  if (verdict === "evaluate_curve_direct_adapter") return "EVALUATE CURVE DIRECT";
+  if (verdict === "evaluate_curve_wsteth_second_leg_adapter") {
+    return "EVALUATE CURVE WSTETH 2ND-LEG";
+  }
+  if (verdict === "evaluate_both_curve_adapters") return "EVALUATE BOTH CURVE ADAPTERS";
+  return verdict;
 }
 
 function isCanonicalUtcStr(value) {
@@ -11217,6 +11358,251 @@ function isValidSaturnExitSettlementForecast(section) {
   return true;
 }
 
+function expectedCurveAdapterVerdict(qualifyingPoolKeys) {
+  const hasDirect = qualifyingPoolKeys.some(k => curveVenuesProbeDirectPoolKeys.has(k));
+  const hasWsteth = qualifyingPoolKeys.some(k => curveVenuesProbeWstethPoolKeys.has(k));
+  if (hasDirect && hasWsteth) return "evaluate_both_curve_adapters";
+  if (hasDirect) return "evaluate_curve_direct_adapter";
+  if (hasWsteth) return "evaluate_curve_wsteth_second_leg_adapter";
+  return "keep_ekubo_univ4_only";
+}
+
+function isValidCurveVenuesProbe(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => curveVenuesProbeSectionKeySet.has(key)) &&
+      curveVenuesProbeEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, curveVenuesProbeSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== curveVenuesProbeSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.block_number) ||
+    typeof section.block_hash !== "string" ||
+    !liveDepositRegimeLowerHash32Pattern.test(section.block_hash) ||
+    section.block_hash === liveDepositRegimeZeroHash32 ||
+    typeof section.probe_mode !== "string" ||
+    !curveVenuesProbeModes.has(section.probe_mode) ||
+    !isNonNegSafeInt(section.rpc_requests_used)
+  ) {
+    return false;
+  }
+  if (section.probe_mode === "offline_snapshot") {
+    if (section.rpc_requests_used !== 0) return false;
+  } else if (section.rpc_requests_used !== 2 && section.rpc_requests_used !== 3) {
+    return false;
+  }
+  if (
+    section.pool_count !== curveVenuesProbePoolCount ||
+    section.verified_pool_count !== curveVenuesProbePoolCount ||
+    !isUintStr(section.total_reth_reserve_wei) ||
+    (section.total_tvl_eth_wei !== null && !isUintStr(section.total_tvl_eth_wei))
+  ) {
+    return false;
+  }
+  const totalReth = BigInt(section.total_reth_reserve_wei);
+  const totalTvl =
+    section.total_tvl_eth_wei === null ? null : BigInt(section.total_tvl_eth_wei);
+  if (
+    totalReth > liveDepositRegimeUint256Max ||
+    (totalTvl !== null && totalTvl > liveDepositRegimeUint256Max)
+  ) {
+    return false;
+  }
+  if (
+    typeof section.adapter_verdict !== "string" ||
+    !curveVenuesProbeVerdicts.has(section.adapter_verdict) ||
+    !Array.isArray(section.qualifying_pool_keys)
+  ) {
+    return false;
+  }
+  let prevOrder = -1;
+  for (const key of section.qualifying_pool_keys) {
+    if (typeof key !== "string" || !Object.hasOwn(curveVenuesProbeCanonicalOrder, key)) {
+      return false;
+    }
+    const ord = curveVenuesProbeCanonicalOrder[key];
+    if (ord <= prevOrder) return false;
+    prevOrder = ord;
+  }
+  if (section.adapter_verdict !== expectedCurveAdapterVerdict(section.qualifying_pool_keys)) {
+    return false;
+  }
+  if (section.qualifying_pool_keys.length > 0 && totalReth === 0n) return false;
+
+  if (section.best_direct_pool_key === null) {
+    if (section.best_direct_edge_bps !== null) return false;
+  } else if (
+    typeof section.best_direct_pool_key !== "string" ||
+    !curveVenuesProbeDirectPoolKeys.has(section.best_direct_pool_key) ||
+    !Number.isSafeInteger(section.best_direct_edge_bps) ||
+    section.best_direct_edge_bps < curveVenuesProbeEdgeBpsMin ||
+    section.best_direct_edge_bps > curveVenuesProbeEdgeBpsMax
+  ) {
+    return false;
+  }
+
+  if (section.best_wsteth_pool_key === null) {
+    if (section.best_wsteth_edge_bps !== null) return false;
+  } else if (
+    typeof section.best_wsteth_pool_key !== "string" ||
+    !curveVenuesProbeWstethPoolKeys.has(section.best_wsteth_pool_key) ||
+    !Number.isSafeInteger(section.best_wsteth_edge_bps) ||
+    section.best_wsteth_edge_bps < curveVenuesProbeEdgeBpsMin ||
+    section.best_wsteth_edge_bps > curveVenuesProbeEdgeBpsMax
+  ) {
+    return false;
+  }
+
+  return section.eip170_remaining_bytes === curveVenuesProbeEip170MarginBytes;
+}
+
+function isValidDualDeepCrossoverSweep(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => dualDeepCrossoverSweepSectionKeySet.has(key)) &&
+      dualDeepCrossoverSweepEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, dualDeepCrossoverSweepSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== dualDeepCrossoverSweepSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.shadow_only !== true ||
+    section.unsigned_only !== true ||
+    section.raw_signed_tx_present !== false ||
+    section.broadcast_attempted !== false ||
+    section.all_safety_invariants_passed !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.block_number) ||
+    typeof section.block_hash !== "string" ||
+    !liveDepositRegimeLowerHash32Pattern.test(section.block_hash) ||
+    section.block_hash === liveDepositRegimeZeroHash32 ||
+    typeof section.sweep_capture_mode !== "string" ||
+    !dualDeepCrossoverSweepCaptureModes.has(section.sweep_capture_mode) ||
+    !isNonNegSafeInt(section.total_rpc_requests_used)
+  ) {
+    return false;
+  }
+  if (section.sweep_capture_mode === "offline_snapshots" && section.total_rpc_requests_used !== 0) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.surge_count) ||
+    section.surge_count < dualDeepCrossoverSweepMinSurges ||
+    section.surge_count > dualDeepCrossoverSweepMaxSurges ||
+    !isPosUintStr(section.min_surge_eth_wei) ||
+    !isPosUintStr(section.max_surge_eth_wei) ||
+    !isUintStr(section.effective_base_fee_wei) ||
+    typeof section.concentrate_bribe_on_final_tx !== "boolean" ||
+    typeof section.crossover_detected !== "boolean" ||
+    typeof section.monotonic_crossover !== "boolean"
+  ) {
+    return false;
+  }
+  const minSurge = BigInt(section.min_surge_eth_wei);
+  const maxSurge = BigInt(section.max_surge_eth_wei);
+  const baseFee = BigInt(section.effective_base_fee_wei);
+  if (
+    minSurge > liveDepositRegimeUint256Max ||
+    maxSurge > liveDepositRegimeUint256Max ||
+    baseFee > liveDepositRegimeUint256Max ||
+    minSurge >= maxSurge
+  ) {
+    return false;
+  }
+  let highSingle = null;
+  if (section.highest_single_tx_surge_eth_wei !== null) {
+    if (!isPosUintStr(section.highest_single_tx_surge_eth_wei)) return false;
+    highSingle = BigInt(section.highest_single_tx_surge_eth_wei);
+    if (highSingle < minSurge || highSingle > maxSurge) return false;
+  }
+  let lowDual = null;
+  if (section.lowest_dual_2tx_surge_eth_wei !== null) {
+    if (!isPosUintStr(section.lowest_dual_2tx_surge_eth_wei)) return false;
+    lowDual = BigInt(section.lowest_dual_2tx_surge_eth_wei);
+    if (lowDual < minSurge || lowDual > maxSurge) return false;
+  }
+  const expectedCrossover = highSingle !== null && lowDual !== null;
+  if (section.crossover_detected !== expectedCrossover) return false;
+  if (expectedCrossover) {
+    if (highSingle === lowDual || section.monotonic_crossover !== (highSingle < lowDual)) {
+      return false;
+    }
+  } else if (section.monotonic_crossover !== true) {
+    return false;
+  }
+  if (!isSignedIntStr(section.max_dual_2tx_gain_wei)) return false;
+  const maxGain = BigInt(section.max_dual_2tx_gain_wei);
+  const absMaxGain = maxGain < 0n ? -maxGain : maxGain;
+  if (absMaxGain > liveDepositRegimeUint256Max) return false;
+
+  if (
+    !isNonNegSafeInt(section.max_final_tx_bribe_share_bps) ||
+    section.max_final_tx_bribe_share_bps > 10_000 ||
+    typeof section.osaka_parity_evaluated !== "boolean" ||
+    (section.osaka_drill_invocations !== 0 && section.osaka_drill_invocations !== 1) ||
+    section.osaka_parity_evaluated !== (section.osaka_drill_invocations === 1)
+  ) {
+    return false;
+  }
+  if (!section.osaka_parity_evaluated) {
+    if (section.all_osaka_winner_agreed !== null || section.max_osaka_drift_bps !== null) {
+      return false;
+    }
+  } else if (
+    typeof section.all_osaka_winner_agreed !== "boolean" ||
+    !isNonNegSafeInt(section.max_osaka_drift_bps)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -11248,6 +11634,8 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_live_deposit_regime", isValidLiveDepositRegime],
     ["reth_burnable_collateral_regime", isValidBurnableCollateralRegime],
     ["reth_saturn_exit_settlement_forecast", isValidSaturnExitSettlementForecast],
+    ["reth_curve_venues_probe", isValidCurveVenuesProbe],
+    ["reth_dual_deep_crossover_sweep", isValidDualDeepCrossoverSweep],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -11719,6 +12107,8 @@ function renderRethBurn(rethBurn) {
   const ldr = rethBurn.reth_live_deposit_regime ?? null;
   const bcr = rethBurn.reth_burnable_collateral_regime ?? null;
   const esf = rethBurn.reth_saturn_exit_settlement_forecast ?? null;
+  const cvp = rethBurn.reth_curve_venues_probe ?? null;
+  const ddcs = rethBurn.reth_dual_deep_crossover_sweep ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -11748,7 +12138,9 @@ function renderRethBurn(rethBurn) {
     sjw?.available ||
     ldr?.available ||
     bcr?.available ||
-    esf?.available
+    esf?.available ||
+    cvp?.available ||
+    ddcs?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -12507,6 +12899,61 @@ function renderRethBurn(rethBurn) {
       {
         label: "Saturn-1 Exit-Settlement Forecast (ABI / NO-Exclusive Window / CL Unlock / Safety)",
         value: `ABI=${esfAbiLabel} · NO-exclusive=${fmtInt(esf.no_exclusive_window_epochs)} epochs / ${esfNoExDuration} (shortfall_delay=${fmtInt(esf.shortfall_delay_epochs)} epochs) · earliest_unlock=${esfEarliestUnlock} · blk ${fmtInt(esf.block_number)} · reqs=${fmtInt(esf.el_requests_used)} (${esf.capture_mode}) · USD 0 · observation_only=${esf.observation_only}`,
+      },
+    );
+  }
+  if (cvp?.available) {
+    const cvpVerdictLabel = formatCurveAdapterVerdictLabel(cvp.adapter_verdict);
+    const cvpTotalReth = `${formatWeiToEth6Grouped(cvp.total_reth_reserve_wei)} rETH`;
+    const cvpTotalTvl =
+      cvp.total_tvl_eth_wei !== null ? `${formatWeiToEth6Grouped(cvp.total_tvl_eth_wei)} ETH` : "n/a";
+    const cvpDirectBest =
+      cvp.best_direct_pool_key !== null
+        ? `${cvp.best_direct_pool_key} (${formatSignedBps(cvp.best_direct_edge_bps)})`
+        : "none";
+    const cvpWstethBest =
+      cvp.best_wsteth_pool_key !== null
+        ? `${cvp.best_wsteth_pool_key} (${formatSignedBps(cvp.best_wsteth_edge_bps)})`
+        : "none";
+    const cvpQualifying =
+      cvp.qualifying_pool_keys.length > 0 ? cvp.qualifying_pool_keys.join(", ") : "none";
+    statsCards.push(
+      {
+        label: "Curve 4-Pool Venues Probe (Depth / Reserves / EIP-170 Verdict)",
+        value: `verdict=${cvp.adapter_verdict} (${cvpVerdictLabel}) · pools=${fmtInt(cvp.verified_pool_count)}/${fmtInt(cvp.pool_count)} verified · reserves=${cvpTotalReth} (TVL=${cvpTotalTvl}) · qualifying=[${cvpQualifying}] · EIP-170 margin=${fmtInt(cvp.eip170_remaining_bytes)} B`,
+      },
+      {
+        label: "Curve 4-Pool Venues Probe (Best Direct & wstETH Edges / Provenance)",
+        value: `best_direct=${cvpDirectBest} · best_wsteth=${cvpWstethBest} · blk ${fmtInt(cvp.block_number)} · reqs=${fmtInt(cvp.rpc_requests_used)} (${cvp.probe_mode}) · status=${cvp.status} · USD 0 · observation_only=${cvp.observation_only}`,
+      },
+    );
+  }
+  if (ddcs?.available) {
+    const ddcsRange = `${formatSurgeWeiToEth(ddcs.min_surge_eth_wei)}..${formatSurgeWeiToEth(ddcs.max_surge_eth_wei)} (${fmtInt(ddcs.surge_count)} surges)`;
+    const ddcsHighSingle =
+      ddcs.highest_single_tx_surge_eth_wei !== null
+        ? formatSurgeWeiToEth(ddcs.highest_single_tx_surge_eth_wei)
+        : "none";
+    const ddcsLowDual =
+      ddcs.lowest_dual_2tx_surge_eth_wei !== null
+        ? formatSurgeWeiToEth(ddcs.lowest_dual_2tx_surge_eth_wei)
+        : "none";
+    const ddcsCrossoverLabel = ddcs.crossover_detected
+      ? (ddcs.monotonic_crossover ? "MONOTONIC CROSSOVER" : "NON-MONOTONIC CROSSOVER")
+      : "NO CROSSOVER";
+    const ddcsOsakaLabel = !ddcs.osaka_parity_evaluated
+      ? "OSAKA PARITY NOT EVALUATED"
+      : ddcs.all_osaka_winner_agreed
+        ? `OSAKA PARITY AGREED (${fmtInt(ddcs.max_osaka_drift_bps)} bps)`
+        : `OSAKA WINNER DISAGREED (${fmtInt(ddcs.max_osaka_drift_bps)} bps)`;
+    statsCards.push(
+      {
+        label: "Dual-Deep 2-Tx Crossover Sweep (Range / Boundary / Gain)",
+        value: `range=${ddcsRange} · crossover=${ddcsHighSingle} -> ${ddcsLowDual} (${ddcsCrossoverLabel}, detected=${ddcs.crossover_detected}, monotonic=${ddcs.monotonic_crossover}) · max_2tx_gain=${formatSignedWeiToEth6(ddcs.max_dual_2tx_gain_wei)} ETH · base_fee=${formatWeiToGwei3(ddcs.effective_base_fee_wei)} Gwei`,
+      },
+      {
+        label: "Dual-Deep 2-Tx Crossover Sweep (Final-Tx Bribe / Osaka Parity / Safety)",
+        value: `concentrate_final_tx=${ddcs.concentrate_bribe_on_final_tx} (max_final_bribe=${formatBpsPct2(ddcs.max_final_tx_bribe_share_bps)} / ${fmtInt(ddcs.max_final_tx_bribe_share_bps)} bps) · ${ddcsOsakaLabel} (drills=${fmtInt(ddcs.osaka_drill_invocations)}) · blk ${fmtInt(ddcs.block_number)} · reqs=${fmtInt(ddcs.total_rpc_requests_used)} (${ddcs.sweep_capture_mode}) · safety=${ddcs.all_safety_invariants_passed} · unsigned_only=${ddcs.unsigned_only} · USD 0`,
       },
     );
   }
@@ -14406,6 +14853,116 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Saturn-1 Exit-Settlement Forecast: Not loaded");
       tableRows.push([
         esc("Saturn-1 Exit-Settlement Forecast"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (cvp?.available) {
+      const cvpVerdictLabel = formatCurveAdapterVerdictLabel(cvp.adapter_verdict);
+      const cvpTotalReth = `${formatWeiToEth6Grouped(cvp.total_reth_reserve_wei)} rETH`;
+      const cvpTotalTvl =
+        cvp.total_tvl_eth_wei !== null
+          ? `${formatWeiToEth6Grouped(cvp.total_tvl_eth_wei)} ETH`
+          : "n/a";
+      const cvpDirectBest =
+        cvp.best_direct_pool_key !== null
+          ? `${cvp.best_direct_pool_key} (${formatSignedBps(cvp.best_direct_edge_bps)})`
+          : "none";
+      const cvpWstethBest =
+        cvp.best_wsteth_pool_key !== null
+          ? `${cvp.best_wsteth_pool_key} (${formatSignedBps(cvp.best_wsteth_edge_bps)})`
+          : "none";
+      const cvpQualifying =
+        cvp.qualifying_pool_keys.length > 0 ? cvp.qualifying_pool_keys.join(", ") : "none";
+      const cvpText = [
+        `blk=${fmtInt(cvp.block_number)}`,
+        `verdict=${cvp.adapter_verdict} (${cvpVerdictLabel})`,
+        `pools=${fmtInt(cvp.verified_pool_count)}/${fmtInt(cvp.pool_count)}`,
+        `total_reth=${cvpTotalReth}`,
+        `total_tvl=${cvpTotalTvl}`,
+        `best_direct=${cvpDirectBest}`,
+        `best_wsteth=${cvpWstethBest}`,
+        `qualifying=[${cvpQualifying}]`,
+        `EIP-170=${fmtInt(cvp.eip170_remaining_bytes)} B`,
+        `reqs=${fmtInt(cvp.rpc_requests_used)} (${cvp.probe_mode})`,
+        "USD 0",
+        `observation_only=${cvp.observation_only}`,
+      ].join(" · ");
+      detailLines.push(
+        `Curve 4-Pool Venues Probe [${shadowNonDirectBadge}] · ${cvpText} · sha256=${short(cvp.report_sha256, 12)} · file=${short(cvp.source_file_sha256, 12)}`
+      );
+      tableRows.push([
+        esc("Curve 4-Pool Venues Probe (Depth & EIP-170 Verdict)"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(cvpVerdictLabel),
+          badgeHtml(`pools=${fmtInt(cvp.verified_pool_count)}/${fmtInt(cvp.pool_count)}`),
+          badgeHtml(`EIP-170=${fmtInt(cvp.eip170_remaining_bytes)} B`),
+          badgeHtml("USD 0"),
+        ].join(" "),
+        `${esc(cvpText)} · ${digestHtml(cvp.report_sha256)} · file ${digestHtml(cvp.source_file_sha256)}`,
+      ]);
+    } else if (cvp !== null) {
+      detailLines.push("Curve 4-Pool Venues Probe: Not loaded");
+      tableRows.push([
+        esc("Curve 4-Pool Venues Probe"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (ddcs?.available) {
+      const ddcsRange = `${formatSurgeWeiToEth(ddcs.min_surge_eth_wei)}..${formatSurgeWeiToEth(ddcs.max_surge_eth_wei)} (${fmtInt(ddcs.surge_count)} surges)`;
+      const ddcsHighSingle =
+        ddcs.highest_single_tx_surge_eth_wei !== null
+          ? formatSurgeWeiToEth(ddcs.highest_single_tx_surge_eth_wei)
+          : "none";
+      const ddcsLowDual =
+        ddcs.lowest_dual_2tx_surge_eth_wei !== null
+          ? formatSurgeWeiToEth(ddcs.lowest_dual_2tx_surge_eth_wei)
+          : "none";
+      const ddcsCrossoverBadge = ddcs.crossover_detected
+        ? (ddcs.monotonic_crossover ? "MONOTONIC CROSSOVER" : "NON-MONOTONIC CROSSOVER")
+        : "NO CROSSOVER";
+      const ddcsBribeBadge = ddcs.concentrate_bribe_on_final_tx
+        ? `FINAL-TX BRIBE ${formatBpsPct2(ddcs.max_final_tx_bribe_share_bps)}`
+        : `STANDARD BRIBE ${formatBpsPct2(ddcs.max_final_tx_bribe_share_bps)}`;
+      const ddcsOsakaBadge = !ddcs.osaka_parity_evaluated
+        ? "OSAKA PARITY NOT EVALUATED"
+        : ddcs.all_osaka_winner_agreed
+          ? `OSAKA PARITY AGREED (${fmtInt(ddcs.max_osaka_drift_bps)} bps)`
+          : `OSAKA WINNER DISAGREED (${fmtInt(ddcs.max_osaka_drift_bps)} bps)`;
+      const ddcsText = [
+        `blk=${fmtInt(ddcs.block_number)}`,
+        `range=${ddcsRange}`,
+        `crossover=${ddcsHighSingle} -> ${ddcsLowDual} (${ddcsCrossoverBadge})`,
+        `max_2tx_gain=${formatSignedWeiToEth6(ddcs.max_dual_2tx_gain_wei)} ETH`,
+        `final_tx_bribe=${formatBpsPct2(ddcs.max_final_tx_bribe_share_bps)} (concentrate=${ddcs.concentrate_bribe_on_final_tx})`,
+        `${ddcsOsakaBadge} (drills=${fmtInt(ddcs.osaka_drill_invocations)})`,
+        `base_fee=${formatWeiToGwei3(ddcs.effective_base_fee_wei)} Gwei`,
+        `reqs=${fmtInt(ddcs.total_rpc_requests_used)} (${ddcs.sweep_capture_mode})`,
+        `safety=${ddcs.all_safety_invariants_passed}`,
+        "USD 0",
+      ].join(" · ");
+      detailLines.push(
+        `Dual-Deep 2-Tx Crossover Sweep [${shadowNonDirectBadge}] · ${ddcsText} · sha256=${short(ddcs.report_sha256, 12)} · file=${short(ddcs.source_file_sha256, 12)}`
+      );
+      tableRows.push([
+        esc("Dual-Deep 2-Tx Crossover Sweep (Boundary / Final-Tx Bribe / Osaka Parity)"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(ddcsCrossoverBadge),
+          badgeHtml(ddcsBribeBadge),
+          badgeHtml(ddcsOsakaBadge),
+          badgeHtml("USD 0"),
+        ].join(" "),
+        `${esc(ddcsText)} · ${digestHtml(ddcs.report_sha256)} · file ${digestHtml(ddcs.source_file_sha256)}`,
+      ]);
+    } else if (ddcs !== null) {
+      detailLines.push("Dual-Deep 2-Tx Crossover Sweep: Not loaded");
+      tableRows.push([
+        esc("Dual-Deep 2-Tx Crossover Sweep"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);

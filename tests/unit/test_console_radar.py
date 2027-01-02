@@ -43,8 +43,10 @@ from .test_server_radar_api import (
     _valid_reth_burnable_collateral_regime_with_floor,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
+    _valid_reth_curve_venues_probe,
     _valid_reth_deposit_probe,
     _valid_reth_dual_deep_2tx_drill,
+    _valid_reth_dual_deep_crossover_sweep,
     _valid_reth_dual_deep_multiblock,
     _valid_reth_dual_deep_shadow_bundle,
     _valid_reth_dual_deep_shadow_monitor,
@@ -8217,6 +8219,355 @@ for (const bad of badBundles) {
                 "w62Mixed": w62_mixed_bundle,
                 "w62Legacy": w62_legacy_bundle,
                 "w62Unavail": w62_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave63_33rd_34th_curve_probe_and_crossover_sweep_pure_dom_e2e_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Wave 63: 33rd & 34th render pure-DOM cards/badges with 0 innerHTML & fail-closed wipe."""
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for console DOM E2E verification"
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full live Wave 63 bundle (32nd + 33rd wstETH Curve win + 34th 16..56 ETH crossover sweep).
+    w63_live_report = _v2_report()
+    w63_live_report["reth_saturn_exit_settlement_forecast"] = (
+        _valid_reth_saturn_exit_settlement_forecast(variant="block_26759161_live_queue_bypassed")
+    )
+    w63_live_report["reth_curve_venues_probe"] = _valid_reth_curve_venues_probe(
+        variant="live_3rpc_wsteth_win"
+    )
+    w63_live_report["reth_dual_deep_crossover_sweep"] = _valid_reth_dual_deep_crossover_sweep(
+        variant="live_16_to_56_eth_osaka_agreed"
+    )
+    w63_live_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w63-live",
+        w63_live_report,
+        manifest_overrides={
+            "reth_saturn_exit_settlement_forecast_sha256": w63_live_report[
+                "reth_saturn_exit_settlement_forecast"
+            ]["report_sha256"],
+            "reth_curve_venues_probe_sha256": w63_live_report["reth_curve_venues_probe"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_crossover_sweep_sha256": w63_live_report[
+                "reth_dual_deep_crossover_sweep"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w63_live_dir) as client:
+        w63_live_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Alternate variants: Curve keep/null-TVL + Sweep offline no-Osaka / no-crossover.
+    w63_alt_report = _v2_report()
+    w63_alt_report["reth_curve_venues_probe"] = _valid_reth_curve_venues_probe(
+        variant="offline_null_tvl"
+    )
+    w63_alt_report["reth_dual_deep_crossover_sweep"] = _valid_reth_dual_deep_crossover_sweep(
+        variant="offline_no_crossover_all_single"
+    )
+    w63_alt_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w63-alt",
+        w63_alt_report,
+        manifest_overrides={
+            "reth_curve_venues_probe_sha256": w63_alt_report["reth_curve_venues_probe"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_crossover_sweep_sha256": w63_alt_report[
+                "reth_dual_deep_crossover_sweep"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w63_alt_dir) as client:
+        w63_alt_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Disagreed Osaka winner + Curve both adapters variant.
+    w63_disagree_report = _v2_report()
+    w63_disagree_report["reth_curve_venues_probe"] = _valid_reth_curve_venues_probe(
+        variant="live_2rpc_both"
+    )
+    w63_disagree_report["reth_dual_deep_crossover_sweep"] = _valid_reth_dual_deep_crossover_sweep(
+        variant="offline_osaka_winner_disagreed"
+    )
+    w63_disagree_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w63-disagree",
+        w63_disagree_report,
+        manifest_overrides={
+            "reth_curve_venues_probe_sha256": w63_disagree_report["reth_curve_venues_probe"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_crossover_sweep_sha256": w63_disagree_report[
+                "reth_dual_deep_crossover_sweep"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w63_disagree_dir) as client:
+        w63_disagree_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy 41-key bundle omitting 33rd & 34th.
+    w63_legacy_report = _v2_report()
+    w63_legacy_report["reth_saturn_exit_settlement_forecast"] = (
+        _valid_reth_saturn_exit_settlement_forecast(variant="block_26759161_live_queue_bypassed")
+    )
+    w63_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w63-legacy",
+        w63_legacy_report,
+        manifest_overrides={
+            "reth_saturn_exit_settlement_forecast_sha256": w63_legacy_report[
+                "reth_saturn_exit_settlement_forecast"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w63_legacy_dir) as client:
+        w63_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Explicit unavailable sentinels (`available: false`) for both 33rd & 34th.
+    w63_unavail_report = _v2_report()
+    w63_unavail_report["reth_saturn_exit_settlement_forecast"] = (
+        _valid_reth_saturn_exit_settlement_forecast(variant="block_26759161_live_queue_bypassed")
+    )
+    unavail_sentinel = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w63_unavail_report["reth_curve_venues_probe"] = dict(unavail_sentinel)
+    w63_unavail_report["reth_dual_deep_crossover_sweep"] = dict(unavail_sentinel)
+    w63_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w63-unavail",
+        w63_unavail_report,
+        manifest_overrides={
+            "reth_saturn_exit_settlement_forecast_sha256": w63_unavail_report[
+                "reth_saturn_exit_settlement_forecast"
+            ]["report_sha256"],
+            "reth_curve_venues_probe_sha256": None,
+            "reth_dual_deep_crossover_sweep_sha256": None,
+        },
+    )
+    with _radar_client(tmp_path, w63_unavail_dir) as client:
+        w63_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w63Live, w63Alt, w63Disagree, w63Legacy, w63Unavail} = JSON.parse(
+  readFileSync(0, 'utf8'),
+);
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w63Live['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w63Live;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Live Wave 63 bundle renders both Curve 4-pool & Crossover Sweep cards, details & badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(stats, /Curve 4-Pool Venues Probe \(Depth \/ Reserves \/ EIP-170 Verdict\)/);
+assert.match(stats, /evaluate_curve_wsteth_second_leg_adapter/);
+assert.match(stats, /EVALUATE CURVE WSTETH 2ND-LEG/);
+assert.match(stats, /pools=4\/4 verified/);
+assert.match(stats, /qualifying=\[curve_wsteth_reth_crypto\]/);
+assert.match(stats, /EIP-170 margin=2,429 B/);
+
+assert.match(stats, /Dual-Deep 2-Tx Crossover Sweep \(Range \/ Boundary \/ Gain\)/);
+assert.match(stats, /range=16 ETH\.\.56 ETH \(5 surges\)/);
+assert.match(stats, /MONOTONIC CROSSOVER/);
+assert.match(stats, /concentrate_final_tx=true \(max_final_bribe=100\.00% \/ 10,000 bps\)/);
+assert.match(stats, /OSAKA PARITY AGREED/);
+
+assert.match(detail, /Curve 4-Pool Venues Probe \[shadow_only \/ non-direct-gate\]/);
+assert.match(detail, /Dual-Deep 2-Tx Crossover Sweep \[shadow_only \/ non-direct-gate\]/);
+assert.match(gates, /<span class="badge[^"]*">EVALUATE CURVE WSTETH 2ND-LEG<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">EIP-170=2,429 B<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">MONOTONIC CROSSOVER<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">FINAL-TX BRIBE 100\.00%<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">OSAKA PARITY AGREED/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 2. Alternate offline null-TVL + no-crossover variants render cleanly.
+bundle = w63Alt;
+await loadRadar();
+assert.match(text('reth-stats'), /KEEP EKUBO\/UNIV4 ONLY/);
+assert.match(text('reth-stats'), /TVL=n\/a/);
+assert.match(text('reth-stats'), /NO CROSSOVER/);
+assert.match(text('reth-stats'), /OSAKA PARITY NOT EVALUATED/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 3. Both Curve adapters + Osaka winner disagreement badges render cleanly.
+bundle = w63Disagree;
+await loadRadar();
+assert.match(text('reth-gates'), /<span class="badge[^"]*">EVALUATE BOTH CURVE ADAPTERS<\/span>/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">OSAKA WINNER DISAGREED/);
+
+// 4. Legacy 41-key bundle omitting 33rd & 34th renders 32nd cleanly without 33rd/34th panels.
+bundle = w63Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Saturn-1 Exit-Settlement Forecast/);
+assert.doesNotMatch(details(), /Curve 4-Pool Venues Probe/);
+assert.doesNotMatch(details(), /Dual-Deep 2-Tx Crossover Sweep/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 5. Explicit unavailable sentinels render graceful Not loaded empty state.
+bundle = w63Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Curve 4-Pool Venues Probe: Not loaded/);
+assert.match(text('reth-detail'), /Dual-Deep 2-Tx Crossover Sweep: Not loaded/);
+assert.match(text('reth-gates'), /Curve 4-Pool Venues Probe.*Not loaded/);
+assert.match(text('reth-gates'), /Dual-Deep 2-Tx Crossover Sweep.*Not loaded/);
+
+// 6. Fail-closed JS tamper & HTTP 503 matrix wipes ALL stale DOM!
+const cKey = 'reth_curve_venues_probe';
+const sKey = 'reth_dual_deep_crossover_sweep';
+const badBundles = [
+  mutateAllThree(w63Live, cKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w63Live, cKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w63Live, cKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w63Live, cKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w63Live, cKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w63Live, cKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w63Live, cKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w63Live, cKey, m => { m.observation_only = false; }),
+  mutateAllThree(w63Live, cKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w63Live, cKey, m => { m.block_number = 26761003.5; }),
+  mutateAllThree(w63Live, cKey, m => { m.rpc_requests_used = 4; }),
+  mutateAllThree(w63Live, cKey, m => { m.verified_pool_count = 3; }),
+  mutateAllThree(w63Live, cKey, m => { m.adapter_verdict = 'keep_ekubo_univ4_only'; }),
+  mutateAllThree(w63Live, cKey, m => { m.qualifying_pool_keys = ['curve_fake_pool']; }),
+  mutateAllThree(w63Live, cKey, m => { m.eip170_remaining_bytes = 2428; }),
+  mutateAllThree(w63Live, cKey, m => { m.best_wsteth_edge_bps = null; }),
+  mutateAllThree(w63Live, cKey, m => { m.extra_field = 1; }),
+  mutateOne(w63Live, 'summary', cKey, m => { m.rpc_requests_used = 2; }),
+  mutateAllThree(w63Unavail, cKey, m => { m.block_number = 26761003; }),
+
+  mutateAllThree(w63Live, sKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w63Live, sKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w63Live, sKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w63Live, sKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w63Live, sKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w63Live, sKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w63Live, sKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w63Live, sKey, m => { m.unsigned_only = false; }),
+  mutateAllThree(w63Live, sKey, m => { m.raw_signed_tx_present = true; }),
+  mutateAllThree(w63Live, sKey, m => { m.broadcast_attempted = true; }),
+  mutateAllThree(w63Live, sKey, m => { m.all_safety_invariants_passed = false; }),
+  mutateAllThree(w63Live, sKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w63Live, sKey, m => { m.osaka_drill_invocations = 2; }),
+  mutateAllThree(w63Live, sKey, m => { m.surge_count = 1; }),
+  mutateAllThree(w63Live, sKey, m => { m.crossover_detected = false; }),
+  mutateAllThree(w63Live, sKey, m => { m.monotonic_crossover = false; }),
+  mutateAllThree(w63Live, sKey, m => { m.max_final_tx_bribe_share_bps = 10001; }),
+  mutateAllThree(w63Live, sKey, m => { m.max_osaka_drift_bps = 0.5; }),
+  mutateAllThree(w63Live, sKey, m => { m.extra_field = 1; }),
+  mutateOne(w63Live, 'summary', sKey, m => { m.concentrate_bribe_on_final_tx = false; }),
+  mutateAllThree(w63Unavail, sKey, m => { m.surge_count = 5; }),
+  {...w63Live, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w63Live;
+  await loadRadar();
+  assert.match(text('reth-gates'), /EVALUATE CURVE WSTETH 2ND-LEG/);
+  assert.match(text('reth-gates'), /MONOTONIC CROSSOVER/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /Curve 4-Pool Venues Probe/);
+  assert.doesNotMatch(details(), /Dual-Deep 2-Tx Crossover Sweep/);
+  assert.doesNotMatch(details(), /EVALUATE CURVE WSTETH 2ND-LEG/);
+  assert.doesNotMatch(details(), /MONOTONIC CROSSOVER/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w63Live": w63_live_bundle,
+                "w63Alt": w63_alt_bundle,
+                "w63Disagree": w63_disagree_bundle,
+                "w63Legacy": w63_legacy_bundle,
+                "w63Unavail": w63_unavail_bundle,
             }
         ),
         capture_output=True,

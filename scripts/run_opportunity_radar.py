@@ -99,6 +99,12 @@ from oasis_agent.fastpath.reth_burnable_collateral_regime import (
 from oasis_agent.fastpath.reth_burnable_collateral_regime import (
     verify_burnable_collateral_regime_report,
 )
+from oasis_agent.fastpath.reth_curve_venues import (
+    CURVE_VENUES_PROBE_SCHEMA as _CURVE_VENUES_PROBE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    verify_reth_curve_venues_probe_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     MULTIBLOCK_REPLAY_SCHEMA as _DUAL_DEEP_MULTIBLOCK_SCHEMA,
 )
@@ -242,6 +248,12 @@ from scripts.probe_reth_wsteth_pools_snapshot import (
 )
 from scripts.probe_reth_wsteth_pools_snapshot import (
     verify_wsteth_pools_snapshot_report,
+)
+from scripts.run_reth_dual_deep_2tx_shadow_monitor import (
+    CROSSOVER_SWEEP_SCHEMA as _DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA,
+)
+from scripts.run_reth_dual_deep_2tx_shadow_monitor import (
+    verify_dual_deep_2tx_crossover_sweep_report,
 )
 
 RADAR_SCHEMA_VERSION = "oasis-opportunity-radar-v2"
@@ -2622,8 +2634,10 @@ def _reject_reth_float(token: str) -> Any:
     raise ValueError(f"floating-point literal forbidden in rETH research JSON: {token!r}")
 
 
-def _read_verified_reth_artifact(path: Path, *, hash_key: str, label: str) -> dict[str, Any]:
-    """Read a non-symlink bounded rETH JSON artifact and verify non-authority + self-hash."""
+def _read_verified_reth_artifact_with_file_sha256(
+    path: Path, *, hash_key: str, label: str
+) -> tuple[dict[str, Any], str]:
+    """Read a non-symlink bounded rETH JSON artifact, returning ``(doc, raw_file_sha256)``."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         st = os.fstat(handle.fileno())
@@ -2632,6 +2646,7 @@ def _read_verified_reth_artifact(path: Path, *, hash_key: str, label: str) -> di
         raw = handle.read(_RETH_ARTIFACT_JSON_LIMIT + 1)
     if len(raw) > _RETH_ARTIFACT_JSON_LIMIT:
         raise ValueError(f"{label} exceeds bounded size limit")
+    file_sha256 = sha256_hex(raw)
     parsed = json.loads(
         raw.decode("utf-8"),
         object_pairs_hook=_strict_reth_object,
@@ -2653,6 +2668,12 @@ def _read_verified_reth_artifact(path: Path, *, hash_key: str, label: str) -> di
     expected_hash = sha256_hex(canonical_json(body))
     if declared_hash != expected_hash:
         raise ValueError(f"{label} {hash_key} mismatch")
+    return parsed, file_sha256
+
+
+def _read_verified_reth_artifact(path: Path, *, hash_key: str, label: str) -> dict[str, Any]:
+    """Read a non-symlink bounded rETH JSON artifact and verify non-authority + self-hash."""
+    parsed, _ = _read_verified_reth_artifact_with_file_sha256(path, hash_key=hash_key, label=label)
     return parsed
 
 
@@ -12108,6 +12129,176 @@ def _ingest_reth_saturn_exit_settlement_forecast(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_curve_venues_probe(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth curve venues probe"
+    )
+    _require_nested_non_authority(doc, "reth curve venues probe", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth curve venues probe")
+    label = "reth_curve_venues_probe"
+    if doc.get("schema") != _CURVE_VENUES_PROBE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CURVE_VENUES_PROBE_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_reth_curve_venues_probe_report(doc):
+        raise ValueError(f"{label} failed fail-closed Curve venues probe verification")
+
+    prov = doc["provenance"]
+    params = doc["parameters"]
+    decision = doc["adapter_decision"]
+    summary = doc["summary"]
+    pools = doc["pools"]
+
+    verified_pool_count = sum(1 for p in pools if p["coin_identity_verified"] is True)
+    qualifying_pool_keys = [
+        *(str(k) for k in decision["qualifying_direct_pools"]),
+        *(str(k) for k in decision["qualifying_wsteth_second_leg_pools"]),
+    ]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _CURVE_VENUES_PROBE_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "block_number": int(prov["block_number"]),
+        "block_hash": str(prov["block_hash"]),
+        "probe_mode": str(prov["capture_mode"]),
+        "rpc_requests_used": int(prov["el_requests_used"]),
+        "pool_count": int(summary["pool_count"]),
+        "verified_pool_count": verified_pool_count,
+        "total_reth_reserve_wei": str(summary["total_curve_reth_reserve_wei"]),
+        "total_tvl_eth_wei": (
+            None
+            if summary["total_curve_tvl_eth_wei"] is None
+            else str(summary["total_curve_tvl_eth_wei"])
+        ),
+        "adapter_verdict": str(decision["adapter_verdict"]),
+        "best_direct_pool_key": (
+            None
+            if summary["best_direct_ref_pool"] is None
+            else str(summary["best_direct_ref_pool"])
+        ),
+        "best_direct_edge_bps": (
+            None
+            if summary["best_direct_ref_gross_edge_bps"] is None
+            else int(summary["best_direct_ref_gross_edge_bps"])
+        ),
+        "best_wsteth_pool_key": (
+            None
+            if summary["best_wsteth_second_leg_ref_pool"] is None
+            else str(summary["best_wsteth_second_leg_ref_pool"])
+        ),
+        "best_wsteth_edge_bps": (
+            None
+            if summary["best_wsteth_second_leg_ref_gross_edge_bps"] is None
+            else int(summary["best_wsteth_second_leg_ref_gross_edge_bps"])
+        ),
+        "qualifying_pool_keys": qualifying_pool_keys,
+        "eip170_remaining_bytes": int(params["executor_eip170_bytecode_margin_bytes"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _ingest_reth_dual_deep_crossover_sweep(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth dual deep crossover sweep"
+    )
+    _require_nested_non_authority(
+        doc, "reth dual deep crossover sweep", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth dual deep crossover sweep")
+    label = "reth_dual_deep_crossover_sweep"
+    if doc.get("schema") != _DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("unsigned_only") is not True
+        or doc.get("raw_signed_tx_present") is not False
+        or doc.get("broadcast_attempted") is not False
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock unsigned/shadow/zero-broadcast/USD-0")
+    if not verify_dual_deep_2tx_crossover_sweep_report(doc):
+        raise ValueError(f"{label} failed fail-closed dual-deep 2-tx crossover sweep verification")
+
+    blk = doc["block_binding"]
+    prov = doc["provenance"]
+    params = doc["parameters"]
+    rows = doc["per_surge_results"]
+    summary = doc["crossover_summary"]
+    safety = doc["safety_invariants"]
+    surges = params["surge_sweep_eth_wei"]
+
+    max_dual_2tx_gain_wei = max(int(row["dual_2tx_gain_vs_incumbent_wei"]) for row in rows)
+    max_final_tx_bribe_share_bps = max(int(row["final_tx_bribe_share_bps"]) for row in rows)
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "block_number": int(blk["block_number"]),
+        "block_hash": str(blk["block_hash"]),
+        "sweep_capture_mode": str(prov["sweep_capture_mode"]),
+        "total_rpc_requests_used": int(prov["total_rpc_requests_used"]),
+        "osaka_drill_invocations": int(prov["osaka_drill_invocations"]),
+        "surge_count": int(params["surge_count"]),
+        "min_surge_eth_wei": str(int(surges[0])),
+        "max_surge_eth_wei": str(int(surges[-1])),
+        "effective_base_fee_wei": str(int(blk["effective_base_fee_wei"])),
+        "concentrate_bribe_on_final_tx": bool(params["concentrate_bribe_on_final_tx"]),
+        "crossover_detected": bool(summary["crossover_detected"]),
+        "highest_single_tx_surge_eth_wei": (
+            None
+            if summary["largest_single_tx_eth_wei"] is None
+            else str(int(summary["largest_single_tx_eth_wei"]))
+        ),
+        "lowest_dual_2tx_surge_eth_wei": (
+            None
+            if summary["smallest_dual_2tx_eth_wei"] is None
+            else str(int(summary["smallest_dual_2tx_eth_wei"]))
+        ),
+        "monotonic_crossover": bool(summary["monotonic_crossover"]),
+        "max_dual_2tx_gain_wei": str(max_dual_2tx_gain_wei),
+        "max_final_tx_bribe_share_bps": max_final_tx_bribe_share_bps,
+        "osaka_parity_evaluated": bool(summary["osaka_parity_evaluated"]),
+        "all_osaka_winner_agreed": (
+            None
+            if summary["all_surges_winner_agreed"] is None
+            else bool(summary["all_surges_winner_agreed"])
+        ),
+        "max_osaka_drift_bps": (
+            None
+            if summary["max_observed_abs_diff_bps"] is None
+            else int(summary["max_observed_abs_diff_bps"])
+        ),
+        "all_safety_invariants_passed": bool(safety["all_safety_invariants_passed"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "unsigned_only": True,
+        "raw_signed_tx_present": False,
+        "broadcast_attempted": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -12154,6 +12345,8 @@ def run_radar(
     reth_live_deposit_regime_json: Path | None = None,
     reth_burnable_collateral_regime_json: Path | None = None,
     reth_saturn_exit_settlement_forecast_json: Path | None = None,
+    reth_curve_venues_probe_json: Path | None = None,
+    reth_dual_deep_crossover_sweep_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -12320,6 +12513,16 @@ def run_radar(
         if reth_saturn_exit_settlement_forecast_json is not None
         else None
     )
+    reth_curve_venues_probe_report = (
+        _ingest_reth_curve_venues_probe(reth_curve_venues_probe_json)
+        if reth_curve_venues_probe_json is not None
+        else None
+    )
+    reth_dual_deep_crossover_sweep_report = (
+        _ingest_reth_dual_deep_crossover_sweep(reth_dual_deep_crossover_sweep_json)
+        if reth_dual_deep_crossover_sweep_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -12428,6 +12631,10 @@ def run_radar(
         report["reth_burnable_collateral_regime"] = reth_burnable_collateral_regime_report
     if reth_saturn_exit_settlement_forecast_report is not None:
         report["reth_saturn_exit_settlement_forecast"] = reth_saturn_exit_settlement_forecast_report
+    if reth_curve_venues_probe_report is not None:
+        report["reth_curve_venues_probe"] = reth_curve_venues_probe_report
+    if reth_dual_deep_crossover_sweep_report is not None:
+        report["reth_dual_deep_crossover_sweep"] = reth_dual_deep_crossover_sweep_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -12538,6 +12745,12 @@ def run_radar(
         manifest["reth_saturn_exit_settlement_forecast_sha256"] = (
             reth_saturn_exit_settlement_forecast_report["report_sha256"]
         )
+    if reth_curve_venues_probe_report is not None:
+        manifest["reth_curve_venues_probe_sha256"] = reth_curve_venues_probe_report["report_sha256"]
+    if reth_dual_deep_crossover_sweep_report is not None:
+        manifest["reth_dual_deep_crossover_sweep_sha256"] = reth_dual_deep_crossover_sweep_report[
+            "report_sha256"
+        ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -12852,6 +13065,26 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-saturn-exit-settlement-forecast.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-curve-venues-probe-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only Ethereum Mainnet Curve 4-pool rETH & wstETH/rETH "
+            "depth & EIP-170 adapter verdict probe report JSON "
+            "(oasis.reth-curve-venues-probe.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-dual-deep-crossover-sweep-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed shadow-only single-capture / single-fork multi-surge dual-deep "
+            "2-tx crossover sweep & final-tx bribe report JSON "
+            "(oasis.reth-dual-deep-2tx-crossover-sweep.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -12902,6 +13135,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_exit_settlement_forecast_json=(
                 args.reth_saturn_exit_settlement_forecast_json
             ),
+            reth_curve_venues_probe_json=args.reth_curve_venues_probe_json,
+            reth_dual_deep_crossover_sweep_json=args.reth_dual_deep_crossover_sweep_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
