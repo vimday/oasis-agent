@@ -52,6 +52,7 @@ from .test_server_radar_api import (
     _valid_reth_dual_deep_shadow_monitor,
     _valid_reth_dual_deep_whale,
     _valid_reth_eip4895_probe,
+    _valid_reth_fluid_wsteth_probe,
     _valid_reth_inflow_backtest,
     _valid_reth_inflow_taxonomy,
     _valid_reth_live_deposit_regime,
@@ -67,6 +68,7 @@ from .test_server_radar_api import (
     _valid_reth_saturn_scan,
     _valid_reth_saturn_unlock_calendar,
     _valid_reth_saturn_unlock_watcher,
+    _valid_reth_tri_deep_curve_eval,
     _valid_reth_whale_exit_split,
     _valid_reth_whale_osaka_drill,
     _valid_reth_wsteth_forward,
@@ -8568,6 +8570,383 @@ for (const bad of badBundles) {
                 "w63Disagree": w63_disagree_bundle,
                 "w63Legacy": w63_legacy_bundle,
                 "w63Unavail": w63_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave64_35th_36th_tri_deep_curve_and_fluid_probe_pure_dom_e2e_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Wave 64: 35th & 36th render pure-DOM cards/badges with 0 innerHTML & fail-closed wipe."""
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for console DOM E2E verification"
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full live Wave 64 bundle (33rd + 34th + 35th tri-deep Curve + 36th Fluid Pool #1 probe).
+    w64_live_report = _v2_report()
+    w64_live_report["reth_curve_venues_probe"] = _valid_reth_curve_venues_probe(
+        variant="live_3rpc_wsteth_win"
+    )
+    w64_live_report["reth_dual_deep_crossover_sweep"] = _valid_reth_dual_deep_crossover_sweep(
+        variant="live_16_to_56_eth_osaka_agreed"
+    )
+    w64_live_report["reth_tri_deep_curve_eval"] = _valid_reth_tri_deep_curve_eval(
+        variant="cross_block_drift_plus3_eval_bytecode"
+    )
+    w64_live_report["reth_fluid_wsteth_probe"] = _valid_reth_fluid_wsteth_probe(
+        variant="live_2rpc_ekubo_56eth_crossover_112eth_cliff"
+    )
+    w64_live_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w64-live",
+        w64_live_report,
+        manifest_overrides={
+            "reth_curve_venues_probe_sha256": w64_live_report["reth_curve_venues_probe"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_crossover_sweep_sha256": w64_live_report[
+                "reth_dual_deep_crossover_sweep"
+            ]["report_sha256"],
+            "reth_tri_deep_curve_eval_sha256": w64_live_report["reth_tri_deep_curve_eval"][
+                "report_sha256"
+            ],
+            "reth_fluid_wsteth_probe_sha256": w64_live_report["reth_fluid_wsteth_probe"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w64_live_dir) as client:
+        w64_live_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Alternate variants: same-block tight EIP-170 keep + offline standalone Fluid probe.
+    w64_alt_report = _v2_report()
+    w64_alt_report["reth_tri_deep_curve_eval"] = _valid_reth_tri_deep_curve_eval(
+        variant="same_block_tight_eip170_keep"
+    )
+    w64_alt_report["reth_fluid_wsteth_probe"] = _valid_reth_fluid_wsteth_probe(
+        variant="offline_standalone_no_ekubo"
+    )
+    w64_alt_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w64-alt",
+        w64_alt_report,
+        manifest_overrides={
+            "reth_tri_deep_curve_eval_sha256": w64_alt_report["reth_tri_deep_curve_eval"][
+                "report_sha256"
+            ],
+            "reth_fluid_wsteth_probe_sha256": w64_alt_report["reth_fluid_wsteth_probe"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w64_alt_dir) as client:
+        w64_alt_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Bottleneck after-Fluid 3-tx verdict + Fluid immediate first-hop verdict.
+    w64_imm_report = _v2_report()
+    w64_imm_report["reth_tri_deep_curve_eval"] = _valid_reth_tri_deep_curve_eval(
+        variant="bottleneck_after_fluid_firsthop"
+    )
+    w64_imm_report["reth_fluid_wsteth_probe"] = _valid_reth_fluid_wsteth_probe(
+        variant="live_2rpc_immediate_crossover"
+    )
+    w64_imm_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w64-imm",
+        w64_imm_report,
+        manifest_overrides={
+            "reth_tri_deep_curve_eval_sha256": w64_imm_report["reth_tri_deep_curve_eval"][
+                "report_sha256"
+            ],
+            "reth_fluid_wsteth_probe_sha256": w64_imm_report["reth_fluid_wsteth_probe"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w64_imm_dir) as client:
+        w64_imm_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy 43-key Wave 63 bundle (33rd & 34th present, 35th & 36th omitted).
+    w64_legacy_report = _v2_report()
+    w64_legacy_report["reth_curve_venues_probe"] = _valid_reth_curve_venues_probe(
+        variant="live_3rpc_wsteth_win"
+    )
+    w64_legacy_report["reth_dual_deep_crossover_sweep"] = _valid_reth_dual_deep_crossover_sweep(
+        variant="live_16_to_56_eth_osaka_agreed"
+    )
+    w64_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w64-legacy43",
+        w64_legacy_report,
+        manifest_overrides={
+            "reth_curve_venues_probe_sha256": w64_legacy_report["reth_curve_venues_probe"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_crossover_sweep_sha256": w64_legacy_report[
+                "reth_dual_deep_crossover_sweep"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w64_legacy_dir) as client:
+        w64_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Explicit unavailable sentinels (`available: false`) for both 35th & 36th.
+    w64_unavail_report = _v2_report()
+    w64_unavail_report["reth_curve_venues_probe"] = _valid_reth_curve_venues_probe(
+        variant="live_3rpc_wsteth_win"
+    )
+    unavail_sentinel = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w64_unavail_report["reth_tri_deep_curve_eval"] = dict(unavail_sentinel)
+    w64_unavail_report["reth_fluid_wsteth_probe"] = dict(unavail_sentinel)
+    w64_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w64-unavail",
+        w64_unavail_report,
+        manifest_overrides={
+            "reth_curve_venues_probe_sha256": w64_unavail_report["reth_curve_venues_probe"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_curve_eval_sha256": None,
+            "reth_fluid_wsteth_probe_sha256": None,
+        },
+    )
+    with _radar_client(tmp_path, w64_unavail_dir) as client:
+        w64_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w64Live, w64Alt, w64Imm, w64Legacy, w64Unavail} = JSON.parse(
+  readFileSync(0, 'utf8'),
+);
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w64Live['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w64Live;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Live Wave 64 bundle renders both Tri-Deep Curve Eval & Fluid Pool #1 cards, details & badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(stats, /Tri-Deep Curve 2nd-Leg Eval \(Gain \/ Winners \/ EIP-170 Verdict\)/);
+assert.match(stats, /evaluate_curve_adapter_bytecode_budget/);
+assert.match(stats, /EVALUATE CURVE ADAPTER BYTECODE/);
+assert.match(stats, /curve_beats=6\/6/);
+assert.match(stats, /EIP-170=2,429 B -> 1,229 B/);
+assert.match(stats, /shared_1st_hop_slip=\+0\.004374 ETH/);
+assert.match(stats, /drift=\+3/);
+
+assert.match(stats, /Fluid DEX Pool #1 wstETH\/ETH Probe \(Depth \/ Crossover \/ Ekubo Cliff\)/);
+assert.match(stats, /9,939\.80 wstETH/);
+assert.match(stats, /crossover=56 ETH net \(56 ETH gross\)/);
+assert.match(stats, /ekubo_cliff=\[112 ETH\]/);
+assert.match(stats, /evaluate_fluid_first_hop_for_multi_exit_surges/);
+assert.match(stats, /max_impact=\+0\.023 bps/);
+assert.match(stats, /fee=1\.00 bps \(100 pips\)/);
+assert.match(stats, /quotable=7\/7/);
+
+assert.match(detail, /Tri-Deep Curve 2nd-Leg Eval \[shadow_only \/ non-direct-gate\]/);
+assert.match(detail, /Fluid DEX Pool #1 wstETH\/ETH Probe \[shadow_only \/ non-direct-gate\]/);
+assert.match(gates, /<span class="badge[^"]*">EVALUATE CURVE ADAPTER BYTECODE<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">CROSS-BLOCK DRIFT \+3<\/span>/);
+assert.match(
+  gates,
+  /<span class="badge[^"]*">EVALUATE FLUID 1ST-HOP \(MULTI-EXIT SURGES\)<\/span>/,
+);
+assert.match(gates, /<span class="badge[^"]*">CROSSOVER 56 ETH<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">EKUBO CLIFF 112 ETH<\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 2. Alternate same-block tight EIP-170 keep + offline standalone Fluid probe render cleanly.
+bundle = w64Alt;
+await loadRadar();
+assert.match(text('reth-stats'), /KEEP EKUBO\/UNIV4 2-TX ONLY/);
+assert.match(text('reth-stats'), /EIP-170=800 B -> -400 B/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">SAME-BLOCK 26,761,117<\/span>/);
+assert.match(text('reth-stats'), /KEEP EKUBO 1ST-HOP ONLY/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">NO CROSSOVER<\/span>/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">NO EKUBO CLIFF<\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 3. After-Fluid 3-tx verdict + Fluid immediate verdict badges render cleanly.
+bundle = w64Imm;
+await loadRadar();
+assert.match(
+  text('reth-gates'),
+  /<span class="badge[^"]*">CONSIDER CURVE 3-TX AFTER FLUID 1ST-HOP<\/span>/,
+);
+assert.match(
+  text('reth-gates'),
+  /<span class="badge[^"]*">EVALUATE FLUID 1ST-HOP IMMEDIATELY<\/span>/,
+);
+
+// 4. Legacy 43-key bundle omitting 35th & 36th renders 33rd/34th cleanly without 35th/36th panels.
+bundle = w64Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Curve 4-Pool Venues Probe/);
+assert.match(text('reth-stats'), /Dual-Deep 2-Tx Crossover Sweep/);
+assert.doesNotMatch(details(), /Tri-Deep Curve 2nd-Leg Eval/);
+assert.doesNotMatch(details(), /Fluid DEX Pool #1 wstETH\/ETH Probe/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 5. Explicit unavailable sentinels render graceful Not loaded empty state.
+bundle = w64Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Tri-Deep Curve 2nd-Leg Eval: Not loaded/);
+assert.match(text('reth-detail'), /Fluid DEX Pool #1 wstETH\/ETH Probe: Not loaded/);
+assert.match(text('reth-gates'), /Tri-Deep Curve 2nd-Leg Eval.*Not loaded/);
+assert.match(text('reth-gates'), /Fluid DEX Pool #1 wstETH\/ETH Probe.*Not loaded/);
+
+// 6. Fail-closed JS tamper & HTTP 503 matrix wipes ALL stale DOM!
+const tKey = 'reth_tri_deep_curve_eval';
+const fKey = 'reth_fluid_wsteth_probe';
+const badBundles = [
+  mutateAllThree(w64Live, tKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w64Live, tKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w64Live, tKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w64Live, tKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w64Live, tKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w64Live, tKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w64Live, tKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w64Live, tKey, m => { m.observation_only = false; }),
+  mutateAllThree(w64Live, tKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w64Live, tKey, m => { m.cl_probe_block_number = 26761117.5; }),
+  mutateAllThree(w64Live, tKey, m => { m.same_block_all_three = true; }),
+  mutateAllThree(w64Live, tKey, m => { m.block_drift_curve_vs_cl = 0; }),
+  mutateAllThree(w64Live, tKey, m => { m.incumbent_win_count = 1; }),
+  mutateAllThree(w64Live, tKey, m => { m.cells_any_curve_beats_incumbent = 0; }),
+  mutateAllThree(w64Live, tKey, m => { m.projected_post_adapter_margin_bytes = 2430; }),
+  mutateAllThree(w64Live, tKey, m => { m.projected_post_adapter_margin_bytes = -1; }),
+  mutateAllThree(w64Live, tKey, m => { m.curve_adapter_contract_verdict = 'deploy_now'; }),
+  mutateAllThree(w64Live, tKey, m => { m.extra_field = 1; }),
+  mutateOne(w64Live, 'summary', tKey, m => { m.block_drift_curve_vs_cl = 3; m.total_cells = 7; }),
+  mutateAllThree(w64Unavail, tKey, m => { m.total_cells = 6; }),
+
+  mutateAllThree(w64Live, fKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w64Live, fKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w64Live, fKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w64Live, fKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w64Live, fKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w64Live, fKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w64Live, fKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w64Live, fKey, m => { m.observation_only = false; }),
+  mutateAllThree(w64Live, fKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w64Live, fKey, m => { m.fee_pips = 100.5; }),
+  mutateAllThree(w64Live, fKey, m => { m.el_requests_used = 3; }),
+  mutateAllThree(w64Live, fKey, m => { m.pool_key = 'fluid_fake'; }),
+  mutateAllThree(w64Live, fKey, m => { m.crossover_size_gross_eth = 112; }),
+  mutateAllThree(w64Live, fKey, m => { m.ekubo_depth_cliff_sizes_eth = [28]; }),
+  mutateAllThree(w64Live, fKey, m => { m.ekubo_baseline_available = false; }),
+  mutateAllThree(w64Live, fKey, m => { m.eip170_executor_remaining_bytes = 2428; }),
+  mutateAllThree(w64Live, fKey, m => { m.first_hop_adapter_verdict = 'deploy_now'; }),
+  mutateAllThree(w64Live, fKey, m => { m.extra_field = 1; }),
+  mutateOne(w64Live, 'summary', fKey, m => { m.fee_pips = 101; }),
+  mutateAllThree(w64Unavail, fKey, m => { m.fee_pips = 100; }),
+  {...w64Live, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w64Live;
+  await loadRadar();
+  assert.match(text('reth-gates'), /EVALUATE CURVE ADAPTER BYTECODE/);
+  assert.match(text('reth-gates'), /CROSSOVER 56 ETH/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /Tri-Deep Curve 2nd-Leg Eval/);
+  assert.doesNotMatch(details(), /Fluid DEX Pool #1 wstETH\/ETH Probe/);
+  assert.doesNotMatch(details(), /EVALUATE CURVE ADAPTER BYTECODE/);
+  assert.doesNotMatch(details(), /CROSSOVER 56 ETH/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w64Live": w64_live_bundle,
+                "w64Alt": w64_alt_bundle,
+                "w64Imm": w64_imm_bundle,
+                "w64Legacy": w64_legacy_bundle,
+                "w64Unavail": w64_unavail_bundle,
             }
         ),
         capture_output=True,

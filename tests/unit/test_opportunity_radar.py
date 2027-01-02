@@ -131,6 +131,38 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     WINNER_NONE_PROFITABLE as DUAL_DEEP_SHADOW_PLAN_NONE,
 )
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    CAPTURE_MODE_LIVE_EL_PROBE as FLUID_WSTETH_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    CAPTURE_MODE_OFFLINE_SNAPSHOT as FLUID_WSTETH_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    DEFAULT_SIZE_LADDER_ETH as FLUID_WSTETH_DEFAULT_LADDER,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    EIP170_EXECUTOR_REMAINING_BYTES as FLUID_WSTETH_EIP170_MARGIN_BYTES,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    FLUID_WSTETH_ETH_POOL_ADDRESS,
+    FLUID_WSTETH_ETH_POOL_KEY,
+    FLUID_WSTETH_PROBE_SCHEMA,
+    build_reth_fluid_wsteth_probe_report,
+    seal_reth_fluid_wsteth_probe_report,
+    verify_reth_fluid_wsteth_probe_report,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    QUOTE_UNAVAILABLE_EMPTY_REVERT as FLUID_WSTETH_EMPTY_REVERT,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    VERDICT_EVALUATE_FLUID_FOR_MULTI_EXIT_SURGES as FLUID_VERDICT_MULTI_EXIT,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    VERDICT_EVALUATE_FLUID_IMMEDIATELY as FLUID_VERDICT_IMMEDIATE,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    VERDICT_KEEP_EKUBO_FIRST_HOP_ONLY as FLUID_VERDICT_KEEP,
+)
 from oasis_agent.fastpath.reth_live_deposit_regime import (
     ACTIONABILITY_PROFITABLE_DUAL_DEEP_2TX as LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX,
 )
@@ -257,6 +289,27 @@ from oasis_agent.fastpath.reth_split_backtest import (
 )
 from oasis_agent.fastpath.reth_split_backtest import (
     compute_probe_report_sha256,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    EIP170_EXECUTOR_REMAINING_BYTES as TRI_DEEP_CURVE_EIP170_MARGIN_BYTES,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    PROJECTED_POST_ADAPTER_MARGIN_BYTES as TRI_DEEP_CURVE_PROJECTED_MARGIN_BYTES,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    TRI_DEEP_CURVE_EVAL_SCHEMA,
+    evaluate_reth_tri_deep_curve_eval,
+    seal_reth_tri_deep_curve_eval_report,
+    verify_reth_tri_deep_curve_eval_report,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    VERDICT_CONSIDER_CURVE_3TX_ADAPTER_AFTER_FLUID_FIRSTHOP as TRI_DEEP_VERDICT_AFTER_FLUID,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    VERDICT_EVALUATE_CURVE_ADAPTER_BYTECODE_BUDGET as TRI_DEEP_VERDICT_EVAL_BYTECODE,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    VERDICT_KEEP_EKUBO_UNIV4_2TX_ONLY as TRI_DEEP_VERDICT_KEEP,
 )
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as WHALE_EXIT_SPLIT_SCHEMA,
@@ -467,6 +520,12 @@ from .test_reth_dual_deep_shadow_monitor import (
 from .test_reth_dual_deep_shadow_monitor import (
     _make_wsteth_pools as _make_w63_sweep_wsteth_pools,
 )
+from .test_reth_fluid_wsteth_probe import (
+    _make_block_26761339_snapshot as _make_w64_fluid_snapshot,
+)
+from .test_reth_fluid_wsteth_probe import (
+    _make_calibrated_surge_ekubo_and_fluid_snapshot as _make_w64_fluid_calibrated_pair,
+)
 from .test_reth_live_deposit_regime import (
     CALIBRATED_TICK_GAS as _W58_REGIME_CALIBRATED_TICK_GAS,
 )
@@ -595,6 +654,24 @@ from .test_reth_saturn_unlock_watcher import (
 )
 from .test_reth_saturn_unlock_watcher import (
     _build_saturn_three_cluster_pair as _build_w55_saturn_three_cluster_pair,
+)
+from .test_reth_tri_deep_curve_eval import (
+    BLOCK_SWEEP as _W64_TRI_BLOCK_SWEEP,
+)
+from .test_reth_tri_deep_curve_eval import (
+    BLOCK_SWEEP_HASH as _W64_TRI_BLOCK_SWEEP_HASH,
+)
+from .test_reth_tri_deep_curve_eval import (
+    _make_baseline_bundle as _make_w64_tri_baseline_bundle,
+)
+from .test_reth_tri_deep_curve_eval import (
+    _make_cl_probe as _make_w64_tri_cl_probe,
+)
+from .test_reth_tri_deep_curve_eval import (
+    _make_curve_venues_report as _make_w64_tri_curve_venues,
+)
+from .test_reth_tri_deep_curve_eval import (
+    _make_wsteth_pools_snapshot as _make_w64_tri_wsteth_pools,
 )
 from .test_run_reth_dual_deep_2tx_shadow_monitor import (
     _build_matching_multi_surge_osaka_drill as _build_w63_matching_osaka_drill,
@@ -13944,7 +14021,7 @@ def test_opportunity_radar_wave63_33rd_34th_curve_probe_and_crossover_sweep_43ke
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 34
+    assert len(parser_flags) >= 34
     assert "--reth-curve-venues-probe-json" in parser_flags
     assert "--reth-dual-deep-crossover-sweep-json" in parser_flags
 
@@ -14371,6 +14448,639 @@ def test_opportunity_radar_refuses_tampered_wave63_dual_deep_crossover_sweep(
             "--bench-iters",
             "5",
             "--reth-dual-deep-crossover-sweep-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Wave 64 Track 2: 35th (`reth_tri_deep_curve_eval`) & 36th (`reth_fluid_wsteth_probe`)
+# ---------------------------------------------------------------------------
+
+
+def _make_w64_fluid_live_evidence() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": 1,
+            "stage": "header",
+            "method": "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": "1" * 64,
+            "response_sha256": "2" * 64,
+        },
+        {
+            "id": 2,
+            "stage": "multicall3_single_batch_fluid_wsteth",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": "3" * 64,
+            "response_sha256": "4" * 64,
+        },
+    ]
+
+
+def _sample_wave64_tri_deep_curve_eval_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 64 35th tri-deep Curve second-leg & EIP-170 eval reports."""
+    eth = 10**18
+    cl, ws, cv = _make_w64_tri_baseline_bundle()
+    cross_block_eval = evaluate_reth_tri_deep_curve_eval(
+        cl_probe=cl,
+        wsteth_pools=ws,
+        curve_venues=cv,
+        surge_deposits_eth_wei=(28 * eth, 56 * eth, 112 * eth),
+        base_fees_wei=(100_000_000, 250_000_000),
+    )
+    assert verify_reth_tri_deep_curve_eval_report(cross_block_eval) is True
+    assert (
+        cross_block_eval["eip170_verdict"]["curve_adapter_contract_verdict"]
+        == TRI_DEEP_VERDICT_EVAL_BYTECODE
+    )
+
+    ws_shallow = _make_w64_tri_wsteth_pools(ek_liq=20_000 * eth, ek_lower_tick_spans=2)
+    cv_shallow = _make_w64_tri_curve_venues(cl_probe=cl, wsteth_pools=ws_shallow)
+    bottleneck_after_fluid = evaluate_reth_tri_deep_curve_eval(
+        cl_probe=cl,
+        wsteth_pools=ws_shallow,
+        curve_venues=cv_shallow,
+        surge_deposits_eth_wei=(28 * eth, 56 * eth, 112 * eth),
+        base_fees_wei=(250_000_000,),
+    )
+    assert verify_reth_tri_deep_curve_eval_report(bottleneck_after_fluid) is True
+    assert (
+        bottleneck_after_fluid["eip170_verdict"]["curve_adapter_contract_verdict"]
+        == TRI_DEEP_VERDICT_AFTER_FLUID
+    )
+
+    cl_same = _make_w64_tri_cl_probe(
+        block_number=_W64_TRI_BLOCK_SWEEP,
+        block_hash=_W64_TRI_BLOCK_SWEEP_HASH,
+    )
+    ws_same = _make_w64_tri_wsteth_pools(
+        block_number=_W64_TRI_BLOCK_SWEEP,
+        block_hash=_W64_TRI_BLOCK_SWEEP_HASH,
+    )
+    cv_same = _make_w64_tri_curve_venues(
+        block_number=_W64_TRI_BLOCK_SWEEP,
+        block_hash=_W64_TRI_BLOCK_SWEEP_HASH,
+        cl_probe=cl_same,
+        wsteth_pools=ws_same,
+    )
+    same_block_tight_keep = evaluate_reth_tri_deep_curve_eval(
+        cl_probe=cl_same,
+        wsteth_pools=ws_same,
+        curve_venues=cv_same,
+        surge_deposits_eth_wei=(28 * eth,),
+        base_fees_wei=(250_000_000,),
+        eip170_executor_remaining_bytes=800,
+        estimated_curve_adapter_bytecode_bytes=1_200,
+    )
+    assert verify_reth_tri_deep_curve_eval_report(same_block_tight_keep) is True
+    assert same_block_tight_keep["provenance"]["same_block_all_three"] is True
+    assert same_block_tight_keep["eip170_verdict"]["projected_post_adapter_margin_bytes"] == -400
+    assert (
+        same_block_tight_keep["eip170_verdict"]["curve_adapter_contract_verdict"]
+        == TRI_DEEP_VERDICT_KEEP
+    )
+
+    return {
+        "cross_block_drift_plus3_eval_bytecode": cross_block_eval,
+        "bottleneck_after_fluid_firsthop": bottleneck_after_fluid,
+        "same_block_tight_eip170_keep": same_block_tight_keep,
+    }
+
+
+def _sample_wave64_fluid_wsteth_probe_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 64 36th Fluid Pool #1 wstETH/ETH first-hop probe reports."""
+    eth = 10**18
+    snap, ws_ek = _make_w64_fluid_calibrated_pair()
+    live_ev = _make_w64_fluid_live_evidence()
+
+    live_2rpc_multi_exit = build_reth_fluid_wsteth_probe_report(
+        snapshot=snap,
+        optional_wsteth_pools=ws_ek,
+        capture_mode=FLUID_WSTETH_CAPTURE_LIVE,
+        el_requests_used=2,
+        rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        rpc_evidence=live_ev,
+    )
+    assert verify_reth_fluid_wsteth_probe_report(live_2rpc_multi_exit) is True
+    assert live_2rpc_multi_exit["first_hop_adapter_verdict"]["verdict"] == FLUID_VERDICT_MULTI_EXIT
+    assert live_2rpc_multi_exit["first_hop_adapter_verdict"]["crossover_size_eth"] == 56
+    assert live_2rpc_multi_exit["first_hop_adapter_verdict"]["ekubo_depth_cliff_sizes_eth"] == [112]
+
+    live_2rpc_immediate = build_reth_fluid_wsteth_probe_report(
+        snapshot=snap,
+        optional_wsteth_pools=ws_ek,
+        capture_mode=FLUID_WSTETH_CAPTURE_LIVE,
+        el_requests_used=2,
+        rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        rpc_evidence=live_ev,
+        single_exit_max_size_eth=56,
+    )
+    assert verify_reth_fluid_wsteth_probe_report(live_2rpc_immediate) is True
+    assert live_2rpc_immediate["first_hop_adapter_verdict"]["verdict"] == FLUID_VERDICT_IMMEDIATE
+
+    offline_standalone = build_reth_fluid_wsteth_probe_report(
+        snapshot=snap,
+        optional_wsteth_pools=None,
+        capture_mode=FLUID_WSTETH_CAPTURE_OFFLINE,
+        el_requests_used=0,
+    )
+    assert verify_reth_fluid_wsteth_probe_report(offline_standalone) is True
+    assert offline_standalone["first_hop_adapter_verdict"]["verdict"] == FLUID_VERDICT_KEEP
+    assert offline_standalone["first_hop_adapter_verdict"]["ekubo_baseline_available"] is False
+
+    zero_quotes = {
+        s: {
+            "input_amount_wei": str(s * eth),
+            "quotable": False,
+            "fluid_wsteth_out_wei": None,
+            "quote_unavailable_reason": FLUID_WSTETH_EMPTY_REVERT,
+            "revert_selector": None,
+        }
+        for s in FLUID_WSTETH_DEFAULT_LADDER
+    }
+    offline_zero_quotable = build_reth_fluid_wsteth_probe_report(
+        snapshot=_make_w64_fluid_snapshot(quote_overrides=zero_quotes),
+        optional_wsteth_pools=None,
+        capture_mode=FLUID_WSTETH_CAPTURE_OFFLINE,
+        el_requests_used=0,
+    )
+    assert verify_reth_fluid_wsteth_probe_report(offline_zero_quotable) is True
+    assert offline_zero_quotable["summary"]["fluid_quotable_count"] == 0
+    assert offline_zero_quotable["summary"]["max_size_fluid_price_impact_vs_1eth_millibps"] is None
+
+    return {
+        "live_2rpc_ekubo_56eth_crossover_112eth_cliff": live_2rpc_multi_exit,
+        "live_2rpc_immediate_crossover": live_2rpc_immediate,
+        "offline_standalone_no_ekubo": offline_standalone,
+        "offline_zero_quotable": offline_zero_quotable,
+    }
+
+
+def test_opportunity_radar_wave64_35th_36th_tri_deep_curve_and_fluid_probe_45key_manifest(
+    tmp_path: Path,
+) -> None:
+    """Wave 64 expands parser flags 34 -> 36 & manifest keys 43 -> 45 with exact verification."""
+    curve_samples = _sample_wave63_curve_venues_probe_reports()
+    sweep_samples = _sample_wave63_dual_deep_crossover_sweep_reports()
+    tri_samples = _sample_wave64_tri_deep_curve_eval_reports()
+    fluid_samples = _sample_wave64_fluid_wsteth_probe_reports()
+
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 36
+    assert "--reth-tri-deep-curve-eval-json" in parser_flags
+    assert "--reth-fluid-wsteth-probe-json" in parser_flags
+
+    curve_path = tmp_path / "curve_venues_probe_33.json"
+    curve_path.write_bytes(canonical_json(curve_samples["live_3rpc_wsteth_win"]))
+    sweep_path = tmp_path / "crossover_sweep_34.json"
+    sweep_path.write_bytes(canonical_json(sweep_samples["live_16_to_56_eth_osaka_agreed"]))
+    tri_path = tmp_path / "tri_deep_curve_eval_35.json"
+    tri_bytes = canonical_json(tri_samples["cross_block_drift_plus3_eval_bytecode"])
+    tri_path.write_bytes(tri_bytes)
+    fluid_path = tmp_path / "fluid_wsteth_probe_36.json"
+    fluid_bytes = canonical_json(fluid_samples["live_2rpc_ekubo_56eth_crossover_112eth_cliff"])
+    fluid_path.write_bytes(fluid_bytes)
+
+    out_34 = tmp_path / "radar-w64-33-34-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_34),
+                "--now-ms",
+                "1796300000000",
+                "--bench-iters",
+                "5",
+                "--reth-curve-venues-probe-json",
+                str(curve_path),
+                "--reth-dual-deep-crossover-sweep-json",
+                str(sweep_path),
+            ]
+        )
+        == 0
+    )
+    manifest_34 = json.loads((out_34 / "evidence_manifest.json").read_bytes())
+
+    out_36 = tmp_path / "radar-w64-33-34-35-36"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_36),
+                "--now-ms",
+                "1796300000000",
+                "--bench-iters",
+                "5",
+                "--reth-curve-venues-probe-json",
+                str(curve_path),
+                "--reth-dual-deep-crossover-sweep-json",
+                str(sweep_path),
+                "--reth-tri-deep-curve-eval-json",
+                str(tri_path),
+                "--reth-fluid-wsteth-probe-json",
+                str(fluid_path),
+            ]
+        )
+        == 0
+    )
+    manifest_36 = json.loads((out_36 / "evidence_manifest.json").read_bytes())
+    report_36 = json.loads((out_36 / "radar_report.json").read_bytes())
+    assert len(manifest_36) == len(manifest_34) + 2
+    assert (
+        manifest_36["reth_tri_deep_curve_eval_sha256"]
+        == tri_samples["cross_block_drift_plus3_eval_bytecode"]["report_sha256"]
+    )
+    assert (
+        manifest_36["reth_fluid_wsteth_probe_sha256"]
+        == fluid_samples["live_2rpc_ekubo_56eth_crossover_112eth_cliff"]["report_sha256"]
+    )
+
+    tsec = report_36["reth_tri_deep_curve_eval"]
+    tsrc = tri_samples["cross_block_drift_plus3_eval_bytecode"]
+    assert len(tsec) == 32
+    assert tsec["available"] is True
+    assert tsec["status"] == "verified"
+    assert tsec["schema"] == TRI_DEEP_CURVE_EVAL_SCHEMA
+    assert tsec["report_sha256"] == tsrc["report_sha256"]
+    assert tsec["eval_binding_sha256"] == tsrc["provenance"]["eval_binding_sha256"]
+    assert tsec["source_file_sha256"] == sha256_hex(tri_bytes)
+    assert tsec["cl_probe_block_number"] == tsrc["provenance"]["cl_probe_block_number"]
+    assert tsec["wsteth_pools_block_number"] == tsrc["provenance"]["wsteth_pools_block_number"]
+    assert tsec["curve_venues_block_number"] == tsrc["provenance"]["curve_venues_block_number"]
+    assert tsec["same_block_all_three"] is False
+    assert tsec["block_drift_curve_vs_cl"] == 3
+    assert tsec["target_curve_pool_key"] == "curve_wsteth_reth_crypto"
+    assert tsec["total_cells"] == 6
+    assert (
+        tsec["incumbent_win_count"]
+        + tsec["candidate_b_win_count"]
+        + tsec["candidate_c_win_count"]
+        + tsec["none_profitable_count"]
+        == tsec["total_cells"]
+    )
+    assert tsec["cells_any_curve_beats_incumbent"] == 6
+    assert (
+        tsec["max_best_curve_gain_vs_incumbent_wei"]
+        == (tsrc["summary"]["max_best_curve_gain_vs_incumbent_wei"])
+    )
+    assert (
+        tsec["max_best_curve_gain_bps_of_incumbent"]
+        == (tsrc["summary"]["max_best_curve_gain_bps_of_incumbent"])
+    )
+    assert (
+        tsec["max_shared_first_hop_marginal_slippage_wei"]
+        == (tsrc["summary"]["max_shared_first_hop_marginal_slippage_wei"])
+    )
+    assert (
+        tsec["qualifying_max_c_unshared_potential_wei"]
+        == (tsrc["eip170_verdict"]["qualifying_max_c_unshared_potential_wei"])
+    )
+    assert tsec["curve_adapter_contract_verdict"] == TRI_DEEP_VERDICT_EVAL_BYTECODE
+    assert tsec["eip170_executor_remaining_bytes"] == TRI_DEEP_CURVE_EIP170_MARGIN_BYTES
+    assert tsec["projected_post_adapter_margin_bytes"] == TRI_DEEP_CURVE_PROJECTED_MARGIN_BYTES
+    assert tsec["rpc_cost_usd_micros"] == 0
+    assert tsec["shadow_only"] is True
+    assert tsec["observation_only"] is True
+    assert tsec["execution_eligible"] is False
+    assert tsec["release_permitted"] is False
+    assert tsec["promotion_evaluated"] is False
+    assert tsec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in tsec.values())
+
+    fsec = report_36["reth_fluid_wsteth_probe"]
+    fsrc = fluid_samples["live_2rpc_ekubo_56eth_crossover_112eth_cliff"]
+    assert len(fsec) == 31
+    assert fsec["available"] is True
+    assert fsec["status"] == "verified"
+    assert fsec["schema"] == FLUID_WSTETH_PROBE_SCHEMA
+    assert fsec["report_sha256"] == fsrc["report_sha256"]
+    assert fsec["probe_binding_sha256"] == fsrc["provenance"]["probe_binding_sha256"]
+    assert fsec["source_file_sha256"] == sha256_hex(fluid_bytes)
+    assert fsec["block_number"] == fsrc["provenance"]["block_number"]
+    assert fsec["block_hash"] == fsrc["provenance"]["block_hash"]
+    assert fsec["capture_mode"] == FLUID_WSTETH_CAPTURE_LIVE
+    assert fsec["el_requests_used"] == 2
+    assert fsec["pool_key"] == FLUID_WSTETH_ETH_POOL_KEY
+    assert fsec["pool_address"] == FLUID_WSTETH_ETH_POOL_ADDRESS
+    assert fsec["fee_pips"] == 100
+    assert fsec["total_available_wsteth_wei"] == fsrc["fluid_pool"]["total_available_wsteth_wei"]
+    assert fsec["total_available_eth_wei"] == fsrc["fluid_pool"]["total_available_eth_wei"]
+    assert fsec["ladder_count"] == 7
+    assert fsec["fluid_quotable_count"] == 7
+    assert fsec["ekubo_baseline_available"] is True
+    assert fsec["crossover_size_eth"] == 56
+    assert fsec["crossover_size_gross_eth"] == 56
+    assert fsec["ekubo_depth_cliff_sizes_eth"] == [112]
+    assert fsec["max_size_fluid_price_impact_vs_1eth_millibps"] == 23
+    assert fsec["first_hop_adapter_verdict"] == FLUID_VERDICT_MULTI_EXIT
+    assert fsec["eip170_executor_remaining_bytes"] == FLUID_WSTETH_EIP170_MARGIN_BYTES
+    assert fsec["rpc_cost_usd_micros"] == 0
+    assert fsec["shadow_only"] is True
+    assert fsec["observation_only"] is True
+    assert fsec["execution_eligible"] is False
+    assert fsec["release_permitted"] is False
+    assert fsec["promotion_evaluated"] is False
+    assert fsec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in fsec.values())
+
+    for variant_name, expected_verdict, expected_same_block in (
+        ("bottleneck_after_fluid_firsthop", TRI_DEEP_VERDICT_AFTER_FLUID, False),
+        ("same_block_tight_eip170_keep", TRI_DEEP_VERDICT_KEEP, True),
+    ):
+        tp = tmp_path / f"tri_var_{variant_name}.json"
+        tp.write_bytes(canonical_json(tri_samples[variant_name]))
+        out_var = tmp_path / f"radar-w64-tri-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_var),
+                    "--now-ms",
+                    "1796300000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-tri-deep-curve-eval-json",
+                    str(tp),
+                ]
+            )
+            == 0
+        )
+        rep_v = json.loads((out_var / "radar_report.json").read_bytes())
+        vsec = rep_v["reth_tri_deep_curve_eval"]
+        assert vsec["curve_adapter_contract_verdict"] == expected_verdict
+        assert vsec["same_block_all_three"] is expected_same_block
+
+    for variant_name, expected_verdict, expected_reqs in (
+        ("live_2rpc_immediate_crossover", FLUID_VERDICT_IMMEDIATE, 2),
+        ("offline_standalone_no_ekubo", FLUID_VERDICT_KEEP, 0),
+        ("offline_zero_quotable", FLUID_VERDICT_KEEP, 0),
+    ):
+        fp = tmp_path / f"fluid_var_{variant_name}.json"
+        fp.write_bytes(canonical_json(fluid_samples[variant_name]))
+        out_var = tmp_path / f"radar-w64-fluid-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_var),
+                    "--now-ms",
+                    "1796300000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-fluid-wsteth-probe-json",
+                    str(fp),
+                ]
+            )
+            == 0
+        )
+        rep_v = json.loads((out_var / "radar_report.json").read_bytes())
+        vsec = rep_v["reth_fluid_wsteth_probe"]
+        assert vsec["first_hop_adapter_verdict"] == expected_verdict
+        assert vsec["el_requests_used"] == expected_reqs
+
+    assert "reth_tri_deep_curve_eval_sha256" not in manifest_34
+    assert "reth_fluid_wsteth_probe_sha256" not in manifest_34
+    report_34 = json.loads((out_34 / "radar_report.json").read_bytes())
+    assert "reth_tri_deep_curve_eval" not in report_34
+    assert "reth_fluid_wsteth_probe" not in report_34
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_block_number",
+        "resealed_verdict_mismatch",
+        "resealed_winner_count_tamper",
+        "resealed_eip170_projected_margin_tamper",
+        "resealed_eval_binding_tamper",
+        "resealed_block_drift_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave64_tri_deep_curve_eval(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 35th artifact fails closed (exit 2)."""
+    samples = _sample_wave64_tri_deep_curve_eval_reports()
+    doc = copy.deepcopy(samples["cross_block_drift_plus3_eval_bytecode"])
+    artifact_path = tmp_path / f"bad_w64_tri_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_tri.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-tri-deep-curve-eval.v999"
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "float_block_number":
+        doc["provenance"]["cl_probe_block_number"] = 26_761_117.0
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_verdict_mismatch":
+        doc["eip170_verdict"]["curve_adapter_contract_verdict"] = TRI_DEEP_VERDICT_KEEP
+        doc["summary"]["curve_adapter_contract_verdict"] = TRI_DEEP_VERDICT_KEEP
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "resealed_winner_count_tamper":
+        doc["summary"]["incumbent_win_count"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "resealed_eip170_projected_margin_tamper":
+        doc["parameters"]["projected_post_adapter_margin_bytes"] = 2_500
+        doc["eip170_verdict"]["projected_post_adapter_margin_bytes"] = 2_500
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "resealed_eval_binding_tamper":
+        doc["provenance"]["eval_binding_sha256"] = "e" * 64
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    elif tamper_case == "resealed_block_drift_tamper":
+        doc["provenance"]["block_drift_curve_vs_cl"] = 0
+        doc["summary"]["block_drift_curve_vs_cl"] = 0
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_curve_eval_report(doc)))
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w64_tri_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796300000000",
+            "--bench-iters",
+            "5",
+            "--reth-tri-deep-curve-eval-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_fee_pips",
+        "resealed_verdict_mismatch",
+        "resealed_eip170_margin_tamper",
+        "resealed_offline_nonzero_requests",
+        "resealed_live_three_requests",
+        "resealed_probe_binding_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave64_fluid_wsteth_probe(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 36th artifact fails closed (exit 2)."""
+    samples = _sample_wave64_fluid_wsteth_probe_reports()
+    doc = copy.deepcopy(samples["live_2rpc_ekubo_56eth_crossover_112eth_cliff"])
+    artifact_path = tmp_path / f"bad_w64_fluid_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_fluid.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-fluid-wsteth-probe.v999"
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "float_fee_pips":
+        doc["fluid_pool"]["fee_pips"] = 100.5
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_verdict_mismatch":
+        doc["first_hop_adapter_verdict"]["verdict"] = FLUID_VERDICT_KEEP
+        doc["summary"]["verdict"] = FLUID_VERDICT_KEEP
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "resealed_eip170_margin_tamper":
+        doc["parameters"]["eip170_executor_remaining_bytes"] = 2_428
+        doc["first_hop_adapter_verdict"]["eip170_executor_remaining_bytes"] = 2_428
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "resealed_offline_nonzero_requests":
+        doc = copy.deepcopy(samples["offline_standalone_no_ekubo"])
+        doc["provenance"]["el_requests_used"] = 2
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "resealed_live_three_requests":
+        doc["provenance"]["el_requests_used"] = 3
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    elif tamper_case == "resealed_probe_binding_tamper":
+        doc["provenance"]["probe_binding_sha256"] = "d" * 64
+        artifact_path.write_bytes(canonical_json(seal_reth_fluid_wsteth_probe_report(doc)))
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w64_fluid_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796300000000",
+            "--bench-iters",
+            "5",
+            "--reth-fluid-wsteth-probe-json",
             str(artifact_path),
         ]
     )
