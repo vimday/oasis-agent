@@ -351,6 +351,39 @@ from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
     seal_reth_tri_deep_fluid_disjoint_report,
     verify_reth_tri_deep_fluid_disjoint_report,
 )
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    MONITOR_CAPTURE_MODE_LIVE as TRI_MONITOR_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    MONITOR_CAPTURE_MODE_MIXED as TRI_MONITOR_CAPTURE_MIXED,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    MONITOR_CAPTURE_MODE_OFFLINE as TRI_MONITOR_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    REC_HOLD_DUAL_DEEP_2TX_INCUMBENT as TRI_MONITOR_REC_HOLD,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    REC_INSUFFICIENT_SAMPLES_CONTINUE_SHADOW as TRI_MONITOR_REC_INSUFFICIENT,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    REC_PRIORITIZE_COMPANION_TX3_FLUID_CURVE_EXECUTOR as TRI_MONITOR_REC_COMPANION,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    REC_PRIORITIZE_MONOLITHIC_CURVE_ONLY_FIRST as TRI_MONITOR_REC_MONOLITHIC,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    SAMPLE_SOURCE_LIVE as TRI_MONITOR_SOURCE_LIVE,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    SAMPLE_SOURCE_OFFLINE as TRI_MONITOR_SOURCE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_monitor import (
+    TRI_DEEP_FLUID_MONITOR_SCHEMA,
+    aggregate_reth_tri_deep_fluid_disjoint_reports,
+    seal_reth_tri_deep_fluid_monitor_report,
+    verify_reth_tri_deep_fluid_monitor_report,
+)
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as WHALE_EXIT_SPLIT_SCHEMA,
 )
@@ -724,6 +757,15 @@ from .test_reth_tri_deep_curve_eval import (
 )
 from .test_reth_tri_deep_fluid_disjoint import (
     _make_baseline_four_bundle as _make_w65_disjoint_four_bundle,
+)
+from .test_reth_tri_deep_fluid_monitor import (
+    _make_companion_eval as _make_w66_monitor_companion_eval,
+)
+from .test_reth_tri_deep_fluid_monitor import (
+    _make_keep_incumbent_eval as _make_w66_monitor_keep_eval,
+)
+from .test_reth_tri_deep_fluid_monitor import (
+    _make_monolithic_curve_eval as _make_w66_monitor_mono_eval,
 )
 from .test_run_reth_dual_deep_2tx_shadow_monitor import (
     _build_matching_multi_surge_osaka_drill as _build_w63_matching_osaka_drill,
@@ -15326,7 +15368,7 @@ def test_opportunity_radar_wave65_37th_38th_disjoint_and_3tx_pbs_47key_manifest(
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 38
+    assert len(parser_flags) >= 38
     assert "--reth-tri-deep-fluid-disjoint-json" in parser_flags
     assert "--reth-tri-deep-3tx-shadow-bundle-json" in parser_flags
 
@@ -15801,6 +15843,439 @@ def test_opportunity_radar_refuses_tampered_wave65_tri_deep_3tx_shadow_bundle(
             "--bench-iters",
             "5",
             "--reth-tri-deep-3tx-shadow-bundle-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Wave 66 Track 2: 39th (`reth_tri_deep_fluid_monitor`) 48-key manifest wiring
+# ---------------------------------------------------------------------------
+
+
+_W66_MONITOR_REPORTS_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _sample_wave66_tri_deep_fluid_monitor_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 66 39th multi-block Fluid+Curve monitor reports."""
+    if _W66_MONITOR_REPORTS_CACHE:
+        return copy.deepcopy(_W66_MONITOR_REPORTS_CACHE)
+    live_mono = aggregate_reth_tri_deep_fluid_disjoint_reports(
+        [
+            _make_w66_monitor_mono_eval(
+                26_762_000,
+                same_block=True,
+                capture_mode=TRI_DISJOINT_CAPTURE_LIVE,
+            ),
+            _make_w66_monitor_mono_eval(
+                26_762_010,
+                same_block=True,
+                capture_mode=TRI_DISJOINT_CAPTURE_LIVE,
+            ),
+            _make_w66_monitor_mono_eval(
+                26_762_020,
+                same_block=True,
+                capture_mode=TRI_DISJOINT_CAPTURE_LIVE,
+            ),
+        ],
+        sample_sources=[TRI_MONITOR_SOURCE_LIVE] * 3,
+        monitor_capture_mode=TRI_MONITOR_CAPTURE_LIVE,
+        monitor_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        head_query_requests_used=1,
+        live_sample_offsets=(20, 10, 0),
+        live_head_block_number=26_762_020,
+    )
+    assert verify_reth_tri_deep_fluid_monitor_report(live_mono) is True
+    assert (
+        live_mono["window_summary"]["rolling_architecture_recommendation"]
+        == TRI_MONITOR_REC_MONOLITHIC
+    )
+    assert live_mono["safety_invariants"]["all_same_block_all_four"] is True
+
+    mixed_comp = aggregate_reth_tri_deep_fluid_disjoint_reports(
+        [
+            _make_w66_monitor_mono_eval(
+                26_761_900,
+                same_block=False,
+                capture_mode=TRI_DISJOINT_CAPTURE_OFFLINE,
+            ),
+            _make_w66_monitor_companion_eval(
+                26_761_950,
+                same_block=True,
+                capture_mode=TRI_DISJOINT_CAPTURE_OFFLINE,
+            ),
+            _make_w66_monitor_companion_eval(
+                26_762_000,
+                same_block=True,
+                capture_mode=TRI_DISJOINT_CAPTURE_LIVE,
+            ),
+            _make_w66_monitor_mono_eval(
+                26_762_015,
+                same_block=True,
+                capture_mode=TRI_DISJOINT_CAPTURE_LIVE,
+            ),
+        ],
+        sample_sources=[
+            TRI_MONITOR_SOURCE_OFFLINE,
+            TRI_MONITOR_SOURCE_OFFLINE,
+            TRI_MONITOR_SOURCE_LIVE,
+            TRI_MONITOR_SOURCE_LIVE,
+        ],
+        monitor_capture_mode=TRI_MONITOR_CAPTURE_MIXED,
+        monitor_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        head_query_requests_used=1,
+        live_sample_offsets=(15, 0),
+        live_head_block_number=26_762_015,
+    )
+    assert verify_reth_tri_deep_fluid_monitor_report(mixed_comp) is True
+    assert (
+        mixed_comp["window_summary"]["rolling_architecture_recommendation"]
+        == TRI_MONITOR_REC_COMPANION
+    )
+    assert mixed_comp["safety_invariants"]["all_same_block_all_four"] is False
+
+    offline_hold = aggregate_reth_tri_deep_fluid_disjoint_reports(
+        [
+            _make_w66_monitor_keep_eval(26_761_800, same_block=True),
+            _make_w66_monitor_keep_eval(26_761_810, same_block=True),
+            _make_w66_monitor_keep_eval(26_761_820, same_block=True),
+        ],
+        monitor_capture_mode=TRI_MONITOR_CAPTURE_OFFLINE,
+    )
+    assert verify_reth_tri_deep_fluid_monitor_report(offline_hold) is True
+    assert (
+        offline_hold["window_summary"]["rolling_architecture_recommendation"]
+        == TRI_MONITOR_REC_HOLD
+    )
+
+    offline_insuff = aggregate_reth_tri_deep_fluid_disjoint_reports(
+        [
+            _make_w66_monitor_mono_eval(26_761_700, same_block=False),
+            _make_w66_monitor_mono_eval(26_761_710, same_block=True),
+        ],
+        monitor_capture_mode=TRI_MONITOR_CAPTURE_OFFLINE,
+    )
+    assert verify_reth_tri_deep_fluid_monitor_report(offline_insuff) is True
+    assert (
+        offline_insuff["window_summary"]["rolling_architecture_recommendation"]
+        == TRI_MONITOR_REC_INSUFFICIENT
+    )
+
+    _W66_MONITOR_REPORTS_CACHE.update(
+        {
+            "live_3block_monolithic_first": live_mono,
+            "mixed_4block_companion_tx3": mixed_comp,
+            "offline_3block_hold_incumbent": offline_hold,
+            "offline_2block_insufficient": offline_insuff,
+        }
+    )
+    return copy.deepcopy(_W66_MONITOR_REPORTS_CACHE)
+
+
+def test_opportunity_radar_wave66_39th_tri_deep_fluid_monitor_48key_e2e(
+    tmp_path: Path,
+) -> None:
+    """Wave 66 39th multi-block monitor expands manifest 47->48 keys with 0 floats."""
+    disjoint_samples = _sample_wave65_tri_deep_fluid_disjoint_reports()
+    pbs3_samples = _sample_wave65_tri_deep_3tx_shadow_bundle_reports()
+    monitor_samples = _sample_wave66_tri_deep_fluid_monitor_reports()
+
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 39
+    assert "--reth-tri-deep-fluid-monitor-json" in parser_flags
+
+    disjoint_path = tmp_path / "tri_deep_fluid_disjoint_37.json"
+    disjoint_path.write_bytes(canonical_json(disjoint_samples["live_same_block_companion_verdict"]))
+    pbs3_path = tmp_path / "tri_deep_3tx_shadow_bundle_38.json"
+    pbs3_path.write_bytes(canonical_json(pbs3_samples["fluid_disjoint_reverse_waterfall"]))
+    monitor_path = tmp_path / "tri_deep_fluid_monitor_39.json"
+    monitor_bytes = canonical_json(monitor_samples["live_3block_monolithic_first"])
+    monitor_path.write_bytes(monitor_bytes)
+
+    out_38 = tmp_path / "radar-w66-37-38-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_38),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-fluid-disjoint-json",
+                str(disjoint_path),
+                "--reth-tri-deep-3tx-shadow-bundle-json",
+                str(pbs3_path),
+            ]
+        )
+        == 0
+    )
+    manifest_38 = json.loads((out_38 / "evidence_manifest.json").read_bytes())
+
+    out_39 = tmp_path / "radar-w66-37-38-39"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_39),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-fluid-disjoint-json",
+                str(disjoint_path),
+                "--reth-tri-deep-3tx-shadow-bundle-json",
+                str(pbs3_path),
+                "--reth-tri-deep-fluid-monitor-json",
+                str(monitor_path),
+            ]
+        )
+        == 0
+    )
+    manifest_39 = json.loads((out_39 / "evidence_manifest.json").read_bytes())
+    report_39 = json.loads((out_39 / "radar_report.json").read_bytes())
+    assert len(manifest_39) == len(manifest_38) + 1
+    assert (
+        manifest_39["reth_tri_deep_fluid_monitor_sha256"]
+        == monitor_samples["live_3block_monolithic_first"]["report_sha256"]
+    )
+
+    msec = report_39["reth_tri_deep_fluid_monitor"]
+    msrc = monitor_samples["live_3block_monolithic_first"]
+    assert len(msec) == 38
+    assert msec["available"] is True
+    assert msec["status"] == "verified"
+    assert msec["schema"] == TRI_DEEP_FLUID_MONITOR_SCHEMA
+    assert msec["report_sha256"] == msrc["report_sha256"]
+    assert msec["monitor_binding_sha256"] == msrc["provenance"]["monitor_binding_sha256"]
+    assert msec["source_file_sha256"] == sha256_hex(monitor_bytes)
+    assert msec["monitor_capture_mode"] == TRI_MONITOR_CAPTURE_LIVE
+    assert msec["total_monitor_rpc_requests_used"] == 43
+    assert msec["sample_count"] == 3
+    assert msec["same_block_sample_count"] == 3
+    assert msec["cross_block_sample_count"] == 0
+    assert msec["first_block_number"] == 26_762_000
+    assert msec["last_block_number"] == 26_762_020
+    assert msec["block_span"] == 20
+    assert msec["max_observed_block_drift"] == 0
+    assert msec["rolling_architecture_recommendation"] == TRI_MONITOR_REC_MONOLITHIC
+    assert msec["monolithic_curve_only_same_block_count"] == 3
+    assert msec["monolithic_curve_only_same_block_rate_bps"] == 10_000
+    assert msec["companion_tx3_same_block_count"] == 0
+    assert msec["companion_tx3_same_block_rate_bps"] == 0
+    assert msec["ekubo_hit_tick_cap_same_block_count"] == 0
+    assert msec["ekubo_hit_tick_cap_same_block_rate_bps"] == 0
+    assert (
+        msec["samples_candidate_d_beats_c_count"]
+        == msrc["depth_and_regime_distributions"]["samples_candidate_d_beats_c_count"]
+    )
+    assert (
+        msec["samples_candidate_d_beats_c_rate_bps"]
+        == msrc["depth_and_regime_distributions"]["samples_candidate_d_beats_c_rate_bps"]
+    )
+    assert (
+        msec["ekubo_capacity_median_wsteth_wei"]
+        == msrc["depth_and_regime_distributions"]["ekubo_eth_wsteth_capacity_median_wsteth_wei"]
+    )
+    assert (
+        msec["fluid_available_median_wsteth_wei"]
+        == msrc["depth_and_regime_distributions"]["fluid_available_median_wsteth_wei"]
+    )
+    assert (
+        msec["curve_reth_reserve_median_wei"]
+        == msrc["depth_and_regime_distributions"]["curve_reth_reserve_median_wei"]
+    )
+    assert (
+        msec["candidate_c_gain_median_wei"]
+        == msrc["depth_and_regime_distributions"]["candidate_c_gain_median_wei"]
+    )
+    assert (
+        msec["candidate_d_gain_median_wei"]
+        == msrc["depth_and_regime_distributions"]["candidate_d_gain_median_wei"]
+    )
+    assert (
+        msec["candidate_d_vs_c_gain_median_wei"]
+        == msrc["depth_and_regime_distributions"]["candidate_d_vs_c_gain_median_wei"]
+    )
+    assert msec["all_same_block_all_four"] is True
+    assert msec["rpc_cost_usd_micros"] == 0
+    assert msec["shadow_only"] is True
+    assert msec["observation_only"] is True
+    assert msec["execution_eligible"] is False
+    assert msec["release_permitted"] is False
+    assert msec["promotion_evaluated"] is False
+    assert msec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in msec.values())
+
+    for variant_name in (
+        "mixed_4block_companion_tx3",
+        "offline_3block_hold_incumbent",
+        "offline_2block_insufficient",
+    ):
+        v_path = tmp_path / f"monitor_{variant_name}.json"
+        v_path.write_bytes(canonical_json(monitor_samples[variant_name]))
+        v_out = tmp_path / f"radar-w66-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(v_out),
+                    "--now-ms",
+                    "1796400000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-tri-deep-fluid-monitor-json",
+                    str(v_path),
+                ]
+            )
+            == 0
+        )
+        v_rep = json.loads((v_out / "radar_report.json").read_bytes())
+        v_sec = v_rep["reth_tri_deep_fluid_monitor"]
+        assert v_sec["available"] is True
+        assert (
+            v_sec["rolling_architecture_recommendation"]
+            == monitor_samples[variant_name]["window_summary"][
+                "rolling_architecture_recommendation"
+            ]
+        )
+        assert v_sec["counts_toward_direct_5bps_gate"] is False
+        assert all(type(v) is not float for v in v_sec.values())
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_block_span",
+        "resealed_sample_count_mismatch",
+        "resealed_block_span_tamper",
+        "resealed_rate_bps_tamper",
+        "resealed_recommendation_tamper",
+        "resealed_binding_sha256_tamper",
+        "resealed_all_same_block_tamper",
+        "resealed_median_wei_tamper",
+        "resealed_rpc_requests_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave66_tri_deep_fluid_monitor(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 39th artifact fails closed (exit 2)."""
+    samples = _sample_wave66_tri_deep_fluid_monitor_reports()
+    doc = copy.deepcopy(samples["live_3block_monolithic_first"])
+    artifact_path = tmp_path / f"bad_w66_monitor_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_monitor.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-tri-deep-fluid-disjoint-monitor.v999"
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "float_block_span":
+        doc["window_summary"]["block_span"] = 20.0
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_sample_count_mismatch":
+        doc["window_summary"]["same_block_sample_count"] = 2
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_block_span_tamper":
+        doc["window_summary"]["block_span"] = 21
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_rate_bps_tamper":
+        doc["verdict_breakdown"]["same_block_only"][
+            "monolithic_curve_only_without_fluid_rate_bps"
+        ] = 9_999
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_recommendation_tamper":
+        doc["window_summary"]["rolling_architecture_recommendation"] = TRI_MONITOR_REC_HOLD
+        doc["rolling_architecture_decision"]["rolling_architecture_recommendation"] = (
+            TRI_MONITOR_REC_HOLD
+        )
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_binding_sha256_tamper":
+        doc["provenance"]["monitor_binding_sha256"] = "c" * 64
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_all_same_block_tamper":
+        doc["safety_invariants"]["all_same_block_all_four"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_median_wei_tamper":
+        doc["depth_and_regime_distributions"]["ekubo_eth_wsteth_capacity_median_wsteth_wei"] = "1"
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    elif tamper_case == "resealed_rpc_requests_tamper":
+        doc["provenance"]["total_monitor_rpc_requests_used"] = 999
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_monitor_report(doc)))
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w66_monitor_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796400000000",
+            "--bench-iters",
+            "5",
+            "--reth-tri-deep-fluid-monitor-json",
             str(artifact_path),
         ]
     )

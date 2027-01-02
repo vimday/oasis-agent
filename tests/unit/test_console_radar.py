@@ -71,6 +71,7 @@ from .test_server_radar_api import (
     _valid_reth_tri_deep_3tx_shadow_bundle,
     _valid_reth_tri_deep_curve_eval,
     _valid_reth_tri_deep_fluid_disjoint,
+    _valid_reth_tri_deep_fluid_monitor,
     _valid_reth_whale_exit_split,
     _valid_reth_whale_osaka_drill,
     _valid_reth_wsteth_forward,
@@ -9374,6 +9375,426 @@ for (const bad of badBundles) {
                 "w65Keep": w65_keep_bundle,
                 "w65Legacy": w65_legacy_bundle,
                 "w65Unavail": w65_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave66_39th_tri_deep_fluid_monitor_pure_dom_e2e_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Wave 66: 39th monitor renders pure-DOM cards/badges with 0 innerHTML & fail-closed wipe."""
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for console DOM E2E verification"
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full Wave 66 live 3-block monolithic-first bundle (37th + 38th + 39th).
+    w66_live_report = _v2_report()
+    w66_live_report["reth_tri_deep_fluid_disjoint"] = _valid_reth_tri_deep_fluid_disjoint(
+        variant="live_same_block_companion_verdict"
+    )
+    w66_live_report["reth_tri_deep_3tx_shadow_bundle"] = _valid_reth_tri_deep_3tx_shadow_bundle(
+        variant="fluid_disjoint_reverse_waterfall"
+    )
+    w66_live_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="live_3block_monolithic_first"
+    )
+    w66_live_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w66-live",
+        w66_live_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_disjoint_sha256": w66_live_report["reth_tri_deep_fluid_disjoint"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_3tx_shadow_bundle_sha256": w66_live_report[
+                "reth_tri_deep_3tx_shadow_bundle"
+            ]["report_sha256"],
+            "reth_tri_deep_fluid_monitor_sha256": w66_live_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w66_live_dir) as client:
+        w66_live_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Mixed 4-block companion-tx3 bundle (with 1 cross-block drift sample).
+    w66_mixed_report = _v2_report()
+    w66_mixed_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="mixed_4block_companion_tx3"
+    )
+    w66_mixed_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w66-mixed",
+        w66_mixed_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_monitor_sha256": w66_mixed_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w66_mixed_dir) as client:
+        w66_mixed_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Offline 3-block hold-incumbent bundle.
+    w66_hold_report = _v2_report()
+    w66_hold_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="offline_3block_hold_incumbent"
+    )
+    w66_hold_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w66-hold",
+        w66_hold_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_monitor_sha256": w66_hold_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w66_hold_dir) as client:
+        w66_hold_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Offline insufficient-samples bundle.
+    w66_insuff_report = _v2_report()
+    w66_insuff_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="offline_2block_insufficient"
+    )
+    w66_insuff_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w66-insuff",
+        w66_insuff_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_monitor_sha256": w66_insuff_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w66_insuff_dir) as client:
+        w66_insuff_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Legacy 47-key Wave 65 bundle (37th & 38th present, 39th omitted).
+    w66_legacy_report = _v2_report()
+    w66_legacy_report["reth_tri_deep_fluid_disjoint"] = _valid_reth_tri_deep_fluid_disjoint(
+        variant="live_same_block_companion_verdict"
+    )
+    w66_legacy_report["reth_tri_deep_3tx_shadow_bundle"] = _valid_reth_tri_deep_3tx_shadow_bundle(
+        variant="fluid_disjoint_reverse_waterfall"
+    )
+    w66_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w66-legacy47",
+        w66_legacy_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_disjoint_sha256": w66_legacy_report[
+                "reth_tri_deep_fluid_disjoint"
+            ]["report_sha256"],
+            "reth_tri_deep_3tx_shadow_bundle_sha256": w66_legacy_report[
+                "reth_tri_deep_3tx_shadow_bundle"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w66_legacy_dir) as client:
+        w66_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 6. Explicit unavailable sentinel (`available: false`) for 39th.
+    w66_unavail_report = _v2_report()
+    w66_unavail_report["reth_tri_deep_fluid_disjoint"] = _valid_reth_tri_deep_fluid_disjoint(
+        variant="live_same_block_companion_verdict"
+    )
+    w66_unavail_report["reth_tri_deep_fluid_monitor"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w66_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w66-unavail",
+        w66_unavail_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_disjoint_sha256": w66_unavail_report[
+                "reth_tri_deep_fluid_disjoint"
+            ]["report_sha256"],
+            "reth_tri_deep_fluid_monitor_sha256": None,
+        },
+    )
+    with _radar_client(tmp_path, w66_unavail_dir) as client:
+        w66_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = """
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {parseJsonExact} from './core.js';
+
+const {w66Live, w66Mixed, w66Hold, w66Insuff, w66Legacy, w66Unavail} = JSON.parse(
+  fs.readFileSync(0, 'utf8'),
+);
+const rethBurnPath = '/api/v1/radar/reth-burn';
+
+class FakeNode {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.className = '';
+  }
+  appendChild(child) {
+    this.children.push(...(child.tag === '#fragment' ? child.children : [child]));
+    return child;
+  }
+  append(...items) {
+    for (const item of items) this.appendChild(item);
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.append(...items);
+  }
+  renderText() {
+    if (this.children.length) return this.children.map(c => c.renderText()).join('\\n');
+    return this.textContent || this.innerHTML;
+  }
+}
+
+const ids = [
+  'radar-status',
+  'radar-stats',
+  'radar-capacity',
+  'radar-reth-status',
+  'radar-reth-stats',
+  'radar-reth-detail',
+  'radar-reth-gates',
+  'radar-catalyst-status',
+  'radar-catalysts',
+  'radar-portfolio',
+  'radar-engines',
+];
+const elements = Object.fromEntries(ids.map(id => [id, new FakeNode(id)]));
+globalThis.document = {
+  getElementById: id => elements[id],
+  createElement: tag => new FakeNode(tag),
+  createDocumentFragment: () => new FakeNode('#fragment'),
+};
+
+const {loadRadar} = await import('./radar.js');
+const text = name => elements[`radar-${name}`].renderText();
+const details = () =>
+  ['stats', 'capacity', 'reth-stats', 'reth-detail', 'reth-gates', 'portfolio', 'engines']
+    .map(text)
+    .join('\\n');
+
+let bundle = w66Live;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Live 3-block monolithic-first bundle renders pure-DOM cards, details & badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(
+  stats,
+  /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor \\(Span \\/ Cohort \\/ EIP-170 Regime\\)/,
+);
+assert.match(stats, /blocks=26,762,000\\.\\.26,762,020 \\(span=20\\)/);
+assert.match(stats, /same_block=3\\/3 \\(all_same_block=true, drift=0\\)/);
+assert.match(
+  stats,
+  /prioritize_monolithic_curve_only_first \\(PRIORITIZE MONOLITHIC CURVE-ONLY FIRST\\)/,
+);
+assert.match(stats, /mono=3\\/3 \\(100\\.00%\\) · companion_tx3=0\\/3 \\(0\\.00%\\)/);
+assert.match(
+  stats,
+  /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor \\(Median Depths & Cand C \\/ D Gains\\)/,
+);
+assert.match(stats, /med_ekubo=.* wstETH · med_fluid=.* wstETH · med_curve=.* rETH/);
+assert.match(
+  stats,
+  /med_C=.* ETH · med_D=.* ETH · med_D_vs_C=.* ETH · reqs=43 \\(live_multi_block\\)/,
+);
+
+assert.match(
+  detail,
+  /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor \\[shadow_only \\/ non-direct-gate\\]/,
+);
+assert.match(
+  gates,
+  /<span class="badge[^"]*">PRIORITIZE MONOLITHIC CURVE-ONLY FIRST<\\/span>/,
+);
+assert.match(
+  gates,
+  /<span class="badge[^"]*">SPAN 26,762,000\\.\\.26,762,020 \\(3\\/3 SAME-BLOCK\\)<\\/span>/,
+);
+assert.match(gates, /<span class="badge[^"]*">MONO 100\\.00% \\/ COMP 0\\.00%<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">ALL SAME-BLOCK 4\\/4 \\(DRIFT 0\\)<\\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 2. Mixed 4-block companion-tx3 bundle renders companion badge + cross-block drift badge.
+bundle = w66Mixed;
+await loadRadar();
+assert.match(
+  text('reth-gates'),
+  /<span class="badge[^"]*">PRIORITIZE COMPANION-TX3 FLUID\\+CURVE<\\/span>/,
+);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">CROSS-BLOCK 1 \\(DRIFT \\+/);
+assert.match(text('reth-stats'), /same_block=3\\/4 \\(cross_block=1/);
+assert.match(text('reth-stats'), /mixed_offline_and_live/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 3. Offline 3-block hold-incumbent bundle renders hold badge with 0 RPCs.
+bundle = w66Hold;
+await loadRadar();
+assert.match(text('reth-gates'), /<span class="badge[^"]*">HOLD DUAL-DEEP 2-TX INCUMBENT<\\/span>/);
+assert.match(text('reth-stats'), /reqs=0 \\(offline_eval_reports\\)/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 4. Offline insufficient-samples bundle renders insufficient badge cleanly.
+bundle = w66Insuff;
+await loadRadar();
+assert.match(
+  text('reth-gates'),
+  /<span class="badge[^"]*">INSUFFICIENT SAMPLES \\(CONTINUE SHADOW\\)<\\/span>/,
+);
+assert.doesNotMatch(details(), /undefined/);
+
+// 5. Legacy 47-key bundle omitting 39th renders 37th & 38th cleanly without 39th panel.
+bundle = w66Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval/);
+assert.match(text('reth-stats'), /3-Tx Non-Splitting PBS Shadow Bundle Spec/);
+assert.doesNotMatch(details(), /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 6. Explicit unavailable sentinel renders clean Not loaded empty state.
+bundle = w66Unavail;
+await loadRadar();
+assert.match(
+  text('reth-detail'),
+  /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor: Not loaded/,
+);
+assert.match(
+  text('reth-gates'),
+  new RegExp(
+    'Multi-Block Rolling 4-Protocol Fluid\\\\+Curve Monitor\\n' +
+      '<span class="badge[^"]*">Not loaded<\\/span>',
+  ),
+);
+assert.doesNotMatch(details(), /undefined/);
+
+// 7. Fail-closed JS tamper & HTTP 503 matrix wipes ALL stale DOM!
+const mKey = 'reth_tri_deep_fluid_monitor';
+const badBundles = [
+  mutateAllThree(w66Live, mKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w66Live, mKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w66Live, mKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w66Live, mKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w66Live, mKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w66Live, mKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w66Live, mKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w66Live, mKey, m => { m.observation_only = false; }),
+  mutateAllThree(w66Live, mKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w66Live, mKey, m => { m.block_span = 20.5; }),
+  mutateAllThree(w66Live, mKey, m => { m.total_monitor_rpc_requests_used = 0; }),
+  mutateAllThree(w66Live, mKey, m => { m.same_block_sample_count = 2; }),
+  mutateAllThree(w66Live, mKey, m => { m.block_span = 19; }),
+  mutateAllThree(w66Live, mKey, m => { m.all_same_block_all_four = false; }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.companion_tx3_same_block_count = 1;
+    m.companion_tx3_same_block_rate_bps = 3333;
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.monolithic_curve_only_same_block_rate_bps = 9999;
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.rolling_architecture_recommendation = 'hold_dual_deep_2tx_incumbent';
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.rolling_architecture_recommendation = 'prioritize_companion_tx3_fluid_curve_executor';
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.rolling_architecture_recommendation = 'deploy_now';
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.ekubo_capacity_median_wsteth_wei = '-1';
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.ekubo_capacity_median_wsteth_wei = (1n << 256n).toString();
+  }),
+  mutateAllThree(w66Live, mKey, m => {
+    m.samples_candidate_d_beats_c_count = 0;
+    m.samples_candidate_d_beats_c_rate_bps = 0;
+    m.candidate_d_vs_c_gain_median_wei = '1';
+  }),
+  mutateAllThree(w66Live, mKey, m => { m.extra_field = 1; }),
+  mutateOne(w66Live, 'summary', mKey, m => { m.total_monitor_rpc_requests_used = 44; }),
+  mutateAllThree(w66Unavail, mKey, m => { m.sample_count = 3; }),
+  {...w66Live, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w66Live;
+  await loadRadar();
+  assert.match(text('reth-gates'), /PRIORITIZE MONOLITHIC CURVE-ONLY FIRST/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor/);
+  assert.doesNotMatch(details(), /PRIORITIZE MONOLITHIC CURVE-ONLY FIRST/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w66Live": w66_live_bundle,
+                "w66Mixed": w66_mixed_bundle,
+                "w66Hold": w66_hold_bundle,
+                "w66Insuff": w66_insuff_bundle,
+                "w66Legacy": w66_legacy_bundle,
+                "w66Unavail": w66_unavail_bundle,
             }
         ),
         capture_output=True,

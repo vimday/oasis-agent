@@ -439,6 +439,42 @@ from ..fastpath.reth_tri_deep_fluid_disjoint import (
 from ..fastpath.reth_tri_deep_fluid_disjoint import (
     VALID_ARCHITECTURE_VERDICTS as _TRI_DEEP_DISJOINT_VERDICTS,
 )
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    MAX_SAMPLES as _TRI_DEEP_MONITOR_MAX_SAMPLES,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    MIN_SAMPLES as _TRI_DEEP_MONITOR_MIN_SAMPLES,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    MONITOR_CAPTURE_MODE_LIVE as _TRI_DEEP_MONITOR_CAPTURE_LIVE,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    MONITOR_CAPTURE_MODE_MIXED as _TRI_DEEP_MONITOR_CAPTURE_MIXED,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    MONITOR_CAPTURE_MODE_OFFLINE as _TRI_DEEP_MONITOR_CAPTURE_OFFLINE,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    REC_HOLD_DUAL_DEEP_2TX_INCUMBENT as _TRI_DEEP_MONITOR_REC_HOLD,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    REC_INSUFFICIENT_SAMPLES_CONTINUE_SHADOW as _TRI_DEEP_MONITOR_REC_INSUFFICIENT,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    REC_PRIORITIZE_COMPANION_TX3_FLUID_CURVE_EXECUTOR as _TRI_DEEP_MONITOR_REC_COMPANION,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    REC_PRIORITIZE_MONOLITHIC_CURVE_ONLY_FIRST as _TRI_DEEP_MONITOR_REC_MONOLITHIC,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    TRI_DEEP_FLUID_MONITOR_SCHEMA as _TRI_DEEP_FLUID_MONITOR_SCHEMA,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    VALID_MONITOR_CAPTURE_MODES as _TRI_DEEP_MONITOR_CAPTURE_MODES,
+)
+from ..fastpath.reth_tri_deep_fluid_monitor import (
+    VALID_ROLLING_RECOMMENDATIONS as _TRI_DEEP_MONITOR_RECOMMENDATIONS,
+)
 from ..models.common import canonical_json, sha256_hex
 from .console_contract import validate_projection
 from .deps import AppState, State
@@ -2802,6 +2838,51 @@ _TRI_DEEP_3TX_SHADOW_BUNDLE_SECTION_KEYS = frozenset(
         "counts_toward_direct_5bps_gate",
     }
 )
+_TRI_DEEP_FLUID_MONITOR_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "monitor_binding_sha256",
+    "source_file_sha256",
+    "monitor_capture_mode",
+    "total_monitor_rpc_requests_used",
+    "sample_count",
+    "same_block_sample_count",
+    "cross_block_sample_count",
+    "first_block_number",
+    "last_block_number",
+    "block_span",
+    "max_observed_block_drift",
+    "rolling_architecture_recommendation",
+    "monolithic_curve_only_same_block_count",
+    "monolithic_curve_only_same_block_rate_bps",
+    "companion_tx3_same_block_count",
+    "companion_tx3_same_block_rate_bps",
+    "ekubo_hit_tick_cap_same_block_count",
+    "ekubo_hit_tick_cap_same_block_rate_bps",
+    "samples_candidate_d_beats_c_count",
+    "samples_candidate_d_beats_c_rate_bps",
+    "ekubo_capacity_median_wsteth_wei",
+    "fluid_available_median_wsteth_wei",
+    "curve_reth_reserve_median_wei",
+    "candidate_c_gain_median_wei",
+    "candidate_d_gain_median_wei",
+    "candidate_d_vs_c_gain_median_wei",
+    "all_same_block_all_four",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "observation_only",
+)
+_TRI_DEEP_FLUID_MONITOR_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_TRI_DEEP_FLUID_MONITOR_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
 _NULLABLE_WAVE_MANIFEST_KEYS = frozenset(
     {
         "reth_curve_venues_probe_sha256",
@@ -2810,6 +2891,7 @@ _NULLABLE_WAVE_MANIFEST_KEYS = frozenset(
         "reth_fluid_wsteth_probe_sha256",
         "reth_tri_deep_fluid_disjoint_sha256",
         "reth_tri_deep_3tx_shadow_bundle_sha256",
+        "reth_tri_deep_fluid_monitor_sha256",
     }
 )
 _BPS_DENOM = 10_000
@@ -2852,6 +2934,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_fluid_wsteth_probe",
     "reth_tri_deep_fluid_disjoint",
     "reth_tri_deep_3tx_shadow_bundle",
+    "reth_tri_deep_fluid_monitor",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -3050,6 +3133,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_tri_deep_3tx_shadow_bundle" in engines:
         engines["reth_tri_deep_3tx_shadow_bundle"] = _build_reth_tri_deep_3tx_shadow_bundle(
             engines["reth_tri_deep_3tx_shadow_bundle"]
+        )
+    if "reth_tri_deep_fluid_monitor" in engines:
+        engines["reth_tri_deep_fluid_monitor"] = _build_reth_tri_deep_fluid_monitor(
+            engines["reth_tri_deep_fluid_monitor"]
         )
     return engines
 
@@ -4132,6 +4219,17 @@ def _empty_reth_tri_deep_3tx_shadow_bundle() -> dict[str, Any]:
     return {
         "available": False,
         **dict.fromkeys(_TRI_DEEP_3TX_SHADOW_BUNDLE_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_tri_deep_fluid_monitor() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_TRI_DEEP_FLUID_MONITOR_EMPTY_NON_AUTH_FIELDS, None),
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -15622,6 +15720,217 @@ def _build_reth_tri_deep_3tx_shadow_bundle(raw: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _build_reth_tri_deep_fluid_monitor(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_tri_deep_fluid_monitor`` fail-closed."""
+    label = "reth_tri_deep_fluid_monitor"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_TRI_DEEP_FLUID_MONITOR_SECTION_KEYS) or any(
+            raw.get(field) is not None for field in _TRI_DEEP_FLUID_MONITOR_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_tri_deep_fluid_monitor availability")
+        return _empty_reth_tri_deep_fluid_monitor()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _TRI_DEEP_FLUID_MONITOR_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _TRI_DEEP_FLUID_MONITOR_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_TRI_DEEP_FLUID_MONITOR_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    monitor_binding_sha256 = _req_sha256(raw, "monitor_binding_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    capture_mode = raw.get("monitor_capture_mode")
+    if type(capture_mode) is not str or capture_mode not in _TRI_DEEP_MONITOR_CAPTURE_MODES:
+        raise ValueError(f"{label}.monitor_capture_mode invalid")
+    total_rpc_reqs = _req_nonneg_int(raw, "total_monitor_rpc_requests_used", label)
+    if total_rpc_reqs > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.total_monitor_rpc_requests_used out of uint64 range")
+
+    sample_count = _req_nonneg_int(raw, "sample_count", label)
+    if not (_TRI_DEEP_MONITOR_MIN_SAMPLES <= sample_count <= _TRI_DEEP_MONITOR_MAX_SAMPLES):
+        raise ValueError(f"{label}.sample_count out of bounds")
+    same_block_count = _req_nonneg_int(raw, "same_block_sample_count", label)
+    cross_block_count = _req_nonneg_int(raw, "cross_block_sample_count", label)
+    if same_block_count + cross_block_count != sample_count:
+        raise ValueError(
+            f"{label} same_block_sample_count + cross_block_sample_count != sample_count"
+        )
+
+    first_blk = _req_nonneg_int(raw, "first_block_number", label)
+    last_blk = _req_nonneg_int(raw, "last_block_number", label)
+    block_span = _req_nonneg_int(raw, "block_span", label)
+    if (
+        first_blk < 1
+        or first_blk > _SATURN_EXIT_FORECAST_UINT64_MAX
+        or last_blk < first_blk
+        or last_blk > _SATURN_EXIT_FORECAST_UINT64_MAX
+        or last_blk - first_blk != block_span
+    ):
+        raise ValueError(f"{label} block range/span inconsistent")
+
+    max_drift = _req_nonneg_int(raw, "max_observed_block_drift", label)
+    if max_drift > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.max_observed_block_drift out of uint64 range")
+    all_same_block = _req_bool(raw, "all_same_block_all_four", label)
+    if cross_block_count == 0 and max_drift != 0:
+        raise ValueError(f"{label} zero cross-block samples requires max_observed_block_drift == 0")
+    if all_same_block is not (cross_block_count == 0 and max_drift == 0):
+        raise ValueError(
+            f"{label}.all_same_block_all_four disagrees with cross-block count and drift"
+        )
+
+    if capture_mode == _TRI_DEEP_MONITOR_CAPTURE_OFFLINE:
+        if total_rpc_reqs != 0:
+            raise ValueError(f"{label} offline mode requires total_monitor_rpc_requests_used == 0")
+    elif capture_mode == _TRI_DEEP_MONITOR_CAPTURE_LIVE:
+        if (
+            total_rpc_reqs < 1
+            or cross_block_count != 0
+            or max_drift != 0
+            or all_same_block is not True
+            or block_span < sample_count - 1
+        ):
+            raise ValueError(
+                f"{label} live_multi_block mode requires >=1 RPC, zero drift, strictly increasing"
+            )
+    elif capture_mode == _TRI_DEEP_MONITOR_CAPTURE_MIXED and (
+        total_rpc_reqs < 1 or sample_count < 2 or same_block_count < 1
+    ):
+        raise ValueError(
+            f"{label} mixed_offline_and_live mode requires >=1 RPC, >=2 samples, >=1 same-block"
+        )
+
+    mono_count = _req_nonneg_int(raw, "monolithic_curve_only_same_block_count", label)
+    mono_bps = _req_bps_int(raw, "monolithic_curve_only_same_block_rate_bps", label)
+    comp_count = _req_nonneg_int(raw, "companion_tx3_same_block_count", label)
+    comp_bps = _req_bps_int(raw, "companion_tx3_same_block_rate_bps", label)
+    tick_cap_count = _req_nonneg_int(raw, "ekubo_hit_tick_cap_same_block_count", label)
+    tick_cap_bps = _req_bps_int(raw, "ekubo_hit_tick_cap_same_block_rate_bps", label)
+    d_beats_c_count = _req_nonneg_int(raw, "samples_candidate_d_beats_c_count", label)
+    d_beats_c_bps = _req_bps_int(raw, "samples_candidate_d_beats_c_rate_bps", label)
+
+    if mono_count + comp_count > same_block_count:
+        raise ValueError(
+            f"{label} monolithic + companion same-block counts exceed same_block_sample_count"
+        )
+    if tick_cap_count > same_block_count:
+        raise ValueError(
+            f"{label}.ekubo_hit_tick_cap_same_block_count exceeds same_block_sample_count"
+        )
+    if d_beats_c_count > sample_count:
+        raise ValueError(f"{label}.samples_candidate_d_beats_c_count exceeds sample_count")
+
+    exp_mono_bps = 0 if same_block_count == 0 else (mono_count * _BPS_DENOM) // same_block_count
+    exp_comp_bps = 0 if same_block_count == 0 else (comp_count * _BPS_DENOM) // same_block_count
+    exp_tick_cap_bps = (
+        0 if same_block_count == 0 else (tick_cap_count * _BPS_DENOM) // same_block_count
+    )
+    exp_d_beats_c_bps = (d_beats_c_count * _BPS_DENOM) // sample_count
+    if (
+        mono_bps != exp_mono_bps
+        or comp_bps != exp_comp_bps
+        or tick_cap_bps != exp_tick_cap_bps
+        or d_beats_c_bps != exp_d_beats_c_bps
+    ):
+        raise ValueError(f"{label} rate bps mismatch against exact floor integer formula")
+
+    rec = raw.get("rolling_architecture_recommendation")
+    if type(rec) is not str or rec not in _TRI_DEEP_MONITOR_RECOMMENDATIONS:
+        raise ValueError(f"{label}.rolling_architecture_recommendation invalid")
+    if same_block_count == 0 and rec != _TRI_DEEP_MONITOR_REC_INSUFFICIENT:
+        raise ValueError(
+            f"{label} zero same-block samples requires {_TRI_DEEP_MONITOR_REC_INSUFFICIENT!r}"
+        )
+    if rec == _TRI_DEEP_MONITOR_REC_COMPANION and comp_count == 0 and tick_cap_count == 0:
+        raise ValueError(f"{label} companion recommendation requires companion or tick-cap trigger")
+    if rec == _TRI_DEEP_MONITOR_REC_MONOLITHIC and mono_count + comp_count == 0:
+        raise ValueError(f"{label} monolithic recommendation requires mono+companion count > 0")
+    if (comp_bps == _BPS_DENOM or tick_cap_bps == _BPS_DENOM) and rec not in (
+        _TRI_DEEP_MONITOR_REC_INSUFFICIENT,
+        _TRI_DEEP_MONITOR_REC_COMPANION,
+    ):
+        raise ValueError(f"{label} 100% companion or tick-cap rate conflicts with recommendation")
+    if mono_bps + comp_bps >= _BPS_DENOM and rec == _TRI_DEEP_MONITOR_REC_HOLD:
+        raise ValueError(f"{label} 100% curve+companion rate conflicts with hold recommendation")
+
+    ekubo_med_s = _req_uint_str(raw, "ekubo_capacity_median_wsteth_wei", label)
+    fluid_med_s = _req_uint_str(raw, "fluid_available_median_wsteth_wei", label)
+    curve_med_s = _req_uint_str(raw, "curve_reth_reserve_median_wei", label)
+    cand_c_med_s = _req_signed_int_str(raw, "candidate_c_gain_median_wei", label)
+    cand_d_med_s = _req_signed_int_str(raw, "candidate_d_gain_median_wei", label)
+    d_vs_c_med_s = _req_signed_int_str(raw, "candidate_d_vs_c_gain_median_wei", label)
+
+    if (
+        int(ekubo_med_s, 10) > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or int(fluid_med_s, 10) > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or int(curve_med_s, 10) > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or abs(int(cand_c_med_s, 10)) > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or abs(int(cand_d_med_s, 10)) > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or abs(int(d_vs_c_med_s, 10)) > _SATURN_EXIT_FORECAST_UINT256_MAX
+    ):
+        raise ValueError(f"{label} median wei fields exceed uint256 range")
+
+    if (int(d_vs_c_med_s, 10) > 0) is not (d_beats_c_count >= (sample_count // 2) + 1):
+        raise ValueError(
+            f"{label}.candidate_d_vs_c_gain_median_wei sign conflicts with "
+            "samples_candidate_d_beats_c_count"
+        )
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _TRI_DEEP_FLUID_MONITOR_SCHEMA,
+        "report_sha256": report_sha256,
+        "monitor_binding_sha256": monitor_binding_sha256,
+        "source_file_sha256": source_file_sha256,
+        "monitor_capture_mode": capture_mode,
+        "total_monitor_rpc_requests_used": total_rpc_reqs,
+        "sample_count": sample_count,
+        "same_block_sample_count": same_block_count,
+        "cross_block_sample_count": cross_block_count,
+        "first_block_number": first_blk,
+        "last_block_number": last_blk,
+        "block_span": block_span,
+        "max_observed_block_drift": max_drift,
+        "rolling_architecture_recommendation": rec,
+        "monolithic_curve_only_same_block_count": mono_count,
+        "monolithic_curve_only_same_block_rate_bps": mono_bps,
+        "companion_tx3_same_block_count": comp_count,
+        "companion_tx3_same_block_rate_bps": comp_bps,
+        "ekubo_hit_tick_cap_same_block_count": tick_cap_count,
+        "ekubo_hit_tick_cap_same_block_rate_bps": tick_cap_bps,
+        "samples_candidate_d_beats_c_count": d_beats_c_count,
+        "samples_candidate_d_beats_c_rate_bps": d_beats_c_bps,
+        "ekubo_capacity_median_wsteth_wei": ekubo_med_s,
+        "fluid_available_median_wsteth_wei": fluid_med_s,
+        "curve_reth_reserve_median_wei": curve_med_s,
+        "candidate_c_gain_median_wei": cand_c_med_s,
+        "candidate_d_gain_median_wei": cand_d_med_s,
+        "candidate_d_vs_c_gain_median_wei": d_vs_c_med_s,
+        "all_same_block_all_four": all_same_block,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -15686,6 +15995,7 @@ def _validate_manifest_reth_digests(
         ("reth_fluid_wsteth_probe_sha256", "reth_fluid_wsteth_probe"),
         ("reth_tri_deep_fluid_disjoint_sha256", "reth_tri_deep_fluid_disjoint"),
         ("reth_tri_deep_3tx_shadow_bundle_sha256", "reth_tri_deep_3tx_shadow_bundle"),
+        ("reth_tri_deep_fluid_monitor_sha256", "reth_tri_deep_fluid_monitor"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
