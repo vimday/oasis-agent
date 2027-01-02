@@ -39,6 +39,12 @@ interface IWETH9 is IERC20 {
     function deposit() external payable;
 }
 
+/// @notice Minimal Curve CryptoSwap pool interface (coin identity + exchange).
+interface ICurveCryptoSwap {
+    function coins(uint256 i) external view returns (address);
+    function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy) external returns (uint256);
+}
+
 /// @notice Zero-inventory, zero-flash-loan-fee pure-atomic rETH burn executor with Two-Zone
 ///         custody supporting both Ekubo Core and Uniswap v4 PoolManager flash accounting.
 /// @dev Custody invariant: operator-triggered profit sweeps route exclusively to immutable
@@ -164,7 +170,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     // Canonical Ekubo `SwapParameters` packs `isToken1` in bit 31 and `skipAhead` in bits [30..0].
     uint32 private constant _EKUBO_MAX_SKIP_AHEAD = 0x7fffffff;
     uint256 private constant _EKUBO_IS_TOKEN1_BIT = uint256(1) << 31;
+    uint96 private constant _EKUBO_MIN_SQRT_RATIO = 0x400065a8177fae27;
     uint128 private constant _MAX_INT128_U128 = (uint128(1) << 127) - 1;
+    // Fixed-width 146B raw-packed `ekubo_wsteth_curve_2hop` selector & wire length.
+    bytes4 private constant _SEL_EKUBO_WSTETH_CURVE_PACKED = 0xbb890557;
+    uint256 private constant _CURVE_PACKED_CALLDATA_LEN = 146;
 
     /// @notice Canonical Ethereum Mainnet Rocket Pool v3 minipool proxy runtime bytecode hash.
     bytes32 public constant ROCKET_MINIPOOL_V3_CODEHASH =
@@ -246,6 +256,18 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     uint256 private constant _SEL_DISTRIBUTE = 0xe4fc6b6d;
     // bytes4(keccak256("BribeTransferFailed()")) == BribeTransferFailed.selector
     uint256 private constant _SEL_BRIBE_TRANSFER_FAILED = 0x35001860;
+    // bytes4(keccak256("approve(address,uint256)")) == IERC20.approve.selector
+    uint256 private constant _SEL_APPROVE = 0x095ea7b3;
+    // bytes4(keccak256("balanceOf(address)")) == IERC20.balanceOf.selector
+    uint256 private constant _SEL_BALANCE_OF = 0x70a08231;
+    // bytes4(keccak256("exchange(uint256,uint256,uint256,uint256)")) == ICurveCryptoSwap.exchange
+    uint256 private constant _SEL_CURVE_EXCHANGE = 0x5b41b908;
+    // bytes4(keccak256("coins(uint256)")) == ICurveCryptoSwap.coins.selector
+    uint256 private constant _SEL_CURVE_COINS = 0xc6610657;
+    // bytes4(keccak256("token0()")) == IUniswapV3Pool.token0.selector
+    uint256 private constant _SEL_TOKEN0 = 0x0dfe1681;
+    // bytes4(keccak256("token1()")) == IUniswapV3Pool.token1.selector
+    uint256 private constant _SEL_TOKEN1 = 0xd21220a7;
 
     uint256 private constant _UNLOCKED = 0;
     uint256 private constant _LOCKED = 1;
@@ -264,47 +286,34 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     uint256 private constant _CB_V4V3_UNIV3 = 9;
     uint256 private constant _CB_TWOHOP_EKUBO = 10;
     uint256 private constant _CB_TWOHOP_UNIV4 = 11;
+    uint256 private constant _CB_CURVE_EKUBO = 12;
 
-    // EIP-1153 transient storage slots: uint256(keccak256(label)) - 1.
+    // EIP-1153 transient storage slots: lock and Curve base use `keccak256(...) - 1`;
+    // internal single-tx callback gate and scratch parameter/result slots use compact indices
+    // `1..15` (isolated EIP-1153 address space; non-upgradeable contract with zero inherited
+    // transient storage).
     uint256 private constant _TSLOT_LOCK =
         0xcd941cab26353ad5b9f6396e85aec143484a52b2c937c6087f30c41370744635;
-    uint256 private constant _TSLOT_CALLBACK =
-        0x67bdf3ac75df00e712b202291d85588887b0e5951afcc06fb907ee6e7b6507c5;
-    uint256 private constant _TSLOT_EKUBO_CONFIG =
-        0x8c4eb7572cc9bfdd33fc3c598615bee55634bf9f8d3665d5d503c856dacfe72f;
-    uint256 private constant _TSLOT_EKUBO_SWAP =
-        0x790ff38b5245c4d4ec1fce0aeb7e331541d87597253556de3f056ce42239f0a2;
-    uint256 private constant _TSLOT_UNIV4_KEY =
-        0xb2555ab4e96ca585e4a8815eb4aa4c0979e72d597eb8028896fdcc37c10bec19;
-    uint256 private constant _TSLOT_UNIV4_AMOUNT =
-        0x3365eb401a3e1cea22abbd5e66ab381abdea02dc5c0ed1c3cc3a67ffcb584d3c;
-    uint256 private constant _TSLOT_SPLIT_EKUBO_LEG =
-        0x443e59d01bcb3742ed0076a881c2bd5e16ebdf7b5ac36535a673f9767d74b08d;
-    uint256 private constant _TSLOT_RES_PACKED =
-        0x778346b692666293d973117b8c796998429786da69174f830146090ec923abd9;
-    uint256 private constant _TSLOT_RES_REDEEMED =
-        0x11d32e57a75778dc3a3e28a50faec92c82167825278b562a30e0e27c5624f25a;
-    // keccak256("oasis.atomic-reth-burn.tri.univ4-leg") - 1
-    uint256 private constant _TSLOT_TRI_UNIV4_LEG =
-        0x22c468b9cb023ca890d76bd9721a26a93a017388961b86ecc2f1adf7d9e896c0;
-    // keccak256("oasis.atomic-reth-burn.univ3.pool") - 1
-    uint256 private constant _TSLOT_UNIV3_POOL =
-        0x12ebed59c0a5aff8c48ae6ab5f95737858fa54aca71359b71ea590376b952fbe;
-    // keccak256("oasis.atomic-reth-burn.univ3.limit") - 1
-    uint256 private constant _TSLOT_UNIV3_LIMIT =
-        0xc98217d50429a6a69a5319449e367edc83dd6818da7e7e6d0581683c8f0c98a5;
-    // keccak256("oasis.atomic-reth-burn.univ3.amounts") - 1
-    uint256 private constant _TSLOT_UNIV3_AMOUNTS =
-        0xccc6cb37bbb14773245955f1bf2ba53d7ea2a778d6ed9efa0af2525a882c3dec;
-    // keccak256("oasis.atomic-reth-burn.twohop.token") - 1
-    uint256 private constant _TSLOT_TWOHOP_TOKEN =
-        0xc4a42abdc6a92602aa5c507cddb2dcdb3702ca7e6a37b335d48abe1484e633fc;
-    // keccak256("oasis.atomic-reth-burn.twohop.max-eth") - 1
-    uint256 private constant _TSLOT_TWOHOP_MAX_ETH =
-        0x02c4d97e66b188bcfe4029ce17fc8c9f28140d6b93fd9fa3cbf68fb8dab20ac8;
-    // keccak256("oasis.atomic-reth-burn.twohop.wsteth") - 1
-    uint256 private constant _TSLOT_TWOHOP_WSTETH =
-        0x970789057938d6399e0f4ef7eb25994085eba530b2b15f3230af3c9fc482b464;
+    uint256 private constant _TSLOT_EKUBO_CONFIG = 1;
+    uint256 private constant _TSLOT_EKUBO_SWAP = 2;
+    uint256 private constant _TSLOT_UNIV4_KEY = 3;
+    uint256 private constant _TSLOT_UNIV4_AMOUNT = 4;
+    uint256 private constant _TSLOT_SPLIT_EKUBO_LEG = 5;
+    uint256 private constant _TSLOT_RES_PACKED = 6;
+    uint256 private constant _TSLOT_RES_REDEEMED = 7;
+    uint256 private constant _TSLOT_TRI_UNIV4_LEG = 8;
+    uint256 private constant _TSLOT_UNIV3_POOL = 9;
+    uint256 private constant _TSLOT_UNIV3_LIMIT = 10;
+    uint256 private constant _TSLOT_UNIV3_AMOUNTS = 11;
+    uint256 private constant _TSLOT_TWOHOP_TOKEN = 12;
+    uint256 private constant _TSLOT_TWOHOP_MAX_ETH = 13;
+    uint256 private constant _TSLOT_TWOHOP_WSTETH = 14;
+    uint256 private constant _TSLOT_CALLBACK = 15;
+    // keccak256("oasis.atomic-reth-burn.curve.base") - 1; 6 contiguous slots:
+    //   +0 ekuboPoolConfig, +1 swapPacked, +2 intermediateToken, +3 curvePool,
+    //   +4 (minWstethOutWei | minRethOutWei << 128), +5 rethBurnWei.
+    uint256 private constant _TSLOT_CURVE_BASE =
+        0xc484aadbe883df70935b8ad480f684983601db20803281793136c0688eaef1b3;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -354,6 +363,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     error InvalidEkuboSkipAhead(uint32 skipAhead);
     error IntermediateTokenAmountMismatch(uint256 ekuboOut, uint256 uniV4Required);
     error TwoHopEthOwedExceedsMax(uint256 ethOwed, uint256 maxEthOwed);
+    error InvalidCurvePoolTokens(address curvePool);
+    error UnapprovedCurvePool(address curvePool);
+    error InsufficientIntermediateOut(uint256 intermediateOut, uint256 minIntermediateOut);
 
     event ProfitSwept(
         address indexed token, address indexed revenueSink, uint256 amount, address indexed actor
@@ -385,6 +397,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         int24 tickSpacing,
         bool allowed,
         address indexed actor
+    );
+    event ApprovedCurvePoolSet(
+        address indexed curvePool, address indexed intermediateToken, address indexed actor
     );
     event WstethTwoHopBurnExecuted(
         address indexed intermediateToken,
@@ -427,6 +442,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     // where `currency0 == intermediateToken` (< `RETH_TOKEN`), `currency1 == RETH_TOKEN`, and
     // `hooks == address(0)`.
     mapping(bytes32 poolId => bool allowed) public approvedUniV4Pools;
+    // Owner-only explicit Curve CryptoSwap `(intermediateToken, RETH_TOKEN)` pool allowlist
+    // (`coins(0) == intermediateToken`, `coins(1) == RETH_TOKEN`); `address(0)` means unapproved.
+    mapping(address curvePool => address intermediateToken) public approvedCurvePools;
 
     modifier onlyOwnerOrOperator() {
         _checkOwnerOrOperator();
@@ -474,6 +492,31 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     /// @notice Accept native ETH returned from `RETH_TOKEN.burn`.
     receive() external payable { }
 
+    /// @notice Non-payable strict fail-closed raw-packed (`146 B`) entrypoint for monolithic
+    ///         `ekubo_wsteth_curve_2hop` (`0xbb890557`) pure-atomic rETH burns.
+    /// @dev Zero silent fallback behavior: any calldata whose selector != `0xbb890557` or length !=
+    ///      `146` reverts immediately with `InvalidPackedParams()`. Returns raw 64-byte ABI-encoded
+    ///      `(uint256 rethBurned, uint256 ethProfit)` from scratch space (`0x00..0x3f`).
+    fallback() external {
+        _enterNonReentrant();
+        if (
+            msg.data.length != _CURVE_PACKED_CALLDATA_LEN
+                || msg.sig != _SEL_EKUBO_WSTETH_CURVE_PACKED
+        ) {
+            revert InvalidPackedParams();
+        }
+        (uint256 rethBurned, uint256 ethProfit) = _executeCurveTwoHopPacked();
+        _exitNonReentrant();
+        // Write ABI-encoded `(uint256 rethBurned, uint256 ethProfit)` to scratch space
+        // (`0x00..0x3f`) and return 64 bytes with zero memory expansion.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            mstore(0x00, rethBurned)
+            mstore(0x20, ethProfit)
+            return(0x00, 0x40)
+        }
+    }
+
     /// @notice Whether execution and profit sweeps are currently paused.
     function paused() external view returns (bool) {
         return (_hotConfig & _PAUSED_BIT) != 0;
@@ -509,10 +552,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         if (!callerIsOwner && !(msg.sender == guardian && paused_)) {
             revert UnauthorizedPauseCaller(msg.sender);
         }
-        uint256 cfg = _hotConfig;
-        bool currentlyPaused = (cfg & _PAUSED_BIT) != 0;
-        if (currentlyPaused == paused_) revert NoStateChange();
-        _hotConfig = paused_ ? (cfg | _PAUSED_BIT) : (cfg & ~_PAUSED_BIT);
+        _setHotConfigBit(_PAUSED_BIT, paused_);
         emit PausedSet(paused_, msg.sender);
     }
 
@@ -551,10 +591,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             delete approvedUniV3Pools[pool];
         } else {
             if (current == wethToken) revert NoStateChange();
-            if (
-                IUniswapV3Pool(pool).token0() != address(RETH_TOKEN)
-                    || IUniswapV3Pool(pool).token1() != wethToken
-            ) revert InvalidUniV3PoolTokens(pool);
+            if (!_verifyPoolTokens(
+                    pool, _SEL_TOKEN0, _SEL_TOKEN1, address(RETH_TOKEN), wethToken, false
+                )) revert InvalidUniV3PoolTokens(pool);
             approvedUniV3Pools[pool] = wethToken;
         }
         emit ApprovedUniV3PoolSet(pool, wethToken, msg.sender);
@@ -572,7 +611,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         }
         _validateEkuboPoolConfig(poolConfig);
 
-        bytes32 poolId = keccak256(abi.encode(address(0), intermediateToken, poolConfig));
+        bytes32 poolId = _ekuboTwoHopPoolId(intermediateToken, poolConfig);
         if (approvedEkuboTwoHopPools[poolId] == allowed) revert NoStateChange();
         approvedEkuboTwoHopPools[poolId] = allowed;
         emit ApprovedEkuboTwoHopPoolSet(poolId, intermediateToken, poolConfig, allowed, msg.sender);
@@ -590,7 +629,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         ) {
             revert InvalidUniV4PoolKey();
         }
-        bytes32 poolId = keccak256(abi.encode(poolKey));
+        bytes32 poolId = _uniV4TwoHopPoolId(intermediateToken, poolKey.fee, poolKey.tickSpacing);
         if (approvedUniV4Pools[poolId] == allowed) revert NoStateChange();
         approvedUniV4Pools[poolId] = allowed;
         emit ApprovedUniV4PoolSet(
@@ -598,21 +637,49 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         );
     }
 
+    /// @notice Allowlist (non-zero `intermediateToken`) or revoke
+    ///         (`intermediateToken == address(0)`) a Curve CryptoSwap `(intermediateToken,
+    ///         RETH_TOKEN)` pool for `ekubo_wsteth_curve_2hop` (`0xbb890557`). Approval verifies
+    ///         on-chain `coins(0) == intermediateToken` and `coins(1) == RETH_TOKEN`.
+    function setApprovedCurvePool(
+        address curvePool,
+        address intermediateToken,
+        uint8 iIndex,
+        uint8 jIndex
+    ) external onlyOwner {
+        if (curvePool == address(0)) revert ZeroAddress();
+        address current = approvedCurvePools[curvePool];
+        if (intermediateToken == address(0)) {
+            if (current == address(0)) revert NoStateChange();
+            delete approvedCurvePools[curvePool];
+        } else {
+            if (intermediateToken == address(RETH_TOKEN)) {
+                revert InvalidTwoHopIntermediateToken(intermediateToken);
+            }
+            if (iIndex != 0 || jIndex != 1) revert InvalidPackedParams();
+            if (current == intermediateToken) revert NoStateChange();
+            if (!_verifyPoolTokens(
+                    curvePool,
+                    _SEL_CURVE_COINS,
+                    _SEL_CURVE_COINS,
+                    intermediateToken,
+                    address(RETH_TOKEN),
+                    true
+                )) revert InvalidCurvePoolTokens(curvePool);
+            approvedCurvePools[curvePool] = intermediateToken;
+        }
+        emit ApprovedCurvePoolSet(curvePool, intermediateToken, msg.sender);
+    }
+
     /// @notice Toggle whether pre-burn minipool distribution requires explicit allowlisting.
     function setEnforceMinipoolAllowlist(bool enforced) external onlyOwner {
-        uint256 cfg = _hotConfig;
-        bool currentlyEnforced = (cfg & _ALLOWLIST_BIT) != 0;
-        if (currentlyEnforced == enforced) revert NoStateChange();
-        _hotConfig = enforced ? (cfg | _ALLOWLIST_BIT) : (cfg & ~_ALLOWLIST_BIT);
+        _setHotConfigBit(_ALLOWLIST_BIT, enforced);
         emit MinipoolAllowlistEnforcedSet(enforced, msg.sender);
     }
 
     /// @notice Toggle whether canonical Rocket Pool codehashes bypass the allowlist SLOAD.
     function setAllowCanonicalMinipoolCodehash(bool allowed) external onlyOwner {
-        uint256 cfg = _hotConfig;
-        bool currentlyAllowed = (cfg & _CANONICAL_CODEHASH_BIT) != 0;
-        if (currentlyAllowed == allowed) revert NoStateChange();
-        _hotConfig = allowed ? (cfg | _CANONICAL_CODEHASH_BIT) : (cfg & ~_CANONICAL_CODEHASH_BIT);
+        _setHotConfigBit(_CANONICAL_CODEHASH_BIT, allowed);
         emit CanonicalMinipoolCodehashAllowedSet(allowed, msg.sender);
     }
 
@@ -755,13 +822,13 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
 
         _validateAndDistributeMinipools(params.minipools, cfg);
 
-        _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.ekuboPoolConfig));
-        _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
-        _tstore(_TSLOT_UNIV4_KEY, keyPacked);
-        // Signed two's complement bit-pattern preserved identically across transient storage.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        _tstore(_TSLOT_UNIV4_AMOUNT, uint256(params.uniV4AmountSpecified));
-        _tstore(_TSLOT_CALLBACK, _CB_SPLIT_EKUBO);
+        _armEkuboUniV4Split(
+            params.ekuboPoolConfig,
+            swapPacked,
+            keyPacked,
+            params.uniV4AmountSpecified,
+            _CB_SPLIT_EKUBO
+        );
 
         return _runEkuboLockAndFinalize(
             params.minTotalRethOut, params.bribeWei, params.minNetEthAfterBribe
@@ -802,17 +869,33 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
 
         _validateAndDistributeMinipools(params.minipools, cfg);
 
-        _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.ekuboPoolConfig));
-        _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
-        _tstore(_TSLOT_UNIV4_KEY, keyPacked);
-        // Signed two's complement bit-pattern preserved identically across transient storage.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        _tstore(_TSLOT_UNIV4_AMOUNT, uint256(params.uniV4AmountSpecified));
-        _tstore(_TSLOT_CALLBACK, _CB_TRI_EKUBO);
+        _armEkuboUniV4Split(
+            params.ekuboPoolConfig,
+            swapPacked,
+            keyPacked,
+            params.uniV4AmountSpecified,
+            _CB_TRI_EKUBO
+        );
 
         return _runEkuboLockAndFinalize(
             params.minTotalRethOut, params.bribeWei, params.minNetEthAfterBribe
         );
+    }
+
+    function _armEkuboUniV4Split(
+        bytes32 ekuboPoolConfig,
+        uint256 swapPacked,
+        uint256 keyPacked,
+        int256 uniV4AmountSpecified,
+        uint256 cb
+    ) private {
+        _tstore(_TSLOT_EKUBO_CONFIG, uint256(ekuboPoolConfig));
+        _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
+        _tstore(_TSLOT_UNIV4_KEY, keyPacked);
+        // Signed two's complement bit-pattern preserved identically across transient storage.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        _tstore(_TSLOT_UNIV4_AMOUNT, uint256(uniV4AmountSpecified));
+        _tstore(_TSLOT_CALLBACK, cb);
     }
 
     /// @notice Execute a zero-inventory, zero-flash-loan-fee pure-atomic 2-venue split rETH burn
@@ -1130,19 +1213,22 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         private
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
-        // `nonReentrant` guards execution; balance delta measures authoritative net ETH gain.
-        // forge-lint: disable-start(reentrancy-balance)
-        // slither-disable-start reentrancy-balance
-        uint256 ethBefore = address(this).balance;
-        IEkuboCore(EKUBO_CORE).lock();
-        uint256 ethAfter = address(this).balance;
-        // slither-disable-end reentrancy-balance
-        // forge-lint: disable-end(reentrancy-balance)
-
-        return _finalizeSettlement(ethBefore, ethAfter, minRethOut, bribeWei, minNetEthAfterBribe);
+        return _runLockAndFinalize(false, minRethOut, bribeWei, minNetEthAfterBribe);
     }
 
     function _runUniV4UnlockAndFinalize(
+        uint256 minRethOut,
+        uint256 bribeWei,
+        uint256 minNetEthAfterBribe
+    )
+        private
+        returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
+    {
+        return _runLockAndFinalize(true, minRethOut, bribeWei, minNetEthAfterBribe);
+    }
+
+    function _runLockAndFinalize(
+        bool useUniV4,
         uint256 minRethOut,
         uint256 bribeWei,
         uint256 minNetEthAfterBribe
@@ -1154,7 +1240,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         // forge-lint: disable-start(reentrancy-balance)
         // slither-disable-start reentrancy-balance
         uint256 ethBefore = address(this).balance;
-        _unlockUniV4();
+        if (useUniV4) {
+            _unlockUniV4();
+        } else {
+            IEkuboCore(EKUBO_CORE).lock();
+        }
         uint256 ethAfter = address(this).balance;
         // slither-disable-end reentrancy-balance
         // forge-lint: disable-end(reentrancy-balance)
@@ -1181,7 +1271,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         uint256 cb = _tload(_TSLOT_CALLBACK);
         if (
             cb != _CB_EKUBO && cb != _CB_SPLIT_EKUBO && cb != _CB_TRI_EKUBO
-                && cb != _CB_TWOHOP_EKUBO
+                && cb != _CB_TWOHOP_EKUBO && cb != _CB_CURVE_EKUBO
         ) {
             revert UnexpectedCallback();
         }
@@ -1189,6 +1279,10 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
 
         if (cb == _CB_TWOHOP_EKUBO) {
             _handleTwoHopEkuboLock();
+            return;
+        }
+        if (cb == _CB_CURVE_EKUBO) {
+            _handleCurveTwoHopEkuboLock();
             return;
         }
 
@@ -1413,6 +1507,315 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         _tstore(_TSLOT_RES_REDEEMED, ethRedeemed);
     }
 
+    function _executeCurveTwoHopPacked() private returns (uint256 rethBurned, uint256 ethProfit) {
+        uint256 coinbaseBribeWei;
+        uint64 deadline;
+        uint64 minProfitWei;
+        // Memory-safe big-endian extraction of `[122..146)` (`coinbaseBribeWei`, `deadline`,
+        // `minProfitWei`); `msg.data.length == 146` was verified by `fallback()`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let w4 := calldataload(122)
+            coinbaseBribeWei := shr(192, w4)
+            deadline := and(shr(128, w4), 0xffffffffffffffff)
+            minProfitWei := and(shr(64, w4), 0xffffffffffffffff)
+        }
+        // Packed Curve two-hop has zero minipools; `_hotConfig` return value is not needed here.
+        // slither-disable-next-line unused-return
+        _validateHotPath(deadline, coinbaseBribeWei);
+
+        uint256 minRethOutWei = _decodeValidateAndArmCurveTwoHop();
+        return _executePackedEkuboLockAndSettle(minRethOutWei, coinbaseBribeWei, minProfitWei);
+    }
+
+    function _decodeValidateAndArmCurveTwoHop() private returns (uint256 minRethOutWei) {
+        bytes32 ekuboPoolConfig;
+        address curvePool;
+        uint256 indices;
+        uint256 ethFlashInWei;
+        uint256 minWstethOutWei;
+        uint256 rethBurnWei;
+        // Memory-safe big-endian extraction of fixed-width 146B wire `[4..122)`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            ekuboPoolConfig := calldataload(4)
+            let w1 := calldataload(36)
+            curvePool := shr(96, w1)
+            indices := and(shr(80, w1), 0xffff)
+            let w2 := calldataload(58)
+            ethFlashInWei := shr(128, w2)
+            minWstethOutWei := and(w2, 0xffffffffffffffffffffffffffffffff)
+            let w3 := calldataload(90)
+            minRethOutWei := shr(128, w3)
+            rethBurnWei := and(w3, 0xffffffffffffffffffffffffffffffff)
+        }
+
+        if (indices != 1 || ethFlashInWei > _MAX_INT128_U128 || rethBurnWei < minRethOutWei) {
+            revert InvalidPackedParams();
+        }
+        if (ethFlashInWei == 0 || minWstethOutWei == 0 || minRethOutWei == 0) {
+            revert ZeroAmount();
+        }
+
+        address intermediateToken = approvedCurvePools[curvePool];
+        if (intermediateToken == address(0)) revert UnapprovedCurvePool(curvePool);
+
+        _validateEkuboPoolConfig(ekuboPoolConfig);
+        bytes32 ekuboPoolId = _ekuboTwoHopPoolId(intermediateToken, ekuboPoolConfig);
+        if (!approvedEkuboTwoHopPools[ekuboPoolId]) revert UnapprovedEkuboTwoHopPool(ekuboPoolId);
+
+        // Pack all 6 Curve transient slots sequentially from `_TSLOT_CURVE_BASE` and arm callback.
+        // Exact-input `ETH (token0) -> intermediateToken (token1)`:
+        // `sqrtRatioLimit = _EKUBO_MIN_SQRT_RATIO`, `swapAmount = +int128(ethFlashInWei)`,
+        // `isToken1 = 0`, `skipAhead = 0`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let b := _TSLOT_CURVE_BASE
+            tstore(b, ekuboPoolConfig)
+            tstore(add(b, 1), or(shl(160, _EKUBO_MIN_SQRT_RATIO), shl(32, ethFlashInWei)))
+            tstore(add(b, 2), and(intermediateToken, 0xffffffffffffffffffffffffffffffffffffffff))
+            tstore(add(b, 3), and(curvePool, 0xffffffffffffffffffffffffffffffffffffffff))
+            tstore(add(b, 4), or(minWstethOutWei, shl(128, minRethOutWei)))
+            tstore(add(b, 5), rethBurnWei)
+            tstore(_TSLOT_CALLBACK, _CB_CURVE_EKUBO)
+        }
+    }
+
+    function _handleCurveTwoHopEkuboLock() private {
+        bytes32 ekuboPoolConfig;
+        uint256 swapPacked;
+        address intermediateToken;
+        address curvePool;
+        uint256 mins;
+        uint256 rethBurnWei;
+        // Read all 6 contiguous Curve transient slots from `_TSLOT_CURVE_BASE`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let b := _TSLOT_CURVE_BASE
+            ekuboPoolConfig := tload(b)
+            swapPacked := tload(add(b, 1))
+            intermediateToken := tload(add(b, 2))
+            curvePool := tload(add(b, 3))
+            mins := tload(add(b, 4))
+            rethBurnWei := tload(add(b, 5))
+        }
+
+        (int128 delta0, int128 delta1) = _ekuboSwap(intermediateToken, ekuboPoolConfig, swapPacked);
+        if (delta0 <= 0 || delta1 >= 0) revert UnexpectedSwapDeltas(delta0, delta1);
+
+        uint128 ethOwed;
+        uint128 wstethOut;
+        unchecked {
+            // `delta0 > 0` in `[1, 2^127-1]`; `delta1 < 0` => `-int256(delta1)` in `[1, 2^127]`.
+            // forge-lint: disable-start(unsafe-typecast)
+            ethOwed = uint128(uint256(int256(delta0)));
+            wstethOut = uint128(uint256(-int256(delta1)));
+            // forge-lint: disable-end(unsafe-typecast)
+        }
+        // Bits `[159..32]` of `swapPacked` hold validated `ethFlashInWei` (`<= _MAX_INT128_U128`).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint128 ethFlashInWei = uint128(swapPacked >> 32);
+        if (ethOwed > ethFlashInWei) revert TwoHopEthOwedExceedsMax(ethOwed, ethFlashInWei);
+
+        // Low 128 bits: `minWstethOutWei`; high 128 bits: `minRethOutWei`.
+        // forge-lint: disable-start(unsafe-typecast)
+        uint128 minWstethOutWei = uint128(mins);
+        uint128 minRethOutWei = uint128(mins >> 128);
+        // forge-lint: disable-end(unsafe-typecast)
+        if (wstethOut < minWstethOutWei) {
+            revert InsufficientIntermediateOut(wstethOut, minWstethOutWei);
+        }
+
+        _ekuboWithdrawTo(intermediateToken, address(this), wstethOut);
+
+        uint256 burnAmount = _curveSwapAndComputeBurnAmount(
+            intermediateToken, curvePool, wstethOut, minRethOutWei, rethBurnWei
+        );
+        uint256 ethRedeemed = _burnRethForEth(burnAmount, ethOwed);
+        _payEkubo(ethOwed);
+
+        _tstore(_TSLOT_RES_PACKED, burnAmount | (uint256(ethOwed) << 128));
+        _tstore(_TSLOT_RES_REDEEMED, ethRedeemed);
+    }
+
+    function _curveSwapAndComputeBurnAmount(
+        address intermediateToken,
+        address curvePool,
+        uint128 wstethOut,
+        uint128 minRethOutWei,
+        uint256 rethBurnWei
+    ) private returns (uint256 burnAmount) {
+        uint256 rethBefore = _rethBalance();
+
+        _forceApprove(intermediateToken, curvePool, wstethOut);
+        _curveExchange(curvePool, wstethOut, minRethOutWei);
+        _forceApprove(intermediateToken, curvePool, 0);
+
+        uint256 rethAfter = _rethBalance();
+        uint256 rethReceived;
+        unchecked {
+            rethReceived = rethAfter > rethBefore ? rethAfter - rethBefore : 0;
+        }
+        if (rethReceived < minRethOutWei) revert InsufficientRethOut(rethReceived, minRethOutWei);
+
+        burnAmount = rethReceived <= rethBurnWei ? rethReceived : rethBurnWei;
+        if (burnAmount < minRethOutWei) revert InsufficientRethOut(burnAmount, minRethOutWei);
+    }
+
+    function _verifyPoolTokens(
+        address target,
+        uint256 sel0,
+        uint256 sel1,
+        address expected0,
+        address expected1,
+        bool passIndex
+    ) private view returns (bool matched) {
+        // Memory-safe scratch-space (`0x00..0x3f`) 2-step staticcall verifying both pool tokens
+        // (`token0()`/`token1()` for UniV3 or `coins(0)`/`coins(1)` for Curve CryptoSwap).
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let len := 0x04
+            if passIndex { len := 0x24 }
+            matched := 1
+            for { let i := 0 } lt(i, 2) { i := add(i, 1) } {
+                let sel := sel0
+                let want := expected0
+                if i {
+                    sel := sel1
+                    want := expected1
+                }
+                mstore(0x00, sel)
+                mstore(0x20, i)
+                let ok := staticcall(gas(), target, 0x1c, len, 0x00, 0x20)
+                let word := mload(0x00)
+                if or(
+                    iszero(ok),
+                    or(
+                        lt(returndatasize(), 0x20),
+                        iszero(eq(word, and(want, 0xffffffffffffffffffffffffffffffffffffffff)))
+                    )
+                ) {
+                    matched := 0
+                    break
+                }
+            }
+        }
+    }
+
+    function _setHotConfigBit(uint256 bit, bool enabled) private {
+        uint256 cfg = _hotConfig;
+        if (((cfg & bit) != 0) == enabled) revert NoStateChange();
+        _hotConfig = enabled ? (cfg | bit) : (cfg & ~bit);
+    }
+
+    function _uniV4TwoHopPoolId(address intermediateToken, uint24 fee, int24 tickSpacing)
+        private
+        view
+        returns (bytes32 poolId)
+    {
+        address rethToken = address(RETH_TOKEN);
+        // Memory-safe `keccak256(abi.encode(intermediateToken, RETH_TOKEN, fee, tickSpacing, 0))`.
+        // `tickSpacing > 0` validated by callers; zero-extension equals sign-extension for int24 > 0.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let fmp := mload(0x40)
+            mstore(fmp, and(intermediateToken, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(fmp, 0x20), and(rethToken, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(fmp, 0x40), and(fee, 0xffffff))
+            mstore(add(fmp, 0x60), signextend(2, tickSpacing))
+            mstore(add(fmp, 0x80), 0)
+            poolId := keccak256(fmp, 0xa0)
+        }
+    }
+
+    function _ekuboTwoHopPoolId(address intermediateToken, bytes32 poolConfig)
+        private
+        pure
+        returns (bytes32 poolId)
+    {
+        // Memory-safe `keccak256(abi.encode(address(0), intermediateToken, poolConfig))`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let fmp := mload(0x40)
+            mstore(fmp, 0)
+            mstore(
+                add(fmp, 0x20),
+                and(intermediateToken, 0xffffffffffffffffffffffffffffffffffffffff)
+            )
+            mstore(add(fmp, 0x40), poolConfig)
+            poolId := keccak256(fmp, 0x60)
+        }
+    }
+
+    function _rethBalance() private view returns (uint256 bal) {
+        address rethToken = address(RETH_TOKEN);
+        // Memory-safe scratch-space (`0x00..0x3f`) `balanceOf(address(this))` on immutable `RETH_TOKEN`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            mstore(0x00, _SEL_BALANCE_OF)
+            mstore(0x20, address())
+            if iszero(staticcall(gas(), rethToken, 0x1c, 0x24, 0x00, 0x20)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+            if lt(returndatasize(), 0x20) { revert(0x00, 0x00) }
+            bal := mload(0x00)
+        }
+    }
+
+    function _tryApprove(address token, address spender, uint256 amount) private returns (bool ok) {
+        // Memory-safe `IERC20.approve(spender, amount)` matching OZ `SafeERC20._callOptionalReturnBool`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let fmp := mload(0x40)
+            mstore(fmp, shl(224, _SEL_APPROVE))
+            mstore(add(fmp, 0x04), and(spender, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(fmp, 0x24), amount)
+            let success := call(gas(), token, 0x00, fmp, 0x44, 0x00, 0x20)
+            let rdsize := returndatasize()
+            ok := and(
+                success,
+                or(
+                    and(iszero(rdsize), gt(extcodesize(token), 0)),
+                    and(iszero(lt(rdsize, 0x20)), eq(mload(0x00), 1))
+                )
+            )
+        }
+    }
+
+    function _forceApprove(address token, address spender, uint256 amount) private {
+        if (!_tryApprove(token, spender, amount)) {
+            if (
+                amount == 0 || !_tryApprove(token, spender, 0)
+                    || !_tryApprove(token, spender, amount)
+            ) {
+                revert SafeERC20.SafeERC20FailedOperation(token);
+            }
+        }
+    }
+
+    function _curveExchange(address curvePool, uint128 wstethOut, uint128 minRethOutWei) private {
+        // Memory-safe `ICurveCryptoSwap.exchange(0, 1, wstethOut, minRethOutWei)` (`0x5b41b908`)
+        // against owner-allowlisted `curvePool`; return value is intentionally ignored in favor of
+        // authoritative `RETH_TOKEN.balanceOf` delta accounting.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            if iszero(extcodesize(curvePool)) { revert(0x00, 0x00) }
+            let fmp := mload(0x40)
+            mstore(fmp, shl(224, _SEL_CURVE_EXCHANGE))
+            mstore(add(fmp, 0x04), 0)
+            mstore(add(fmp, 0x24), 1)
+            mstore(add(fmp, 0x44), wstethOut)
+            mstore(add(fmp, 0x64), minRethOutWei)
+            if iszero(call(gas(), curvePool, 0x00, fmp, 0x84, 0x00, 0x00)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+        }
+    }
+
     function _handleTwoHopUniV4Unlock() private {
         // Transient parameter slots are unconditionally overwritten before `_CB_TWOHOP_EKUBO` is
         // armed and auto-cleared by EIP-1153 at tx end.
@@ -1435,25 +1838,29 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             revert UnexpectedSettlementAmount(settled, wstethRequired);
         }
 
-        UNIV4_POOL_MANAGER.take(Currency.wrap(address(RETH_TOKEN)), address(this), rethOutActual);
+        _takeUniV4Reth(rethOutActual);
 
         _tstore(_TSLOT_RES_PACKED, uint256(rethOutActual) | (uint256(ethOwed) << 128));
         _tstore(_TSLOT_TWOHOP_WSTETH, uint256(wstethRequired));
     }
 
-    function _twoHopUniV4Swap(address intermediateToken)
+    function _takeUniV4Reth(uint128 rethAmount) private {
+        UNIV4_POOL_MANAGER.take(Currency.wrap(address(RETH_TOKEN)), address(this), rethAmount);
+    }
+
+    function _execUniV4Swap(address currency0)
         private
-        returns (uint128 wstethRequired, uint128 rethOutActual)
+        returns (int128 amount0, int128 amount1, int256 amountSpecified)
     {
         uint256 keyPacked = _tload(_TSLOT_UNIV4_KEY);
-        // Validated `1 <= rethOut <= type(int128).max`, so `int256` conversion is exact and > 0.
+        // Restore signed two's complement `int256` from transient storage.
         // forge-lint: disable-next-line(unsafe-typecast)
-        int256 amountSpecified = int256(_tload(_TSLOT_UNIV4_AMOUNT));
+        amountSpecified = int256(_tload(_TSLOT_UNIV4_AMOUNT));
 
         PoolKey memory key = PoolKey({
-            currency0: Currency.wrap(intermediateToken),
+            currency0: Currency.wrap(currency0),
             currency1: Currency.wrap(address(RETH_TOKEN)),
-            // Bounded bit-slices packed in `_validateAndPackTwoHopUniV4Key`.
+            // Bounded bit-slices packed in `_packUniV4KeyParams`.
             // forge-lint: disable-next-line(unsafe-typecast)
             fee: uint24(keyPacked),
             // forge-lint: disable-next-line(unsafe-typecast)
@@ -1466,15 +1873,21 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             SwapParams({
                 zeroForOne: true,
                 amountSpecified: amountSpecified,
-                // Bounded 160-bit slice packed in `_validateAndPackTwoHopUniV4Key`.
+                // Bounded 160-bit slice packed in `_packUniV4KeyParams`.
                 // forge-lint: disable-next-line(unsafe-typecast)
                 sqrtPriceLimitX96: uint160(keyPacked >> 48)
             }),
             ""
         );
+        amount0 = delta.amount0();
+        amount1 = delta.amount1();
+    }
 
-        int128 amount0 = delta.amount0();
-        int128 amount1 = delta.amount1();
+    function _twoHopUniV4Swap(address intermediateToken)
+        private
+        returns (uint128 wstethRequired, uint128 rethOutActual)
+    {
+        (int128 amount0, int128 amount1, int256 amountSpecified) = _execUniV4Swap(intermediateToken);
         if (
             amount0 >= 0 || amount0 == type(int128).min || amount1 <= 0
                 || int256(amount1) > amountSpecified
@@ -1531,39 +1944,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     }
 
     function _uniV4SwapAndTake() private returns (uint128 uniV4EthOwed, uint128 uniV4RethOut) {
-        // Transient parameter slots are unconditionally overwritten before `_CB_UNIV4` /
-        // `_CB_SPLIT_UNIV4` / `_CB_TRI_UNIV4` / `_CB_V4V3_UNIV4` is armed and auto-cleared by
-        // EIP-1153 at tx end.
-        uint256 keyPacked = _tload(_TSLOT_UNIV4_KEY);
-        // Restore signed two's complement `int256` from transient storage.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        int256 amountSpecified = int256(_tload(_TSLOT_UNIV4_AMOUNT));
-
-        PoolKey memory key = PoolKey({
-            currency0: Currency.wrap(address(0)),
-            currency1: Currency.wrap(address(RETH_TOKEN)),
-            // Bounded bit-slices packed in `_validateAndPackUniV4Key`.
-            // forge-lint: disable-next-line(unsafe-typecast)
-            fee: uint24(keyPacked),
-            // forge-lint: disable-next-line(unsafe-typecast)
-            tickSpacing: int24(uint24(keyPacked >> 24)),
-            hooks: IHooks(address(0))
-        });
-
-        BalanceDelta delta = UNIV4_POOL_MANAGER.swap(
-            key,
-            SwapParams({
-                zeroForOne: true,
-                amountSpecified: amountSpecified,
-                // Bounded 160-bit slice packed in `_validateAndPackUniV4Key`.
-                // forge-lint: disable-next-line(unsafe-typecast)
-                sqrtPriceLimitX96: uint160(keyPacked >> 48)
-            }),
-            ""
-        );
-
-        int128 amount0 = delta.amount0();
-        int128 amount1 = delta.amount1();
+        (int128 amount0, int128 amount1,) = _execUniV4Swap(address(0));
         if (amount0 >= 0 || amount1 <= 0) revert UnexpectedSwapDeltas(amount0, amount1);
 
         // `amount0 < 0` gives `-int256(amount0)` in [1, 2^127]; `amount1 > 0` in [1, 2^127-1].
@@ -1574,7 +1955,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             // forge-lint: disable-end(unsafe-typecast)
         }
 
-        UNIV4_POOL_MANAGER.take(Currency.wrap(address(RETH_TOKEN)), address(this), uniV4RethOut);
+        _takeUniV4Reth(uniV4RethOut);
     }
 
     function _executeUniV3Leg(uint256 callbackStage) private {
@@ -1633,7 +2014,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         if (token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         emit ProfitSwept(token, REVENUE_SINK, amount, msg.sender);
-        IERC20(token).safeTransfer(REVENUE_SINK, amount);
+        _safeTransferToken(token, REVENUE_SINK, amount);
     }
 
     /// @notice Sweep ETH profit exclusively to immutable `REVENUE_SINK`.
@@ -1649,7 +2030,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         if (token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         emit EmergencyRescued(token, TREASURY, amount, msg.sender);
-        IERC20(token).safeTransfer(TREASURY, amount);
+        _safeTransferToken(token, TREASURY, amount);
+    }
+
+    function _safeTransferToken(address token, address recipient, uint256 amount) private {
+        IERC20(token).safeTransfer(recipient, amount);
     }
 
     /// @notice Owner-only emergency ETH rescue routing exclusively to immutable `TREASURY`.
@@ -1723,6 +2108,19 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         swapPacked = (uint256(sqrtRatioLimit) << 160) | (swapAmountBits << 32) | uint256(skipAhead);
     }
 
+    function _packUniV4KeyParams(uint24 fee, int24 tickSpacing, uint160 sqrtPriceLimitX96)
+        private
+        pure
+        returns (uint256 keyPacked)
+    {
+        if (tickSpacing <= 0 || fee > _UNIV4_MAX_LP_FEE) revert InvalidUniV4PoolKey();
+        _validateSqrtPriceLimit(sqrtPriceLimitX96);
+        // `tickSpacing > 0` validated above; safe to encode in 24 bits.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        keyPacked = uint256(fee) | (uint256(uint24(tickSpacing)) << 24)
+            | (uint256(sqrtPriceLimitX96) << 48);
+    }
+
     function _validateAndPackUniV4Key(
         PoolKey calldata poolKey,
         int256 amountSpecified,
@@ -1740,13 +2138,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         if (amountSpecified == type(int256).min) {
             revert InvalidUniV4AmountSpecified(amountSpecified);
         }
-        _validateSqrtPriceLimit(sqrtPriceLimitX96);
-
-        // `tickSpacing > 0` validated above; safe to encode in 24 bits.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        uint256 tickSpacingBits = uint256(uint24(poolKey.tickSpacing));
-        keyPacked =
-            uint256(poolKey.fee) | (tickSpacingBits << 24) | (uint256(sqrtPriceLimitX96) << 48);
+        keyPacked = _packUniV4KeyParams(poolKey.fee, poolKey.tickSpacing, sqrtPriceLimitX96);
     }
 
     function _validateAndPackTwoHopUniV4Key(PoolKey calldata poolKey, uint160 sqrtPriceLimitX96)
@@ -1772,22 +2164,12 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         int24 tickSpacing,
         uint160 sqrtPriceLimitX96
     ) private view returns (uint256 keyPacked) {
-        if (
-            intermediateToken == address(0) || intermediateToken >= address(RETH_TOKEN)
-                || tickSpacing <= 0 || fee > _UNIV4_MAX_LP_FEE
-        ) {
+        if (intermediateToken == address(0) || intermediateToken >= address(RETH_TOKEN)) {
             revert InvalidUniV4PoolKey();
         }
-        _validateSqrtPriceLimit(sqrtPriceLimitX96);
-        bytes32 uniV4PoolId = keccak256(
-            abi.encode(intermediateToken, address(RETH_TOKEN), fee, tickSpacing, address(0))
-        );
+        keyPacked = _packUniV4KeyParams(fee, tickSpacing, sqrtPriceLimitX96);
+        bytes32 uniV4PoolId = _uniV4TwoHopPoolId(intermediateToken, fee, tickSpacing);
         if (!approvedUniV4Pools[uniV4PoolId]) revert UnapprovedUniV4Pool(uniV4PoolId);
-
-        // `tickSpacing > 0` validated above; safe to encode in 24 bits.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        uint256 tickSpacingBits = uint256(uint24(tickSpacing));
-        keyPacked = uint256(fee) | (tickSpacingBits << 24) | (uint256(sqrtPriceLimitX96) << 48);
     }
 
     function _validateAndPackTwoHopEkuboMeta(
@@ -1800,7 +2182,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         if (ekuboSqrtRatioLimit == 0) revert ZeroSqrtRatioLimit();
         if (ekuboSkipAhead > _EKUBO_MAX_SKIP_AHEAD) revert InvalidEkuboSkipAhead(ekuboSkipAhead);
 
-        bytes32 ekuboPoolId = keccak256(abi.encode(address(0), intermediateToken, ekuboPoolConfig));
+        bytes32 ekuboPoolId = _ekuboTwoHopPoolId(intermediateToken, ekuboPoolConfig);
         if (!approvedEkuboTwoHopPools[ekuboPoolId]) revert UnapprovedEkuboTwoHopPool(ekuboPoolId);
 
         // Pre-pack `(sqrtRatioLimit << 160) | (isToken1=1 << 31) | skipAhead`; the exact-output

@@ -269,6 +269,7 @@ EXISTING_EXECUTOR_AND_PBS_SIGNATURES: Final[tuple[str, ...]] = (
     "approvedUniV3Pools(address)",
     "approvedEkuboTwoHopPools(bytes32)",
     "approvedUniV4Pools(bytes32)",
+    "approvedCurvePools(address)",
     # External view & admin
     "paused()",
     "enforceMinipoolAllowlist()",
@@ -281,6 +282,7 @@ EXISTING_EXECUTOR_AND_PBS_SIGNATURES: Final[tuple[str, ...]] = (
     "setApprovedUniV3Pool(address,address)",
     "setApprovedEkuboTwoHopPool(address,bytes32,bool)",
     "setApprovedUniV4Pool((address,address,uint24,int24,address),bool)",
+    "setApprovedCurvePool(address,address,uint8,uint8)",
     "setEnforceMinipoolAllowlist(bool)",
     "setAllowCanonicalMinipoolCodehash(bool)",
     "setMaxBribeWei(uint256)",
