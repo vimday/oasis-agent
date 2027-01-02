@@ -152,6 +152,12 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     determine_el_watch_verdict,
     verify_saturn_el_balance_watch_report,
 )
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    EXIT_SETTLEMENT_FORECAST_SCHEMA as _SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    verify_saturn_exit_settlement_forecast_report,
+)
 from oasis_agent.fastpath.reth_saturn_joint_watch import (
     JOINT_WATCH_SCHEMA as _SATURN_JOINT_WATCH_SCHEMA,
 )
@@ -11993,6 +11999,115 @@ def _ingest_reth_burnable_collateral_regime(path: Path) -> dict[str, Any]:
     return section
 
 
+def _ingest_reth_saturn_exit_settlement_forecast(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth saturn exit settlement forecast"
+    )
+    _require_nested_non_authority(
+        doc, "reth saturn exit settlement forecast", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth saturn exit settlement forecast")
+    label = "reth_saturn_exit_settlement_forecast"
+    if doc.get("schema") != _SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_saturn_exit_settlement_forecast_report(doc):
+        raise ValueError(f"{label} failed fail-closed saturn exit settlement forecast verification")
+
+    prov = doc["provenance"]
+    rs = doc["rocket_storage"]
+    cb = doc["collateral_buffer"]
+    dpq = doc["deposit_pool_queue"]
+    summary = doc["summary"]
+
+    return {
+        "available": True,
+        "schema": _SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "forecast_binding_sha256": str(prov["forecast_binding_sha256"]),
+        "capture_mode": str(prov["capture_mode"]),
+        "block_number": int(prov["block_number"]),
+        "block_hash": str(prov["block_hash"]),
+        "abi_version": str(rs["abi_version"]),
+        "el_requests_used": int(prov["el_requests_used"]),
+        "rpc_cost_usd_micros": 0,
+        "target_collateral_rate_wad": str(cb["target_collateral_rate_wad"]),
+        "target_collateral_eth_wei": str(cb["target_collateral_eth_wei"]),
+        "reth_contract_eth_balance_wei": str(cb["reth_contract_eth_balance_wei"]),
+        "deposit_pool_excess_balance_wei": str(cb["deposit_pool_excess_balance_wei"]),
+        "immediately_burnable_eth_wei": str(cb["immediately_burnable_eth_wei"]),
+        "collateral_shortfall_eth_wei": str(cb["collateral_shortfall_eth_wei"]),
+        "reth_total_collateral_conservation_verified": bool(
+            cb["reth_total_collateral_conservation_verified"]
+        ),
+        "buffer_accepts_direct_retention": bool(cb["buffer_accepts_direct_retention"]),
+        "deposit_pool_balance_wei": str(dpq["deposit_pool_balance_wei"]),
+        "deposit_pool_node_balance_wei": (
+            None
+            if dpq["deposit_pool_node_balance_wei"] is None
+            else str(dpq["deposit_pool_node_balance_wei"])
+        ),
+        "minipool_queue_effective_capacity_wei": str(dpq["minipool_queue_effective_capacity_wei"]),
+        "requested_total_wei": str(dpq["requested_total_wei"]),
+        "queue_total_demand_wei": str(dpq["queue_total_demand_wei"]),
+        "queue_deficit_to_excess_wei": str(dpq["queue_deficit_to_excess_wei"]),
+        "deposit_pool_excess_identity_verified": bool(dpq["deposit_pool_excess_identity_verified"]),
+        "deposit_pool_is_queue_locked": bool(dpq["deposit_pool_is_queue_locked"]),
+        "tracked_megapool_count": int(summary["tracked_megapool_count"]),
+        "megapools_with_exiting_validators": int(summary["megapools_with_exiting_validators"]),
+        "total_active_validator_count": int(summary["total_active_validator_count"]),
+        "total_exiting_validator_count": int(summary["total_exiting_validator_count"]),
+        "total_locked_validator_count": int(summary["total_locked_validator_count"]),
+        "total_exiting_to_user_eth_wei": str(summary["total_exiting_to_user_eth_wei"]),
+        "total_exiting_to_node_eth_wei": str(summary["total_exiting_to_node_eth_wei"]),
+        "total_exiting_debt_repaid_eth_wei": str(summary["total_exiting_debt_repaid_eth_wei"]),
+        "aggregate_retained_burnable_eth_wei": str(summary["aggregate_retained_burnable_eth_wei"]),
+        "aggregate_swept_to_deposit_pool_eth_wei": str(
+            summary["aggregate_swept_to_deposit_pool_eth_wei"]
+        ),
+        "remaining_collateral_shortfall_after_exits_wei": str(
+            summary["remaining_collateral_shortfall_after_exits_wei"]
+        ),
+        "aggregate_bypasses_deposit_pool_queue": bool(
+            summary["aggregate_bypasses_deposit_pool_queue"]
+        ),
+        "dual_deep_2tx_zone_megapool_count": int(summary["dual_deep_2tx_zone_megapool_count"]),
+        "ekubo_direct_zone_megapool_count": int(summary["ekubo_direct_zone_megapool_count"]),
+        "below_min_profitable_megapool_count": int(summary["below_min_profitable_megapool_count"]),
+        "no_exclusive_window_epochs": int(summary["no_exclusive_window_epochs"]),
+        "no_exclusive_window_seconds": int(summary["no_exclusive_window_seconds"]),
+        "shortfall_delay_epochs": int(summary["shortfall_delay_epochs"]),
+        "time_before_dissolve_seconds": int(summary["time_before_dissolve_seconds"]),
+        "earliest_cl_megapool": (
+            None
+            if summary["earliest_cl_megapool"] is None
+            else str(summary["earliest_cl_megapool"])
+        ),
+        "earliest_cl_unlock_utc": (
+            None
+            if summary["earliest_cl_unlock_utc"] is None
+            else str(summary["earliest_cl_unlock_utc"])
+        ),
+        "earliest_cl_seconds_until_unlock": (
+            None
+            if summary["earliest_cl_seconds_until_unlock"] is None
+            else int(summary["earliest_cl_seconds_until_unlock"])
+        ),
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -12038,6 +12153,7 @@ def run_radar(
     reth_saturn_joint_watch_json: Path | None = None,
     reth_live_deposit_regime_json: Path | None = None,
     reth_burnable_collateral_regime_json: Path | None = None,
+    reth_saturn_exit_settlement_forecast_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -12199,6 +12315,11 @@ def run_radar(
         if reth_burnable_collateral_regime_json is not None
         else None
     )
+    reth_saturn_exit_settlement_forecast_report = (
+        _ingest_reth_saturn_exit_settlement_forecast(reth_saturn_exit_settlement_forecast_json)
+        if reth_saturn_exit_settlement_forecast_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -12305,6 +12426,8 @@ def run_radar(
         report["reth_live_deposit_regime"] = reth_live_deposit_regime_report
     if reth_burnable_collateral_regime_report is not None:
         report["reth_burnable_collateral_regime"] = reth_burnable_collateral_regime_report
+    if reth_saturn_exit_settlement_forecast_report is not None:
+        report["reth_saturn_exit_settlement_forecast"] = reth_saturn_exit_settlement_forecast_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -12411,6 +12534,10 @@ def run_radar(
         manifest["reth_burnable_collateral_regime_sha256"] = reth_burnable_collateral_regime_report[
             "report_sha256"
         ]
+    if reth_saturn_exit_settlement_forecast_report is not None:
+        manifest["reth_saturn_exit_settlement_forecast_sha256"] = (
+            reth_saturn_exit_settlement_forecast_report["report_sha256"]
+        )
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -12715,6 +12842,16 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-burnable-collateral-regime.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-saturn-exit-settlement-forecast-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only Rocket Pool Saturn-1 Megapool Exit-Settlement & "
+            "Collateral-Buffer Forecast report JSON "
+            "(oasis.reth-saturn-exit-settlement-forecast.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -12762,6 +12899,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_joint_watch_json=args.reth_saturn_joint_watch_json,
             reth_live_deposit_regime_json=args.reth_live_deposit_regime_json,
             reth_burnable_collateral_regime_json=args.reth_burnable_collateral_regime_json,
+            reth_saturn_exit_settlement_forecast_json=(
+                args.reth_saturn_exit_settlement_forecast_json
+            ),
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
