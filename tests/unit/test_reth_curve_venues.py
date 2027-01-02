@@ -1,5 +1,6 @@
 """Deterministic unit tests for Wave 62 Track 3 Curve rETH & wstETH/rETH Venues Probe."""
 
+import ast
 import copy
 import json
 import os
@@ -1554,7 +1555,11 @@ def test_no_asserts_or_future_annotations_in_src_or_scripts() -> None:
         "scripts/probe_reth_curve_venues.py",
     ):
         text = (root / rel).read_text(encoding="utf-8")
-        assert "from __future__ import annotations" not in text
+        tree = ast.parse(text)
+        assert not any(
+            isinstance(node, ast.ImportFrom) and node.module == "__future__"
+            for node in ast.walk(tree)
+        ), f"__future__ import found in {rel}"
         for line in text.splitlines():
             stripped = line.lstrip()
             assert not stripped.startswith("assert "), f"assert found in {rel}: {line}"
