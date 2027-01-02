@@ -13,10 +13,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python:
-    name: Python safety and accounting
+  python-static:
+    name: Python static, frontend & security
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Set up uv
+        run: python -m pip install uv==0.13.9
+      - name: Install Python dependencies
+        run: make install
+      - name: Set up Node.js for dashboard syntax validation
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+      - name: Run Python static checks
+        run: |
+          .venv/bin/python -m compileall -q src tests scripts
+          .venv/bin/python -m ruff check src tests scripts
+          .venv/bin/python -m ruff format --check src tests scripts
+          MYPYPATH=src .venv/bin/python -m mypy --explicit-package-bases src scripts/check_*.py scripts/run_ci_python_shard.py
+      - name: Verify Python shard partition invariants
+        run: .venv/bin/python -m scripts.run_ci_python_shard --shard-index 1 --shard-count 2 --verify-all-shards
+      - name: Run frontend check
+        run: make frontend-check
+      - name: Run security check
+        run: make security-check
+
+  python:
+    name: Python safety and accounting (shard ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,8 +87,8 @@ jobs:
         run: make contract-install
       - name: Build Solidity fixtures for Python parity checks
         run: cd contracts && forge build
-      - name: Run Python gate
-        run: make python-check frontend-check security-check
+      - name: Run Python test shard
+        run: .venv/bin/python -m scripts.run_ci_python_shard --shard-index ${{ matrix.shard }} --shard-count 2
 
   rust:
     name: Rust fastpath kernel
