@@ -58,6 +58,7 @@ from oasis_agent.fastpath.pbs_bundle import (
     verify_unsigned_sequential_2tx_pbs_bundle_spec,
 )
 from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    BRIBE_CONCENTRATION_MODE_FINAL_TX,
     BRIBE_POLICY_NONE,
     BRIBE_POLICY_SINGLE_TX,
     BRIBE_POLICY_TX2_FULL,
@@ -2853,3 +2854,474 @@ def test_include_pbs_bundle_spec_shadow_bundle_tamper_matrix(rust_bridge: Fastpa
         assert verify_dual_deep_2tx_shadow_bundle_report(mutated) is False, (
             f"pbs_bundle_spec tamper case {name!r} unexpectedly passed verification"
         )
+
+
+# ---------------------------------------------------------------------------
+# Wave 62: Opt-In Final-Tx Bribe Concentration (`concentrate_bribe_on_final_tx`)
+# ---------------------------------------------------------------------------
+
+
+def test_concentrate_bribe_on_final_tx_compat_partial_full_zero_and_single_tx(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Default False is bit-exact compatible; True concentrates onto tx2 safely up to headroom."""
+    # Use a 28 ETH dual_deep_sequential_2tx fixture where tx1 (Ekubo) earns the majority of
+    # gross profit and tx2 (wstETH) has strictly smaller pre-bribe net headroom (< 90% combined).
+    probe_28 = _make_cl_probe(ekubo_liquidity=12_000 * WAD)
+    pools_28 = _make_wsteth_pools_snapshot(multi_v4=True, v4_liq=45_000 * WAD)
+    drill = _make_osaka_whale_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    # 1. Default omitted vs explicit concentrate_bribe_on_final_tx=False: 100% bit-exact identical.
+    b_omitted = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_28,
+        wsteth_pools=pools_28,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=28 * WAD,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    b_false = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_28,
+        wsteth_pools=pools_28,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=28 * WAD,
+        concentrate_bribe_on_final_tx=False,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert b_omitted["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert "bribe_concentration_policy" not in b_omitted["shadow_bundle"]
+    assert "bribe_concentration_policy" not in b_false["shadow_bundle"]
+    assert canonical_json(b_omitted) == canonical_json(b_false)
+    assert b_omitted["report_sha256"] == b_false["report_sha256"]
+    assert render_dual_deep_2tx_shadow_bundle_markdown(
+        b_omitted
+    ) == render_dual_deep_2tx_shadow_bundle_markdown(b_false)
+
+    # 2. Partial concentration on 28 ETH (high bribe_share_bps=9000): tx2 capped at exact
+    #    pre-bribe net headroom max(0, tx2_gross - tx2_gas_cost) so tx2 stays net-profitable!
+    b_partial = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_28,
+        wsteth_pools=pools_28,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=28 * WAD,
+        bribe_share_bps=9_000,
+        include_pbs_bundle_spec=True,
+        concentrate_bribe_on_final_tx=True,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert b_partial["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_partial) is True
+    sb_p = b_partial["shadow_bundle"]
+    tx1_p, tx2_p = sb_p["transactions"]
+    bf_p = int(b_partial["block_binding"]["effective_base_fee_wei"])
+    tx1_headroom_p = max(0, tx1_p["expected_gross_profit_wei"] - tx1_p["estimated_gas"] * bf_p)
+    tx2_headroom_p = max(0, tx2_p["expected_gross_profit_wei"] - tx2_p["estimated_gas"] * bf_p)
+    combined_p = sb_p["policy_max_bribe_wei"]
+    assert combined_p > tx2_headroom_p > 0
+
+    conc_p = sb_p["bribe_concentration_policy"]
+    assert conc_p["mode"] == BRIBE_CONCENTRATION_MODE_FINAL_TX
+    assert conc_p["combined_bribe_wei"] == combined_p
+    assert conc_p["tx2_max_bribe_headroom_wei"] == tx2_headroom_p
+    assert conc_p["tx2_bribe_wei"] == tx2_headroom_p
+    assert conc_p["tx1_bribe_wei"] == combined_p - tx2_headroom_p
+    assert conc_p["tx1_bribe_wei"] > 0
+    assert conc_p["tx1_bribe_wei"] <= tx1_headroom_p
+    assert conc_p["tx1_bribe_wei"] + conc_p["tx2_bribe_wei"] == combined_p
+    assert conc_p["fully_concentrated_on_final_tx"] is False
+    assert conc_p["final_tx_bribe_share_bps"] == (tx2_headroom_p * 10_000) // combined_p
+    assert 0 < conc_p["final_tx_bribe_share_bps"] < 10_000
+    assert sb_p["bribe_allocation_policy"] == BRIBE_POLICY_TX2_SOLVENT_SPLIT
+
+    # Encoded packed calldatas carry exact shifted tx1/tx2 bribes.
+    dec_tx1_p = decode_atomic_ekubo_packed_calldata(tx1_p["calldata_hex"])
+    dec_tx2_p = decode_atomic_wsteth_two_hop_packed_calldata(tx2_p["calldata_hex"])
+    assert dec_tx1_p["bribe_wei"] == conc_p["tx1_bribe_wei"] == tx1_p["bribe_wei"]
+    assert dec_tx2_p["bribe_wei"] == conc_p["tx2_bribe_wei"] == tx2_p["bribe_wei"]
+    assert tx2_p["expected_gross_profit_wei"] - tx2_p["bribe_wei"] >= tx2_p["estimated_gas"] * bf_p
+
+    # PBS bundle spec agrees 100% with bribe_concentration_policy.
+    pbs_p = sb_p["pbs_bundle_spec"]
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(pbs_p) is True
+    assert pbs_p["tx1_bribe_wei"] == conc_p["tx1_bribe_wei"]
+    assert pbs_p["tx2_bribe_wei"] == conc_p["tx2_bribe_wei"]
+    assert pbs_p["combined_bribe_wei"] == conc_p["combined_bribe_wei"]
+    assert pbs_p["final_tx_bribe_share_bps"] == conc_p["final_tx_bribe_share_bps"]
+    assert pbs_p["bribe_concentrated_on_final_tx"] is False
+    assert pbs_p["builder_refund_alignment_note"] == REFUND_ALIGNMENT_SOLVENT_SPLIT
+
+    md_p = render_dual_deep_2tx_shadow_bundle_markdown(b_partial)
+    assert "Final-Tx Bribe Concentration" in md_p
+    assert BRIBE_CONCENTRATION_MODE_FINAL_TX in md_p
+
+    # 3. Full 100% concentration (combined_bribe <= tx2_headroom -> tx1_bribe == 0, 10_000 bps!).
+    b_full = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_28,
+        wsteth_pools=pools_28,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=28 * WAD,
+        bribe_share_bps=1_000,
+        include_pbs_bundle_spec=True,
+        concentrate_bribe_on_final_tx=True,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_full) is True
+    sb_f = b_full["shadow_bundle"]
+    conc_f = sb_f["bribe_concentration_policy"]
+    assert conc_f["tx1_bribe_wei"] == 0
+    assert conc_f["tx2_bribe_wei"] == conc_f["combined_bribe_wei"] > 0
+    assert conc_f["tx2_bribe_wei"] <= conc_f["tx2_max_bribe_headroom_wei"]
+    assert conc_f["fully_concentrated_on_final_tx"] is True
+    assert conc_f["final_tx_bribe_share_bps"] == 10_000
+    assert sb_f["bribe_allocation_policy"] == BRIBE_POLICY_TX2_FULL
+    assert sb_f["pbs_bundle_spec"]["bribe_concentrated_on_final_tx"] is True
+    assert sb_f["pbs_bundle_spec"]["final_tx_bribe_share_bps"] == 10_000
+    assert sb_f["pbs_bundle_spec"]["builder_refund_alignment_note"] == REFUND_ALIGNMENT_FINAL_TX
+    assert (
+        decode_atomic_ekubo_packed_calldata(sb_f["transactions"][0]["calldata_hex"])["bribe_wei"]
+        == 0
+    )
+    assert (
+        decode_atomic_wsteth_two_hop_packed_calldata(sb_f["transactions"][1]["calldata_hex"])[
+            "bribe_wei"
+        ]
+        == conc_f["combined_bribe_wei"]
+    )
+
+    # 4. Zero-bribe (bribe_share_bps=0) edge case: fully_concentrated=False, share_bps=0.
+    b_zero = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_28,
+        wsteth_pools=pools_28,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=28 * WAD,
+        bribe_share_bps=0,
+        include_pbs_bundle_spec=True,
+        concentrate_bribe_on_final_tx=True,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_zero) is True
+    conc_z = b_zero["shadow_bundle"]["bribe_concentration_policy"]
+    assert conc_z["combined_bribe_wei"] == 0
+    assert conc_z["tx1_bribe_wei"] == 0
+    assert conc_z["tx2_bribe_wei"] == 0
+    assert conc_z["fully_concentrated_on_final_tx"] is False
+    assert conc_z["final_tx_bribe_share_bps"] == 0
+    assert b_zero["shadow_bundle"]["pbs_bundle_spec"]["bribe_concentrated_on_final_tx"] is False
+    assert b_zero["shadow_bundle"]["pbs_bundle_spec"]["final_tx_bribe_share_bps"] == 0
+
+    # 5. Gas-cost headroom protection boundary: concentrate=True leaves >= tx2_gas_cost after bribe
+    #    whereas concentrate=False uses tx2_gross - 1 (spending into tx2's gas cost).
+    tx2_bribe_default = b_omitted["shadow_bundle"]["transactions"][1]["bribe_wei"]
+    tx2_bribe_conc = sb_p["transactions"][1]["bribe_wei"]
+    assert tx2_bribe_conc < tx2_bribe_default
+    assert tx2_bribe_default - tx2_bribe_conc == tx2_p["estimated_gas"] * bf_p - 1
+
+    # 6. Single-tx & none_profitable plans cleanly omit bribe_concentration_policy even if True.
+    b_ek = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=_make_cl_probe(),
+        wsteth_pools=_make_wsteth_pools_snapshot(multi_v4=True),
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=5 * WAD,
+        base_fee_wei=20 * GWEI,
+        concentrate_bribe_on_final_tx=True,
+    )
+    assert b_ek["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert "bribe_concentration_policy" not in b_ek["shadow_bundle"]
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_ek) is True
+
+    b_none = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=_make_cl_probe(),
+        wsteth_pools=_make_wsteth_pools_snapshot(multi_v4=True),
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=24 * WAD,
+        base_fee_wei=50_000 * GWEI,
+        concentrate_bribe_on_final_tx=True,
+    )
+    assert b_none["plan"]["selected_plan"] == WINNER_NONE_PROFITABLE
+    assert "bribe_concentration_policy" not in b_none["shadow_bundle"]
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_none) is True
+
+    # 7. Non-bool concentrate_bribe_on_final_tx raises TypeError.
+    for bad_flag in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="concentrate_bribe_on_final_tx"):
+            build_dual_deep_2tx_shadow_bundle(
+                cl_probe=probe_28,
+                wsteth_pools=pools_28,
+                bridge=rust_bridge,
+                surge_deposit_eth_wei=28 * WAD,
+                concentrate_bribe_on_final_tx=bad_flag,  # type: ignore[arg-type]
+            )
+
+
+def test_concentrate_bribe_on_final_tx_tamper_matrix(rust_bridge: FastpathBridge) -> None:
+    """Fail-closed verifier rejects every tampered/mismatched bribe_concentration_policy."""
+    probe_28 = _make_cl_probe(ekubo_liquidity=12_000 * WAD)
+    pools_28 = _make_wsteth_pools_snapshot(multi_v4=True, v4_liq=45_000 * WAD)
+    drill = _make_osaka_whale_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    clean = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_28,
+        wsteth_pools=pools_28,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=28 * WAD,
+        bribe_share_bps=9_000,
+        include_pbs_bundle_spec=True,
+        concentrate_bribe_on_final_tx=True,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean) is True
+    assert clean["shadow_bundle"]["bribe_concentration_policy"]["tx1_bribe_wei"] > 0
+
+    clean_1tx = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=_make_cl_probe(),
+        wsteth_pools=_make_wsteth_pools_snapshot(multi_v4=True),
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=5 * WAD,
+        base_fee_wei=20 * GWEI,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean_1tx) is True
+
+    def _mutate_conc(fn: Any) -> dict[str, Any]:
+        doc = copy.deepcopy(clean)
+        fn(doc["shadow_bundle"]["bribe_concentration_policy"])
+        return _reseal_report(doc)
+
+    tamper_cases: list[tuple[str, dict[str, Any]]] = [
+        ("extra_key", _mutate_conc(lambda c: c.update({"extra": 1}))),
+        ("missing_key", _mutate_conc(lambda c: c.pop("mode"))),
+        ("wrong_mode", _mutate_conc(lambda c: c.update({"mode": "equal_split"}))),
+        ("float_value", _mutate_conc(lambda c: c.update({"final_tx_bribe_share_bps": 1000.0}))),
+        ("bool_as_int", _mutate_conc(lambda c: c.update({"tx1_bribe_wei": True}))),
+        (
+            "headroom_plus_1",
+            _mutate_conc(
+                lambda c: c.update(
+                    {"tx2_max_bribe_headroom_wei": c["tx2_max_bribe_headroom_wei"] + 1}
+                )
+            ),
+        ),
+        (
+            "headroom_minus_1",
+            _mutate_conc(
+                lambda c: c.update(
+                    {"tx2_max_bribe_headroom_wei": c["tx2_max_bribe_headroom_wei"] - 1}
+                )
+            ),
+        ),
+        (
+            "sum_conservation_broken",
+            _mutate_conc(lambda c: c.update({"tx1_bribe_wei": c["tx1_bribe_wei"] + 1})),
+        ),
+        (
+            "combined_mismatch",
+            _mutate_conc(lambda c: c.update({"combined_bribe_wei": c["combined_bribe_wei"] - 1})),
+        ),
+        (
+            "fully_concentrated_flipped",
+            _mutate_conc(lambda c: c.update({"fully_concentrated_on_final_tx": True})),
+        ),
+        (
+            "final_share_bps_off_by_1",
+            _mutate_conc(
+                lambda c: c.update({"final_tx_bribe_share_bps": c["final_tx_bribe_share_bps"] + 1})
+            ),
+        ),
+        (
+            "bribe_shifted_within_policy_only",
+            _mutate_conc(
+                lambda c: c.update(
+                    {
+                        "tx1_bribe_wei": c["tx1_bribe_wei"] + 100,
+                        "tx2_bribe_wei": c["tx2_bribe_wei"] - 100,
+                    }
+                )
+            ),
+        ),
+    ]
+
+    # Tamper bribe_allocation_policy string mismatch with concentrated tx1_bribe > 0.
+    bad_policy_str = copy.deepcopy(clean)
+    bad_policy_str["shadow_bundle"]["bribe_allocation_policy"] = BRIBE_POLICY_TX2_FULL
+    tamper_cases.append(("mismatched_policy_string", _reseal_report(bad_policy_str)))
+
+    # Inject valid bribe_concentration_policy onto a 1-tx shadow bundle (resealed).
+    inj_1tx = copy.deepcopy(clean_1tx)
+    inj_1tx["shadow_bundle"]["bribe_concentration_policy"] = copy.deepcopy(
+        clean["shadow_bundle"]["bribe_concentration_policy"]
+    )
+    tamper_cases.append(("injected_on_1tx_bundle", _reseal_report(inj_1tx)))
+
+    # Tamper tx1/tx2 actual bribes AND re-encode packed calldata to shift 1_000 wei off tx2 while
+    # updating bribe_concentration_policy & pbs_bundle_spec — verifier MUST still reject because
+    # tx2_bribe != min(combined, tx2_max_headroom)!
+    shifted = copy.deepcopy(clean)
+    sb_s = shifted["shadow_bundle"]
+    tx0_s, tx1_s = sb_s["transactions"]
+    delta = 1_000
+    tx0_s["bribe_wei"] += delta
+    tx1_s["bribe_wei"] -= delta
+    tx0_s["min_net_eth_after_bribe_wei"] = max(
+        1, tx0_s["eth_redeemed_wei"] - tx0_s["max_eth_in_wei"] - tx0_s["bribe_wei"]
+    )
+    tx1_s["min_net_eth_after_bribe_wei"] = max(
+        1, tx1_s["eth_redeemed_wei"] - tx1_s["max_eth_in_wei"] - tx1_s["bribe_wei"]
+    )
+    raw0 = encode_atomic_ekubo_packed_calldata(
+        pool_config=bytes.fromhex(tx0_s["ekubo_pool_config"][2:]),
+        abs_swap_amount_wei=tx0_s["reth_amount_wei"],
+        sqrt_ratio_limit=tx0_s["sqrt_ratio_limit"],
+        bribe_wei=tx0_s["bribe_wei"],
+        min_reth_out_wei=tx0_s["reth_amount_wei"],
+        deadline=tx0_s["deadline"],
+        min_net_eth_after_bribe_wei=tx0_s["min_net_eth_after_bribe_wei"],
+        skip_ahead=tx0_s["skip_ahead"],
+        minipools=(),
+    )
+    raw1 = encode_atomic_wsteth_two_hop_packed_calldata(
+        ekubo_pool_config=bytes.fromhex(tx1_s["ekubo_pool_config"][2:]),
+        intermediate_token=Web3.to_checksum_address(tx1_s["intermediate_token"]),
+        univ4_fee=tx1_s["univ4_fee"],
+        univ4_tick_spacing=tx1_s["univ4_tick_spacing"],
+        ekubo_skip_ahead=tx1_s["ekubo_skip_ahead"],
+        reth_out_wei=tx1_s["reth_amount_wei"],
+        ekubo_sqrt_ratio_limit=tx1_s["ekubo_sqrt_ratio_limit"],
+        bribe_wei=tx1_s["bribe_wei"],
+        max_eth_owed_wei=tx1_s["max_eth_in_wei"],
+        min_reth_out_wei=tx1_s["reth_amount_wei"],
+        deadline=tx1_s["deadline"],
+        univ4_sqrt_price_limit_x96=tx1_s["univ4_sqrt_price_limit_x96"],
+        min_net_eth_after_bribe_wei=tx1_s["min_net_eth_after_bribe_wei"],
+        univ4_hooks=Web3.to_checksum_address(tx1_s["univ4_hooks"]),
+        minipools=(),
+        reth_address=Web3.to_checksum_address(RETH_TOKEN),
+    )
+    dec0 = decode_atomic_ekubo_packed_calldata(raw0)
+    dec1 = decode_atomic_wsteth_two_hop_packed_calldata(raw1)
+    tx0_s["calldata_hex"] = raw0
+    tx0_s["calldata_sha256"] = sha256_hex(bytes.fromhex(raw0[2:]))
+    tx0_s["packed_words"] = [str(dec0["word0"]), str(dec0["word1"])]
+    tx1_s["calldata_hex"] = raw1
+    tx1_s["calldata_sha256"] = sha256_hex(bytes.fromhex(raw1[2:]))
+    tx1_s["packed_words"] = [
+        str(dec1["word0"]),
+        str(dec1["word1"]),
+        str(dec1["word2"]),
+        str(dec1["word3"]),
+    ]
+    sb_s["bundle_calldata_sha256"] = sha256_hex(
+        canonical_json([tx0_s["calldata_sha256"], tx1_s["calldata_sha256"]])
+    )
+    sb_s["bribe_concentration_policy"]["tx1_bribe_wei"] = tx0_s["bribe_wei"]
+    sb_s["bribe_concentration_policy"]["tx2_bribe_wei"] = tx1_s["bribe_wei"]
+    sb_s["bribe_concentration_policy"]["final_tx_bribe_share_bps"] = (
+        tx1_s["bribe_wei"] * 10_000
+    ) // sb_s["policy_max_bribe_wei"]
+    sb_s["pbs_bundle_spec"] = build_unsigned_sequential_2tx_pbs_bundle_spec(
+        state_block_number=shifted["block_binding"]["block_number"],
+        timestamp=shifted["block_binding"]["reference_timestamp"],
+        tx1_calldata_sha256=tx0_s["calldata_sha256"],
+        tx2_calldata_sha256=tx1_s["calldata_sha256"],
+        tx1_bribe_wei=tx0_s["bribe_wei"],
+        tx2_bribe_wei=tx1_s["bribe_wei"],
+    ).to_dict()
+    tamper_cases.append(("reencoded_under_concentrated_tx2", _reseal_report(shifted)))
+
+    for name, mutated in tamper_cases:
+        assert verify_dual_deep_2tx_shadow_bundle_report(mutated) is False, (
+            f"bribe_concentration_policy tamper case {name!r} unexpectedly passed verification"
+        )
+
+
+def test_shadow_cli_concentrate_bribe_on_final_tx_and_pbs_spec(
+    rust_bridge: FastpathBridge,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI wires --concentrate-bribe-on-final-tx & --include-pbs-bundle-spec fail-closed."""
+    p_cl = tmp_path / "cl_probe.json"
+    p_ws = tmp_path / "wsteth_pools.json"
+    p_cl.write_bytes(canonical_json(_make_cl_probe(ekubo_liquidity=12_000 * WAD)))
+    p_ws.write_bytes(
+        canonical_json(_make_wsteth_pools_snapshot(multi_v4=True, v4_liq=45_000 * WAD))
+    )
+
+    out_def = tmp_path / "default.json"
+    out_conc = tmp_path / "concentrated.json"
+    out_conc_md = tmp_path / "concentrated.md"
+
+    rc_def = shadow_cli.main(
+        [
+            "--cl-probe-json",
+            str(p_cl),
+            "--wsteth-pools-json",
+            str(p_ws),
+            "--surge-deposit-eth",
+            "28",
+            "--bribe-share-bps",
+            "9000",
+            "--output-json",
+            str(out_def),
+        ],
+        bridge=rust_bridge,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert rc_def == 0
+    capsys.readouterr()
+    doc_def = loads_strict_json(out_def.read_bytes())
+    assert isinstance(doc_def, Mapping)
+    assert "bribe_concentration_policy" not in doc_def["shadow_bundle"]
+    assert "pbs_bundle_spec" not in doc_def["shadow_bundle"]
+
+    rc_conc = shadow_cli.main(
+        [
+            "--cl-probe-json",
+            str(p_cl),
+            "--wsteth-pools-json",
+            str(p_ws),
+            "--surge-deposit-eth",
+            "28",
+            "--bribe-share-bps",
+            "9000",
+            "--concentrate-bribe-on-final-tx",
+            "--include-pbs-bundle-spec",
+            "--output-json",
+            str(out_conc),
+            "--output-md",
+            str(out_conc_md),
+        ],
+        bridge=rust_bridge,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert rc_conc == 0
+    capsys.readouterr()
+    doc_conc = loads_strict_json(out_conc.read_bytes())
+    assert isinstance(doc_conc, Mapping)
+    assert verify_dual_deep_2tx_shadow_bundle_report(doc_conc) is True
+    assert doc_conc["shadow_bundle"]["bribe_concentration_policy"]["mode"] == (
+        BRIBE_CONCENTRATION_MODE_FINAL_TX
+    )
+    assert (
+        doc_conc["shadow_bundle"]["pbs_bundle_spec"]["schema"]
+        == UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA
+    )
+    assert "Final-Tx Bribe Concentration" in out_conc_md.read_text(encoding="utf-8")
+
+    # Crafted non-bool Namespace bypass rejected before I/O.
+    parser = shadow_cli.build_arg_parser()
+    ns = parser.parse_args(
+        [
+            "--cl-probe-json",
+            str(p_cl),
+            "--wsteth-pools-json",
+            str(p_ws),
+            "--output-json",
+            str(tmp_path / "never.json"),
+        ]
+    )
+    ns.concentrate_bribe_on_final_tx = "yes"
+    with pytest.raises(TypeError, match="--concentrate-bribe-on-final-tx"):
+        shadow_cli.execute_cli(ns, bridge=rust_bridge)
+    assert not (tmp_path / "never.json").exists()

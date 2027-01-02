@@ -129,6 +129,24 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     build_saturn_el_balance_watch_report,
     verify_saturn_el_balance_watch_report,
 )
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    ABI_VERSION_UPGRADED_CHECK_V141_GLOAS as SATURN_EXIT_FORECAST_ABI_UPGRADED,
+)
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    ABI_VERSION_V14_6ARG as SATURN_EXIT_FORECAST_ABI_V14,
+)
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    CAPTURE_MODE_LIVE_EL_PROBE as SATURN_EXIT_FORECAST_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    CAPTURE_MODE_OFFLINE_SNAPSHOT as SATURN_EXIT_FORECAST_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    EXIT_SETTLEMENT_FORECAST_SCHEMA as SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_exit_settlement import (
+    build_saturn_exit_settlement_forecast_report,
+)
 from oasis_agent.fastpath.reth_saturn_joint_watch import (
     CAPTURE_MODE_LIVE_JOINT_REFRESH as SATURN_JOINT_WATCH_CAPTURE_LIVE,
 )
@@ -180,12 +198,14 @@ from oasis_agent.server.routers_radar import (
     _LIVE_DEPOSIT_REGIME_SECTION_KEYS,
     _LIVE_DEPOSIT_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG,
     _RADAR_JSON_LIMIT,
+    _SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS,
     _SATURN_JOINT_WATCH_SECTION_KEYS,
     _SATURN_JOINT_WATCH_SECTION_KEYS_WITH_AUDIT,
     MAX_MIN_DUAL_LEG_RETH_WEI,
     _build_reth_burnable_collateral_regime,
     _build_reth_live_deposit_regime,
     _build_reth_saturn_el_balance_watch,
+    _build_reth_saturn_exit_settlement_forecast,
     _build_reth_saturn_joint_watch,
     _validate_burnable_collateral_audit_dict,
 )
@@ -305,6 +325,18 @@ from .test_reth_saturn_el_balance_watch import (
 )
 from .test_reth_saturn_el_balance_watch import (
     _make_el_snapshot as _make_w56_el_snapshot,
+)
+from .test_reth_saturn_exit_settlement import (
+    MP_3FE4 as _W62_EXIT_MP_3FE4,
+)
+from .test_reth_saturn_exit_settlement import (
+    MP_5061 as _W62_EXIT_MP_5061,
+)
+from .test_reth_saturn_exit_settlement import (
+    _build_verified_cl_artifacts as _build_w62_exit_cl_artifacts,
+)
+from .test_reth_saturn_exit_settlement import (
+    _make_block_26759050_snapshot as _make_w62_base_snapshot,
 )
 from .test_reth_saturn_joint_watch import (
     BASE_RATE_WAD as _W57_JOINT_BASE_RATE_WAD,
@@ -14973,3 +15005,502 @@ def test_wave61_31st_min_dual_leg_corrupt_sections_fail_closed_all_routes(
             resp = client.get(route)
             assert resp.status_code == 503, (case, route)
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+# ---------------------------------------------------------------------------
+# Wave 62: 32nd artifact (`reth_saturn_exit_settlement_forecast`, 41-key manifest)
+# ---------------------------------------------------------------------------
+
+
+def _sample_wave62_saturn_exit_settlement_forecast_cli_artifacts() -> dict[str, dict[str, Any]]:
+    eth = 10**18
+    with tempfile.TemporaryDirectory() as tmp:
+        cal_rep, _ = _build_w62_exit_cl_artifacts(Path(tmp))
+
+    snap_26759161 = copy.deepcopy(_make_w62_base_snapshot())
+    snap_26759161["block_number"] = 26_759_161
+    snap_26759161["block_hash"] = "0x" + sha256_hex(b"mainnet-block-26759161-hash")
+    snap_26759161["parent_hash"] = "0x" + sha256_hex(b"mainnet-block-26759160-parent")
+    snap_26759161["block_timestamp"] = 1_798_827_719
+    snap_26759161["base_fee_wei"] = "248900000"
+    snap_26759161["collateral_state"]["reth_total_supply_eth_value_wei"] = (
+        "342077668259063753772000"
+    )
+    snap_26759161["collateral_state"]["reth_contract_eth_balance_wei"] = "59063753772"
+    snap_26759161["collateral_state"]["reth_total_collateral_wei"] = "59063753772"
+    snap_26759161["collateral_state"]["reth_collateral_rate_wad"] = str(
+        (eth * 59_063_753_772) // 342_077_668_259_063_753_772_000
+    )
+
+    live_rpc_evidence = [
+        {
+            "id": 1,
+            "stage": "header",
+            "method": "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w62-api-26759161-req-1"),
+            "response_sha256": sha256_hex(b"w62-api-26759161-resp-1"),
+        },
+        {
+            "id": 2,
+            "stage": "multicall3_batch1_storage_and_megapools",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w62-api-26759161-req-2"),
+            "response_sha256": sha256_hex(b"w62-api-26759161-resp-2"),
+        },
+        {
+            "id": 3,
+            "stage": "multicall3_batch2_resolved_settings",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w62-api-26759161-req-3"),
+            "response_sha256": sha256_hex(b"w62-api-26759161-resp-3"),
+        },
+    ]
+    block_26759161_live = build_saturn_exit_settlement_forecast_report(
+        snapshot=snap_26759161,
+        capture_mode=SATURN_EXIT_FORECAST_CAPTURE_LIVE,
+        el_requests_used=3,
+        rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        rpc_evidence=live_rpc_evidence,
+        optional_unlock_calendar=cal_rep,
+    )
+
+    snap_upgraded = copy.deepcopy(snap_26759161)
+    snap_upgraded["rocket_storage"]["rocket_megapool_manager_address"] = (
+        "0x1111111111111111111111111111111111111411"
+    )
+    snap_upgraded["collateral_state"]["reth_total_supply_eth_value_wei"] = str(50_000 * eth)
+    snap_upgraded["collateral_state"]["reth_contract_eth_balance_wei"] = str(10 * eth)
+    snap_upgraded["collateral_state"]["reth_total_collateral_wei"] = str(160 * eth)
+    snap_upgraded["collateral_state"]["reth_collateral_rate_wad"] = str(
+        (eth * 10 * eth) // (50_000 * eth)
+    )
+    snap_upgraded["deposit_pool_state"]["deposit_pool_balance_wei"] = str(300 * eth)
+    snap_upgraded["deposit_pool_state"]["deposit_pool_excess_balance_wei"] = str(150 * eth)
+    snap_upgraded["deposit_pool_state"]["deposit_pool_node_balance_wei"] = None
+    snap_upgraded["deposit_pool_state"]["minipool_queue_effective_capacity_wei"] = str(100 * eth)
+    snap_upgraded["deposit_pool_state"]["requested_total_wei"] = str(50 * eth)
+    upgraded_partial = build_saturn_exit_settlement_forecast_report(snapshot=snap_upgraded)
+
+    snap_zero_target = copy.deepcopy(snap_26759161)
+    snap_zero_target["protocol_settings"]["target_collateral_rate_wad"] = "0"
+    rpip71_full_sweep = build_saturn_exit_settlement_forecast_report(snapshot=snap_zero_target)
+
+    snap_mixed_zero_exit = copy.deepcopy(snap_26759161)
+    snap_mixed_zero_exit["megapools"] = {
+        _W62_EXIT_MP_3FE4: snap_26759161["megapools"][_W62_EXIT_MP_3FE4],
+        _W62_EXIT_MP_5061: {
+            **snap_26759161["megapools"][_W62_EXIT_MP_5061],
+            "exiting_validator_count": 0,
+        },
+    }
+    mixed_zero_exit = build_saturn_exit_settlement_forecast_report(snapshot=snap_mixed_zero_exit)
+
+    return {
+        "block_26759161_live_queue_bypassed": block_26759161_live,
+        "upgraded_v141_gloas_partial_sweep": upgraded_partial,
+        "rpip71_zero_target_full_sweep": rpip71_full_sweep,
+        "mixed_zero_exiting_megapool": mixed_zero_exit,
+    }
+
+
+_W62_EXIT_FORECAST_CLI_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _valid_reth_saturn_exit_settlement_forecast(
+    *,
+    variant: str = "block_26759161_live_queue_bypassed",
+) -> dict[str, Any]:
+    if not _W62_EXIT_FORECAST_CLI_CACHE:
+        _W62_EXIT_FORECAST_CLI_CACHE.update(
+            _sample_wave62_saturn_exit_settlement_forecast_cli_artifacts()
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"saturn_exit_forecast_{variant}.json"
+        path.write_bytes(canonical_json(_W62_EXIT_FORECAST_CLI_CACHE[variant]))
+        return radar_cli._ingest_reth_saturn_exit_settlement_forecast(path)
+
+
+_W62_LIVE_EXIT_FORECAST = _valid_reth_saturn_exit_settlement_forecast(
+    variant="block_26759161_live_queue_bypassed"
+)
+_W62_UPGRADED_EXIT_FORECAST = _valid_reth_saturn_exit_settlement_forecast(
+    variant="upgraded_v141_gloas_partial_sweep"
+)
+
+WAVE62_SATURN_EXIT_SETTLEMENT_FORECAST_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "missing_section_key": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.pop("abi_version")
+    ),
+    "extra_section_key": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"rogue": 1})
+    ),
+    "bad_schema": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"schema": "oasis.wrong.v1"})
+    ),
+    "bad_report_sha256": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"report_sha256": "not-a-sha256"})
+    ),
+    "bad_binding_sha256": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"forecast_binding_sha256": "ABCD" * 16})
+    ),
+    "bad_capture_mode": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"capture_mode": "mainnet_guess"})
+    ),
+    "live_el_requests_wrong": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"el_requests_used": 2})
+    ),
+    "offline_el_requests_nonzero": _mutate_wave52_section(
+        _W62_UPGRADED_EXIT_FORECAST, lambda s: s.update({"el_requests_used": 3})
+    ),
+    "zero_block_number": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"block_number": 0})
+    ),
+    "zero_block_hash": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"block_hash": "0x" + "0" * 64})
+    ),
+    "bad_abi_version": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"abi_version": "v1.3_legacy"})
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_release_permitted": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"release_permitted": True})
+    ),
+    "unlock_promotion_evaluated": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"promotion_evaluated": True})
+    ),
+    "unlock_direct_5bps_gate": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "shadow_only_false": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"shadow_only": False})
+    ),
+    "observation_only_false": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"observation_only": False})
+    ),
+    "nonzero_rpc_cost": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"rpc_cost_usd_micros": 1})
+    ),
+    "float_block_number": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"block_number": 26_759_161.5})
+    ),
+    "broken_reth_conservation_sum": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"immediately_burnable_eth_wei": "59063753773"})
+    ),
+    "conservation_verified_false": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"reth_total_collateral_conservation_verified": False}),
+    ),
+    "target_rate_exceeds_wad": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"target_collateral_rate_wad": str(10**18 + 1)}),
+    ),
+    "zero_target_rate_nonzero_target_eth": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"target_collateral_rate_wad": "0"})
+    ),
+    "broken_collateral_shortfall": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"collateral_shortfall_eth_wei": "1"})
+    ),
+    "wrong_buffer_accepts_retention_flag": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"buffer_accepts_direct_retention": False})
+    ),
+    "broken_queue_total_demand": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"queue_total_demand_wei": "1"})
+    ),
+    "broken_dp_excess_identity": _mutate_wave52_section(
+        _W62_UPGRADED_EXIT_FORECAST,
+        lambda s: s.update(
+            {
+                "deposit_pool_excess_balance_wei": str(151 * 10**18),
+                "immediately_burnable_eth_wei": str(161 * 10**18),
+            }
+        ),
+    ),
+    "broken_queue_deficit": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"queue_deficit_to_excess_wei": "0"})
+    ),
+    "dp_excess_identity_verified_false": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"deposit_pool_excess_identity_verified": False}),
+    ),
+    "wrong_dp_queue_locked_flag": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"deposit_pool_is_queue_locked": False})
+    ),
+    "broken_exiting_principal_conservation": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"total_exiting_to_node_eth_wei": "0"})
+    ),
+    "debt_repaid_exceeds_to_user": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"total_exiting_debt_repaid_eth_wei": str(1_933 * 10**18)}),
+    ),
+    "broken_retained_plus_swept": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"aggregate_swept_to_deposit_pool_eth_wei": "1"}),
+    ),
+    "broken_retained_min_identity": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update(
+            {
+                "aggregate_retained_burnable_eth_wei": str(1_000 * 10**18),
+                "aggregate_swept_to_deposit_pool_eth_wei": str(932 * 10**18),
+                "aggregate_bypasses_deposit_pool_queue": False,
+            }
+        ),
+    ),
+    "broken_remaining_shortfall": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"remaining_collateral_shortfall_after_exits_wei": "0"}),
+    ),
+    "wrong_aggregate_bypasses_queue_flag": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"aggregate_bypasses_deposit_pool_queue": False}),
+    ),
+    "broken_regime_zone_sum": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"dual_deep_2tx_zone_megapool_count": 3})
+    ),
+    "exiting_megapools_exceeds_tracked": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"megapools_with_exiting_validators": 5})
+    ),
+    "exiting_validators_exceeds_active": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"total_active_validator_count": 68})
+    ),
+    "broken_no_exclusive_window_seconds": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"no_exclusive_window_seconds": 604_801})
+    ),
+    "partial_cl_unlock_null_utc": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST, lambda s: s.update({"earliest_cl_unlock_utc": None})
+    ),
+    "invalid_calendar_cl_unlock_utc": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"earliest_cl_unlock_utc": "2027-02-30T00:00:00Z"}),
+    ),
+    "zero_addr_cl_megapool": _mutate_wave52_section(
+        _W62_LIVE_EXIT_FORECAST,
+        lambda s: s.update({"earliest_cl_megapool": "0x" + "0" * 40}),
+    ),
+    "unavailable_with_nonnull_field": {
+        "available": False,
+        "block_number": 26_759_161,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    },
+    "unavailable_with_rogue_extra_key": {
+        "available": False,
+        "rogue_key": None,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    },
+}
+
+
+def test_wave62_32nd_saturn_exit_settlement_forecast_e2e_api_routes(tmp_path: Path) -> None:
+    """E2E: 32nd artifact serves identically across summary/engines/reth-burn (6/6 HTTP 200)."""
+    assert len(_SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS) == 54
+    forecast_samples = _sample_wave62_saturn_exit_settlement_forecast_cli_artifacts()
+    burnable_samples = _sample_wave59_burnable_collateral_regime_cli_artifacts()
+
+    burnable_path = tmp_path / "burnable_collateral_regime_31.json"
+    burnable_path.write_bytes(canonical_json(burnable_samples["saturn1_phantom_trap_live"]))
+    forecast_path = tmp_path / "saturn_exit_settlement_forecast_32.json"
+    forecast_path.write_bytes(
+        canonical_json(forecast_samples["block_26759161_live_queue_bypassed"])
+    )
+
+    # 1. Full Wave 62 bundle (31st + 32nd) serves 6/6 HTTP 200 with exact cross-route parity.
+    run_dir = tmp_path / "radar-w62-e2e-full"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_burnable_collateral_regime_json=burnable_path,
+        reth_saturn_exit_settlement_forecast_json=forecast_path,
+    )
+    assert (
+        manifest["reth_saturn_exit_settlement_forecast_sha256"]
+        == forecast_samples["block_26759161_live_queue_bypassed"]["report_sha256"]
+    )
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, route
+        summary_j = responses["/api/v1/radar/summary"].json()
+        engines_j = responses["/api/v1/radar/engines"].json()["engines"]
+        reth_j = responses["/api/v1/radar/reth-burn"].json()
+
+        key = "reth_saturn_exit_settlement_forecast"
+        assert summary_j[key] == engines_j[key] == reth_j[key]
+        sec = reth_j[key]
+        assert sec["available"] is True
+        assert sec["schema"] == SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA
+        assert sec["block_number"] == 26_759_161
+        assert sec["abi_version"] == SATURN_EXIT_FORECAST_ABI_V14
+        assert sec["immediately_burnable_eth_wei"] == "59063753772"
+        assert sec["total_exiting_validator_count"] == 69
+        assert sec["total_exiting_to_user_eth_wei"] == str(1_932 * 10**18)
+        assert sec["aggregate_bypasses_deposit_pool_queue"] is True
+        assert sec["no_exclusive_window_epochs"] == 1_575
+        assert sec["no_exclusive_window_seconds"] == 604_800
+        assert sec["shadow_only"] is True
+        assert sec["observation_only"] is True
+        assert sec["rpc_cost_usd_micros"] == 0
+        assert sec["execution_eligible"] is False
+        assert sec["release_permitted"] is False
+        assert sec["promotion_evaluated"] is False
+        assert sec["counts_toward_direct_5bps_gate"] is False
+
+    # 2. Alternate variants serve 6/6 HTTP 200 cleanly.
+    for variant_name, expected_abi, expected_bypass in (
+        ("upgraded_v141_gloas_partial_sweep", SATURN_EXIT_FORECAST_ABI_UPGRADED, False),
+        ("rpip71_zero_target_full_sweep", SATURN_EXIT_FORECAST_ABI_V14, False),
+        ("mixed_zero_exiting_megapool", SATURN_EXIT_FORECAST_ABI_V14, True),
+    ):
+        fp = tmp_path / f"saturn_exit_forecast_{variant_name}.json"
+        fp.write_bytes(canonical_json(forecast_samples[variant_name]))
+        out_var = tmp_path / f"radar-w62-e2e-{variant_name}"
+        radar_cli.run_radar(
+            mode="synthetic",
+            out_dir=out_var,
+            now_ms=NOW_MS,
+            bench_iters=5,
+            reth_saturn_exit_settlement_forecast_json=fp,
+        )
+        with _radar_client(tmp_path, out_var) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 200, (variant_name, route)
+            summary_v = client.get("/api/v1/radar/summary").json()
+            engines_v = client.get("/api/v1/radar/engines").json()["engines"]
+            reth_v = client.get("/api/v1/radar/reth-burn").json()
+            assert (
+                summary_v["reth_saturn_exit_settlement_forecast"]
+                == engines_v["reth_saturn_exit_settlement_forecast"]
+                == reth_v["reth_saturn_exit_settlement_forecast"]
+            )
+            vsec = reth_v["reth_saturn_exit_settlement_forecast"]
+            assert vsec["abi_version"] == expected_abi
+            assert vsec["aggregate_bypasses_deposit_pool_queue"] is expected_bypass
+            assert vsec["capture_mode"] == SATURN_EXIT_FORECAST_CAPTURE_OFFLINE
+
+    # 3. Legacy 40-key bundle omitting 32nd serves 6/6 HTTP 200 cleanly without 32nd key.
+    run_legacy = tmp_path / "radar-w62-legacy-40key"
+    radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_legacy,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_burnable_collateral_regime_json=burnable_path,
+    )
+    with _radar_client(tmp_path, run_legacy) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_leg = client.get("/api/v1/radar/reth-burn").json()
+        assert "reth_burnable_collateral_regime" in reth_leg
+        assert "reth_saturn_exit_settlement_forecast" not in reth_leg
+
+    # 4. Explicit unavailable sentinel serves 6/6 HTTP 200 normalized via empty builder.
+    unavail_report = _v2_report()
+    unavail_report["reth_saturn_exit_settlement_forecast"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    unavail_dir, _ = _write_radar_bundle(tmp_path / "radar-w62-unavail", unavail_report)
+    with _radar_client(tmp_path, unavail_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_unavail = client.get("/api/v1/radar/reth-burn").json()
+        unavail_sec = reth_unavail["reth_saturn_exit_settlement_forecast"]
+        assert unavail_sec["available"] is False
+        assert unavail_sec["report_sha256"] is None
+        assert unavail_sec["abi_version"] is None
+        assert set(unavail_sec) == _SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS
+
+    # Direct builder roundtrip verifies normalized keyset.
+    built = _build_reth_saturn_exit_settlement_forecast(_W62_LIVE_EXIT_FORECAST)
+    assert built == _W62_LIVE_EXIT_FORECAST
+
+
+@pytest.mark.parametrize("case", sorted(WAVE62_SATURN_EXIT_SETTLEMENT_FORECAST_CORRUPT_CASES))
+def test_wave62_saturn_exit_settlement_forecast_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Manifest-resealed semantic tampers on 32nd MUST return HTTP 503 across all 6 routes."""
+    assert len(WAVE62_SATURN_EXIT_SETTLEMENT_FORECAST_CORRUPT_CASES) >= 40
+    corrupt_sec = WAVE62_SATURN_EXIT_SETTLEMENT_FORECAST_CORRUPT_CASES[case]
+    report = _v2_report()
+    report["reth_saturn_exit_settlement_forecast"] = corrupt_sec
+    manifest_overrides: dict[str, Any] = {}
+    if isinstance(corrupt_sec.get("report_sha256"), str):
+        manifest_overrides["reth_saturn_exit_settlement_forecast_sha256"] = corrupt_sec[
+            "report_sha256"
+        ]
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w62-exit-forecast-{case}",
+        report,
+        manifest_overrides=manifest_overrides,
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503, (case, route)
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave62_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
+    tmp_path: Path,
+) -> None:
+    """Raw un-resealed tampers & manifest digest mismatches on 32nd fail closed 6/6."""
+    report = _v2_report()
+    report["reth_saturn_exit_settlement_forecast"] = copy.deepcopy(_W62_LIVE_EXIT_FORECAST)
+    base_manifest = {
+        "reth_saturn_exit_settlement_forecast_sha256": _W62_LIVE_EXIT_FORECAST["report_sha256"],
+    }
+
+    # 1. Raw un-resealed tamper on aggregate_bypasses_deposit_pool_queue.
+    run_raw, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w62-raw",
+        report,
+        manifest_overrides=base_manifest,
+    )
+    raw_bytes = (run_raw / "radar_report.json").read_bytes()
+    tampered = raw_bytes.replace(
+        b'"aggregate_bypasses_deposit_pool_queue":true',
+        b'"aggregate_bypasses_deposit_pool_queue":false',
+    )
+    assert tampered != raw_bytes
+    (run_raw / "radar_report.json").write_bytes(tampered)
+    with _radar_client(tmp_path, run_raw) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 503, route
+
+    # 2. Manifest 32nd SHA-256 mismatch with valid report body.
+    run_bad_sha, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w62-manifest-sha",
+        report,
+        manifest_overrides={"reth_saturn_exit_settlement_forecast_sha256": "f" * 64},
+    )
+    with _radar_client(tmp_path, run_bad_sha) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 503, route
+
+    # 3. Manifest declares 32nd SHA-256 when section is absent from radar_report.json.
+    run_orphan_sha, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w62-orphan-sha",
+        _v2_report(),
+        manifest_overrides=base_manifest,
+    )
+    with _radar_client(tmp_path, run_orphan_sha) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 503, route

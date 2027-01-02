@@ -2434,6 +2434,83 @@ const burnableCollateralRegimeSectionKeysWithMinDualLeg = [
   "min_dual_leg_reth_wei",
 ];
 const maxMinDualLegRethWei = 100n * 10n ** 18n;
+const saturnExitSettlementForecastSchema = "oasis.reth-saturn-exit-settlement-forecast.v1";
+const saturnExitSettlementForecastCaptureModes = new Set([
+  "offline_snapshot",
+  "live_el_probe",
+]);
+const saturnExitSettlementForecastAbiVersions = new Set([
+  "v1.4_6arg",
+  "upgraded_check_v141_gloas_abi",
+]);
+const saturnExitSettlementForecastLiveRequests = 3;
+const saturnExitSettlementForecastEpochSeconds = 384;
+const saturnExitSettlementForecastMaxDelayEpochs = 1_000_000;
+const saturnExitSettlementForecastMaxDissolveSeconds = 3_153_600_000;
+const saturnExitSettlementForecastMaxMegapools = 256;
+const saturnExitSettlementForecastMaxValidatorsPerMp = 10_000;
+const saturnExitSettlementForecastValDepositWei = 32n * 1_000_000_000_000_000_000n;
+const canonicalUtcStrPattern = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
+const saturnExitSettlementForecastEmptyNonAuthFields = [
+  "schema",
+  "report_sha256",
+  "forecast_binding_sha256",
+  "capture_mode",
+  "block_number",
+  "block_hash",
+  "abi_version",
+  "el_requests_used",
+  "rpc_cost_usd_micros",
+  "target_collateral_rate_wad",
+  "target_collateral_eth_wei",
+  "reth_contract_eth_balance_wei",
+  "deposit_pool_excess_balance_wei",
+  "immediately_burnable_eth_wei",
+  "collateral_shortfall_eth_wei",
+  "reth_total_collateral_conservation_verified",
+  "buffer_accepts_direct_retention",
+  "deposit_pool_balance_wei",
+  "deposit_pool_node_balance_wei",
+  "minipool_queue_effective_capacity_wei",
+  "requested_total_wei",
+  "queue_total_demand_wei",
+  "queue_deficit_to_excess_wei",
+  "deposit_pool_excess_identity_verified",
+  "deposit_pool_is_queue_locked",
+  "tracked_megapool_count",
+  "megapools_with_exiting_validators",
+  "total_active_validator_count",
+  "total_exiting_validator_count",
+  "total_locked_validator_count",
+  "total_exiting_to_user_eth_wei",
+  "total_exiting_to_node_eth_wei",
+  "total_exiting_debt_repaid_eth_wei",
+  "aggregate_retained_burnable_eth_wei",
+  "aggregate_swept_to_deposit_pool_eth_wei",
+  "remaining_collateral_shortfall_after_exits_wei",
+  "aggregate_bypasses_deposit_pool_queue",
+  "dual_deep_2tx_zone_megapool_count",
+  "ekubo_direct_zone_megapool_count",
+  "below_min_profitable_megapool_count",
+  "no_exclusive_window_epochs",
+  "no_exclusive_window_seconds",
+  "shortfall_delay_epochs",
+  "time_before_dissolve_seconds",
+  "earliest_cl_megapool",
+  "earliest_cl_unlock_utc",
+  "earliest_cl_seconds_until_unlock",
+  "shadow_only",
+  "observation_only",
+];
+const saturnExitSettlementForecastSectionKeys = [
+  "available",
+  ...saturnExitSettlementForecastEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const saturnExitSettlementForecastSectionKeySet = new Set(saturnExitSettlementForecastSectionKeys);
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -2526,6 +2603,35 @@ function formatWeiToEth6(weiStr) {
     .toString()
     .padStart(6, "0");
   return `${whole.toString()}.${frac}`;
+}
+
+function formatWeiToEth6Grouped(weiStr) {
+  const wei = BigInt(weiStr);
+  const whole = wei / 1_000_000_000_000_000_000n;
+  const frac = ((wei % 1_000_000_000_000_000_000n) / 1_000_000_000_000n)
+    .toString()
+    .padStart(6, "0");
+  return `${fmtInt(whole.toString())}.${frac}`;
+}
+
+function formatWadPct2(wadStr) {
+  const bps = (BigInt(wadStr) * 10_000n) / liveDepositRegimeWad;
+  const whole = bps / 100n;
+  const frac = (bps % 100n).toString().padStart(2, "0");
+  return `${whole.toString()}.${frac}%`;
+}
+
+function formatNoExclusiveDuration(secs) {
+  if (secs > 0 && secs % 86_400 === 0) {
+    return `${fmtInt(secs / 86_400)}d`;
+  }
+  return formatCountdownSeconds(secs);
+}
+
+function isCanonicalUtcStr(value) {
+  if (typeof value !== "string" || !canonicalUtcStrPattern.test(value)) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString().replace(".000Z", "Z") === value;
 }
 
 function formatWeiExactOrEth6(weiStr) {
@@ -10875,6 +10981,242 @@ function isValidBurnableCollateralRegime(section) {
   );
 }
 
+function isValidSaturnExitSettlementForecast(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => saturnExitSettlementForecastSectionKeySet.has(key)) &&
+      saturnExitSettlementForecastEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, saturnExitSettlementForecastSectionKeys)) return false;
+  if (
+    section.schema !== saturnExitSettlementForecastSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.forecast_binding_sha256 !== "string" ||
+    !sha256Pattern.test(section.forecast_binding_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.capture_mode !== "string" ||
+    !saturnExitSettlementForecastCaptureModes.has(section.capture_mode) ||
+    !isNonNegSafeInt(section.el_requests_used) ||
+    !isPosSafeInt(section.block_number) ||
+    typeof section.block_hash !== "string" ||
+    !liveDepositRegimeLowerHash32Pattern.test(section.block_hash) ||
+    section.block_hash === liveDepositRegimeZeroHash32 ||
+    typeof section.abi_version !== "string" ||
+    !saturnExitSettlementForecastAbiVersions.has(section.abi_version)
+  ) {
+    return false;
+  }
+  if (section.capture_mode === "offline_snapshot") {
+    if (section.el_requests_used !== 0) return false;
+  } else if (section.el_requests_used !== saturnExitSettlementForecastLiveRequests) {
+    return false;
+  }
+
+  if (
+    !isUintStr(section.target_collateral_rate_wad) ||
+    !isUintStr(section.target_collateral_eth_wei) ||
+    !isUintStr(section.reth_contract_eth_balance_wei) ||
+    !isUintStr(section.deposit_pool_excess_balance_wei) ||
+    !isUintStr(section.immediately_burnable_eth_wei) ||
+    !isUintStr(section.collateral_shortfall_eth_wei) ||
+    section.reth_total_collateral_conservation_verified !== true ||
+    typeof section.buffer_accepts_direct_retention !== "boolean"
+  ) {
+    return false;
+  }
+  const targetRate = BigInt(section.target_collateral_rate_wad);
+  const targetEth = BigInt(section.target_collateral_eth_wei);
+  const rethBal = BigInt(section.reth_contract_eth_balance_wei);
+  const dpExcess = BigInt(section.deposit_pool_excess_balance_wei);
+  const immBurn = BigInt(section.immediately_burnable_eth_wei);
+  const shortfall = BigInt(section.collateral_shortfall_eth_wei);
+  if (
+    targetRate > liveDepositRegimeWad ||
+    targetEth > liveDepositRegimeUint256Max ||
+    rethBal > liveDepositRegimeUint256Max ||
+    dpExcess > liveDepositRegimeUint256Max ||
+    immBurn > liveDepositRegimeUint256Max ||
+    shortfall > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  if (targetRate === 0n && targetEth !== 0n) return false;
+  const expectedShortfall = targetEth > rethBal ? targetEth - rethBal : 0n;
+  if (
+    immBurn !== rethBal + dpExcess ||
+    shortfall !== expectedShortfall ||
+    section.buffer_accepts_direct_retention !== (shortfall > 0n)
+  ) {
+    return false;
+  }
+
+  if (
+    !isUintStr(section.deposit_pool_balance_wei) ||
+    (section.deposit_pool_node_balance_wei !== null &&
+      !isUintStr(section.deposit_pool_node_balance_wei)) ||
+    !isUintStr(section.minipool_queue_effective_capacity_wei) ||
+    !isUintStr(section.requested_total_wei) ||
+    !isUintStr(section.queue_total_demand_wei) ||
+    !isUintStr(section.queue_deficit_to_excess_wei) ||
+    section.deposit_pool_excess_identity_verified !== true ||
+    typeof section.deposit_pool_is_queue_locked !== "boolean"
+  ) {
+    return false;
+  }
+  const dpBal = BigInt(section.deposit_pool_balance_wei);
+  const dpNode =
+    section.deposit_pool_node_balance_wei === null
+      ? null
+      : BigInt(section.deposit_pool_node_balance_wei);
+  const mqCap = BigInt(section.minipool_queue_effective_capacity_wei);
+  const reqTotal = BigInt(section.requested_total_wei);
+  const qDemand = BigInt(section.queue_total_demand_wei);
+  const qDeficit = BigInt(section.queue_deficit_to_excess_wei);
+  if (
+    dpBal > liveDepositRegimeUint256Max ||
+    (dpNode !== null && dpNode > liveDepositRegimeUint256Max) ||
+    mqCap > liveDepositRegimeUint256Max ||
+    reqTotal > liveDepositRegimeUint256Max ||
+    qDemand > liveDepositRegimeUint256Max ||
+    qDeficit > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  const expectedDpExcess = dpBal > qDemand ? dpBal - qDemand : 0n;
+  const expectedQDeficit = qDemand > dpBal ? qDemand - dpBal : 0n;
+  if (
+    qDemand !== mqCap + reqTotal ||
+    dpExcess !== expectedDpExcess ||
+    qDeficit !== expectedQDeficit ||
+    section.deposit_pool_is_queue_locked !== (dpExcess === 0n && qDemand > 0n)
+  ) {
+    return false;
+  }
+
+  if (
+    !isNonNegSafeInt(section.tracked_megapool_count) ||
+    section.tracked_megapool_count > saturnExitSettlementForecastMaxMegapools ||
+    !isNonNegSafeInt(section.megapools_with_exiting_validators) ||
+    section.megapools_with_exiting_validators > section.tracked_megapool_count ||
+    !isNonNegSafeInt(section.total_active_validator_count) ||
+    section.total_active_validator_count >
+      section.tracked_megapool_count * saturnExitSettlementForecastMaxValidatorsPerMp ||
+    !isNonNegSafeInt(section.total_exiting_validator_count) ||
+    section.total_exiting_validator_count > section.total_active_validator_count ||
+    !isNonNegSafeInt(section.total_locked_validator_count) ||
+    section.total_locked_validator_count > section.total_active_validator_count ||
+    (section.megapools_with_exiting_validators > 0) !==
+      (section.total_exiting_validator_count > 0) ||
+    section.total_exiting_validator_count < section.megapools_with_exiting_validators
+  ) {
+    return false;
+  }
+
+  if (
+    !isUintStr(section.total_exiting_to_user_eth_wei) ||
+    !isUintStr(section.total_exiting_to_node_eth_wei) ||
+    !isUintStr(section.total_exiting_debt_repaid_eth_wei) ||
+    !isUintStr(section.aggregate_retained_burnable_eth_wei) ||
+    !isUintStr(section.aggregate_swept_to_deposit_pool_eth_wei) ||
+    !isUintStr(section.remaining_collateral_shortfall_after_exits_wei) ||
+    typeof section.aggregate_bypasses_deposit_pool_queue !== "boolean"
+  ) {
+    return false;
+  }
+  const toUser = BigInt(section.total_exiting_to_user_eth_wei);
+  const toNode = BigInt(section.total_exiting_to_node_eth_wei);
+  const debtRepaid = BigInt(section.total_exiting_debt_repaid_eth_wei);
+  const aggRetained = BigInt(section.aggregate_retained_burnable_eth_wei);
+  const aggSwept = BigInt(section.aggregate_swept_to_deposit_pool_eth_wei);
+  const remShortfall = BigInt(section.remaining_collateral_shortfall_after_exits_wei);
+  if (
+    toUser > liveDepositRegimeUint256Max ||
+    toNode > liveDepositRegimeUint256Max ||
+    debtRepaid > liveDepositRegimeUint256Max ||
+    aggRetained > liveDepositRegimeUint256Max ||
+    aggSwept > liveDepositRegimeUint256Max ||
+    remShortfall > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  const expectedRetained = toUser < shortfall ? toUser : shortfall;
+  if (
+    toUser + toNode !==
+      BigInt(section.total_exiting_validator_count) * saturnExitSettlementForecastValDepositWei ||
+    debtRepaid > toUser ||
+    aggRetained + aggSwept !== toUser ||
+    aggRetained !== expectedRetained ||
+    remShortfall !== shortfall - aggRetained ||
+    section.aggregate_bypasses_deposit_pool_queue !== (aggSwept === 0n && toUser > 0n)
+  ) {
+    return false;
+  }
+
+  if (
+    !isNonNegSafeInt(section.dual_deep_2tx_zone_megapool_count) ||
+    !isNonNegSafeInt(section.ekubo_direct_zone_megapool_count) ||
+    !isNonNegSafeInt(section.below_min_profitable_megapool_count) ||
+    section.dual_deep_2tx_zone_megapool_count +
+      section.ekubo_direct_zone_megapool_count +
+      section.below_min_profitable_megapool_count !== section.tracked_megapool_count
+  ) {
+    return false;
+  }
+
+  if (
+    !isNonNegSafeInt(section.no_exclusive_window_epochs) ||
+    section.no_exclusive_window_epochs > saturnExitSettlementForecastMaxDelayEpochs ||
+    !isNonNegSafeInt(section.no_exclusive_window_seconds) ||
+    section.no_exclusive_window_seconds !==
+      section.no_exclusive_window_epochs * saturnExitSettlementForecastEpochSeconds ||
+    !isNonNegSafeInt(section.shortfall_delay_epochs) ||
+    section.shortfall_delay_epochs > saturnExitSettlementForecastMaxDelayEpochs ||
+    !isNonNegSafeInt(section.time_before_dissolve_seconds) ||
+    section.time_before_dissolve_seconds > saturnExitSettlementForecastMaxDissolveSeconds
+  ) {
+    return false;
+  }
+
+  if (section.earliest_cl_megapool === null) {
+    if (
+      section.earliest_cl_unlock_utc !== null ||
+      section.earliest_cl_seconds_until_unlock !== null
+    ) {
+      return false;
+    }
+  } else if (
+    section.tracked_megapool_count < 1 ||
+    typeof section.earliest_cl_megapool !== "string" ||
+    !burnableCollateralLowerAddrPattern.test(section.earliest_cl_megapool) ||
+    section.earliest_cl_megapool === burnableCollateralZeroAddress ||
+    !isCanonicalUtcStr(section.earliest_cl_unlock_utc) ||
+    !isNonNegSafeInt(section.earliest_cl_seconds_until_unlock)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -10905,6 +11247,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_saturn_joint_watch", isValidSaturnJointWatch],
     ["reth_live_deposit_regime", isValidLiveDepositRegime],
     ["reth_burnable_collateral_regime", isValidBurnableCollateralRegime],
+    ["reth_saturn_exit_settlement_forecast", isValidSaturnExitSettlementForecast],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -11375,6 +11718,7 @@ function renderRethBurn(rethBurn) {
   const sjw = rethBurn.reth_saturn_joint_watch ?? null;
   const ldr = rethBurn.reth_live_deposit_regime ?? null;
   const bcr = rethBurn.reth_burnable_collateral_regime ?? null;
+  const esf = rethBurn.reth_saturn_exit_settlement_forecast ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -11403,7 +11747,8 @@ function renderRethBurn(rethBurn) {
     sebw?.available ||
     sjw?.available ||
     ldr?.available ||
-    bcr?.available
+    bcr?.available ||
+    esf?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -12134,6 +12479,34 @@ function renderRethBurn(rethBurn) {
       {
         label: "Burnable Collateral Regime (Tick-Gas / Frontier / Rust / Safety)",
         value: `tick_gas=${tickGasText} · 0d=${fmtInt(bcr.ekubo_0d_gas)}/${fmtInt(bcr.wsteth_two_hop_0d_gas)}/${fmtInt(bcr.sequential_2tx_gas)} · frontier=${fmtInt(bcr.size_count)}x${fmtInt(bcr.base_fee_count)}=${fmtInt(bcr.frontier_cell_count)} (2tx=${fmtInt(bcr.dual_2tx_winning_frontier_cell_count)}, ek=${fmtInt(bcr.ekubo_winning_frontier_cell_count)}, ws=${fmtInt(bcr.wsteth_winning_frontier_cell_count)}, none=${fmtInt(bcr.unprofitable_frontier_cell_count)}) · ${bcr.compute_backend} ${fmtInt(bcr.rust_eval_elapsed_us)} µs (parity=${bcr.python_parity_verified}) · USD 0 · observation_only=${bcr.observation_only}`,
+      },
+    );
+  }
+  if (esf?.available) {
+    const esfAbiLabel = esf.abi_version === "v1.4_6arg"
+      ? "v1.4 6-arg"
+      : "UPGRADED v1.4.1 Gloas CHECK";
+    const esfQueueStatus = esf.aggregate_bypasses_deposit_pool_queue
+      ? "QUEUE BYPASSED"
+      : BigInt(esf.aggregate_swept_to_deposit_pool_eth_wei) > 0n
+        ? "QUEUE SWEEP"
+        : "NO EXITING PRINCIPAL";
+    const esfNoExDuration = formatNoExclusiveDuration(esf.no_exclusive_window_seconds);
+    const esfEarliestUnlock = esf.earliest_cl_megapool !== null
+      ? `${short(esf.earliest_cl_megapool, 12)} @ ${esf.earliest_cl_unlock_utc} (${formatCountdownSeconds(esf.earliest_cl_seconds_until_unlock)})`
+      : "none (EL-only)";
+    statsCards.push(
+      {
+        label: "Saturn-1 Exit-Settlement Forecast (Exiting Principal / Validators / 2-Tx Zone)",
+        value: `${formatWeiToEth6Grouped(esf.total_exiting_to_user_eth_wei)} ETH toUser (${formatWeiToEth6Grouped(esf.total_exiting_to_node_eth_wei)} ETH toNode, debt_repaid=${formatWeiExactOrEth6(esf.total_exiting_debt_repaid_eth_wei)}) · ${fmtInt(esf.total_exiting_validator_count)} exiting / ${fmtInt(esf.total_active_validator_count)} active across ${fmtInt(esf.megapools_with_exiting_validators)}/${fmtInt(esf.tracked_megapool_count)} Megapools · ${fmtInt(esf.dual_deep_2tx_zone_megapool_count)}/${fmtInt(esf.tracked_megapool_count)} 2-tx zone (ekubo=${fmtInt(esf.ekubo_direct_zone_megapool_count)}, below=${fmtInt(esf.below_min_profitable_megapool_count)})`,
+      },
+      {
+        label: "Saturn-1 Exit-Settlement Forecast (Target Collateral Buffer vs DepositPool Queue)",
+        value: `shortfall=${formatWeiToEth6Grouped(esf.collateral_shortfall_eth_wei)} ETH (target ${formatWadPct2(esf.target_collateral_rate_wad)}=${formatWeiToEth6Grouped(esf.target_collateral_eth_wei)} ETH, rem_after_exits=${formatWeiToEth6Grouped(esf.remaining_collateral_shortfall_after_exits_wei)} ETH, retained=${formatWeiToEth6Grouped(esf.aggregate_retained_burnable_eth_wei)} ETH, swept=${formatWeiToEth6Grouped(esf.aggregate_swept_to_deposit_pool_eth_wei)} ETH) vs queue_demand=${formatWeiToEth6Grouped(esf.queue_total_demand_wei)} ETH (${esfQueueStatus}, dp_bal=${formatWeiToEth6Grouped(esf.deposit_pool_balance_wei)} ETH, deficit=${formatWeiToEth6Grouped(esf.queue_deficit_to_excess_wei)} ETH, queue_locked=${esf.deposit_pool_is_queue_locked}) · burnable_now=${formatWeiExactOrEth6(esf.immediately_burnable_eth_wei)}`,
+      },
+      {
+        label: "Saturn-1 Exit-Settlement Forecast (ABI / NO-Exclusive Window / CL Unlock / Safety)",
+        value: `ABI=${esfAbiLabel} · NO-exclusive=${fmtInt(esf.no_exclusive_window_epochs)} epochs / ${esfNoExDuration} (shortfall_delay=${fmtInt(esf.shortfall_delay_epochs)} epochs) · earliest_unlock=${esfEarliestUnlock} · blk ${fmtInt(esf.block_number)} · reqs=${fmtInt(esf.el_requests_used)} (${esf.capture_mode}) · USD 0 · observation_only=${esf.observation_only}`,
       },
     );
   }
@@ -13960,6 +14333,79 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Saturn-1 Burnable Collateral Regime: Not loaded");
       tableRows.push([
         esc("Burnable Collateral Regime"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (esf?.available) {
+      const esfAbiLabel = esf.abi_version === "v1.4_6arg"
+        ? "v1.4 6-arg"
+        : "UPGRADED v1.4.1 Gloas CHECK";
+      const esfQueueBadge = esf.aggregate_bypasses_deposit_pool_queue
+        ? "QUEUE BYPASSED"
+        : BigInt(esf.aggregate_swept_to_deposit_pool_eth_wei) > 0n
+          ? "QUEUE SWEEP"
+          : "NO EXITING PRINCIPAL";
+      const esfNoExDuration = formatNoExclusiveDuration(esf.no_exclusive_window_seconds);
+      const esfNodeBalDetail = esf.deposit_pool_node_balance_wei !== null
+        ? `${formatWeiToEth6Grouped(esf.deposit_pool_node_balance_wei)} ETH`
+        : "n/a";
+      const esfEarliestUnlockDetail = esf.earliest_cl_megapool !== null
+        ? `${short(esf.earliest_cl_megapool, 12)} @ ${esf.earliest_cl_unlock_utc} (${formatCountdownSeconds(esf.earliest_cl_seconds_until_unlock)})`
+        : "none (EL-only)";
+      const esfPrincipalText = [
+        `blk=${fmtInt(esf.block_number)}`,
+        `ABI=${esfAbiLabel}`,
+        `exiting_toUser=${formatWeiToEth6Grouped(esf.total_exiting_to_user_eth_wei)} ETH (${fmtInt(esf.total_exiting_validator_count)} exiting / ${fmtInt(esf.total_active_validator_count)} active across ${fmtInt(esf.megapools_with_exiting_validators)}/${fmtInt(esf.tracked_megapool_count)} Megapools, ${fmtInt(esf.dual_deep_2tx_zone_megapool_count)}/${fmtInt(esf.tracked_megapool_count)} 2-tx zone)`,
+        `retained=${formatWeiToEth6Grouped(esf.aggregate_retained_burnable_eth_wei)} ETH`,
+        `swept=${formatWeiToEth6Grouped(esf.aggregate_swept_to_deposit_pool_eth_wei)} ETH`,
+        `shortfall=${formatWeiToEth6Grouped(esf.collateral_shortfall_eth_wei)} ETH -> rem=${formatWeiToEth6Grouped(esf.remaining_collateral_shortfall_after_exits_wei)} ETH (target=${formatWadPct2(esf.target_collateral_rate_wad)} / ${formatWeiToEth6Grouped(esf.target_collateral_eth_wei)} ETH)`,
+        `burnable_now=${formatWeiExactOrEth6(esf.immediately_burnable_eth_wei)} (0-wei conservation=${esf.reth_total_collateral_conservation_verified})`,
+      ].join(" · ");
+      const esfQueueTimingText = [
+        `queue_demand=${formatWeiToEth6Grouped(esf.queue_total_demand_wei)} ETH (mq=${formatWeiToEth6Grouped(esf.minipool_queue_effective_capacity_wei)} ETH, req=${formatWeiToEth6Grouped(esf.requested_total_wei)} ETH)`,
+        `dp_bal=${formatWeiToEth6Grouped(esf.deposit_pool_balance_wei)} ETH (excess=${formatWeiExactOrEth6(esf.deposit_pool_excess_balance_wei)}, node=${esfNodeBalDetail}, deficit=${formatWeiToEth6Grouped(esf.queue_deficit_to_excess_wei)} ETH, queue_locked=${esf.deposit_pool_is_queue_locked}, dp_excess_id=${esf.deposit_pool_excess_identity_verified})`,
+        `NO-exclusive=${fmtInt(esf.no_exclusive_window_epochs)} epochs / ${esfNoExDuration} (shortfall_delay=${fmtInt(esf.shortfall_delay_epochs)} epochs, dissolve=${formatNoExclusiveDuration(esf.time_before_dissolve_seconds)})`,
+        `earliest_unlock=${esfEarliestUnlockDetail}`,
+        `reqs=${fmtInt(esf.el_requests_used)} (${esf.capture_mode})`,
+        "USD 0",
+        `observation_only=${esf.observation_only}`,
+      ].join(" · ");
+      detailLines.push(
+        `Saturn-1 Exit-Settlement Forecast [${shadowNonDirectBadge}] · ${esfPrincipalText} · sha256=${short(esf.report_sha256, 12)}`
+      );
+      detailLines.push(
+        `Saturn-1 Exit-Settlement Queue & Timing: ${esfQueueTimingText} · binding=${short(esf.forecast_binding_sha256, 12)}`
+      );
+      tableRows.push(
+        [
+          esc("Saturn-1 Exit-Settlement Forecast (Principal / Target Buffer / ABI)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(esfAbiLabel),
+            badgeHtml(esfQueueBadge),
+            badgeHtml(`0-wei conservation=${esf.reth_total_collateral_conservation_verified}`),
+            badgeHtml(`burnable=${formatWeiExactOrEth6(esf.immediately_burnable_eth_wei)}`),
+          ].join(" "),
+          `${esc(esfPrincipalText)} · ${digestHtml(esf.report_sha256)}`,
+        ],
+        [
+          esc("Saturn-1 Exit-Settlement Forecast (DepositPool Queue / NO-Exclusive Timing)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`2-tx=${fmtInt(esf.dual_deep_2tx_zone_megapool_count)}/${fmtInt(esf.tracked_megapool_count)}`),
+            badgeHtml(`NO-excl=${fmtInt(esf.no_exclusive_window_epochs)} epochs / ${esfNoExDuration}`),
+            badgeHtml(`queue_locked=${esf.deposit_pool_is_queue_locked}`),
+            badgeHtml("USD 0"),
+          ].join(" "),
+          `${esc(esfQueueTimingText)} · binding ${digestHtml(esf.forecast_binding_sha256)}`,
+        ],
+      );
+    } else if (esf !== null) {
+      detailLines.push("Saturn-1 Exit-Settlement Forecast: Not loaded");
+      tableRows.push([
+        esc("Saturn-1 Exit-Settlement Forecast"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);

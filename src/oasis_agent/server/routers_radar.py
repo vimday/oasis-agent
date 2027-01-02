@@ -8,6 +8,7 @@ import re
 import stat
 from collections import Counter
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Any
@@ -158,6 +159,39 @@ from ..fastpath.reth_saturn_el_balance_watch import (
     determine_el_watch_verdict,
     verify_saturn_el_balance_watch_report,
 )
+from ..fastpath.reth_saturn_exit_settlement import (
+    ABI_VERSION_SET as _SATURN_EXIT_FORECAST_ABI_VERSIONS,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    CAPTURE_MODE_OFFLINE_SNAPSHOT as _SATURN_EXIT_FORECAST_CAPTURE_OFFLINE,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    CAPTURE_MODES as _SATURN_EXIT_FORECAST_CAPTURE_MODES,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    EPOCH_SECONDS as _SATURN_EXIT_FORECAST_EPOCH_SECONDS,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    EXIT_SETTLEMENT_FORECAST_SCHEMA as _SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    LIVE_FORECAST_EXPECTED_REQUESTS as _SATURN_EXIT_FORECAST_LIVE_REQUESTS,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    MAX_DELAY_EPOCHS as _SATURN_EXIT_FORECAST_MAX_DELAY_EPOCHS,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    MAX_DISSOLVE_SECONDS as _SATURN_EXIT_FORECAST_MAX_DISSOLVE_SECONDS,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    UINT64_MAX as _SATURN_EXIT_FORECAST_UINT64_MAX,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    UINT256_MAX as _SATURN_EXIT_FORECAST_UINT256_MAX,
+)
+from ..fastpath.reth_saturn_exit_settlement import (
+    VALIDATOR_DEPOSIT_BALANCE_WEI as _SATURN_EXIT_FORECAST_VAL_DEPOSIT_WEI,
+)
 from ..fastpath.reth_saturn_joint_watch import (
     JOINT_WATCH_SCHEMA as _SATURN_JOINT_WATCH_SCHEMA,
 )
@@ -208,6 +242,12 @@ from ..fastpath.reth_saturn_unlock_calendar import (
     MAX_MEGAPOOL_1D_GAS as _SATURN_CAL_MAX_MP_1D_GAS,
 )
 from ..fastpath.reth_saturn_unlock_calendar import (
+    MAX_TRACKED_MEGAPOOLS as _SATURN_EXIT_FORECAST_MAX_MEGAPOOLS,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    MAX_VALIDATORS_PER_MEGAPOOL as _SATURN_EXIT_FORECAST_MAX_VALIDATORS_PER_MP,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
     MILLIGWEI_WEI as _SATURN_CAL_MILLIGWEI_WEI,
 )
 from ..fastpath.reth_saturn_unlock_calendar import (
@@ -230,6 +270,15 @@ from ..fastpath.reth_saturn_unlock_calendar import (
 )
 from ..fastpath.reth_saturn_unlock_calendar import (
     UNLOCKED_LIFECYCLE_STATES as _SATURN_CAL_UNLOCKED_STATES,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    WAD as _SATURN_EXIT_FORECAST_WAD,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    ZERO_ADDRESS as _SATURN_EXIT_FORECAST_ZERO_ADDRESS,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    ZERO_HASH32 as _SATURN_EXIT_FORECAST_ZERO_HASH32,
 )
 from ..fastpath.reth_saturn_unlock_calendar import (
     ZERO_PUBKEY48 as _SATURN_CAL_ZERO_PUBKEY48,
@@ -264,6 +313,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CANONICAL_UINT_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _CANONICAL_POS_UINT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 _CANONICAL_SIGNED_INT_STR_RE = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
+_CANONICAL_UTC_STR_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_ORACLE_SCHEMA = "oasis.reth-minipool-oracle-backtest.v1"
 _WSTETH_FORWARD_SCHEMA = "oasis.reth-wsteth-forward-replay.v1"
@@ -2295,6 +2345,67 @@ _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS = frozenset(
 _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG = (
     _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS | frozenset({"min_dual_leg_reth_wei"})
 )
+_SATURN_EXIT_SETTLEMENT_FORECAST_EMPTY_NON_AUTH_FIELDS = (
+    "schema",
+    "report_sha256",
+    "forecast_binding_sha256",
+    "capture_mode",
+    "block_number",
+    "block_hash",
+    "abi_version",
+    "el_requests_used",
+    "rpc_cost_usd_micros",
+    "target_collateral_rate_wad",
+    "target_collateral_eth_wei",
+    "reth_contract_eth_balance_wei",
+    "deposit_pool_excess_balance_wei",
+    "immediately_burnable_eth_wei",
+    "collateral_shortfall_eth_wei",
+    "reth_total_collateral_conservation_verified",
+    "buffer_accepts_direct_retention",
+    "deposit_pool_balance_wei",
+    "deposit_pool_node_balance_wei",
+    "minipool_queue_effective_capacity_wei",
+    "requested_total_wei",
+    "queue_total_demand_wei",
+    "queue_deficit_to_excess_wei",
+    "deposit_pool_excess_identity_verified",
+    "deposit_pool_is_queue_locked",
+    "tracked_megapool_count",
+    "megapools_with_exiting_validators",
+    "total_active_validator_count",
+    "total_exiting_validator_count",
+    "total_locked_validator_count",
+    "total_exiting_to_user_eth_wei",
+    "total_exiting_to_node_eth_wei",
+    "total_exiting_debt_repaid_eth_wei",
+    "aggregate_retained_burnable_eth_wei",
+    "aggregate_swept_to_deposit_pool_eth_wei",
+    "remaining_collateral_shortfall_after_exits_wei",
+    "aggregate_bypasses_deposit_pool_queue",
+    "dual_deep_2tx_zone_megapool_count",
+    "ekubo_direct_zone_megapool_count",
+    "below_min_profitable_megapool_count",
+    "no_exclusive_window_epochs",
+    "no_exclusive_window_seconds",
+    "shortfall_delay_epochs",
+    "time_before_dissolve_seconds",
+    "earliest_cl_megapool",
+    "earliest_cl_unlock_utc",
+    "earliest_cl_seconds_until_unlock",
+    "shadow_only",
+    "observation_only",
+)
+_SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_SATURN_EXIT_SETTLEMENT_FORECAST_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -2328,6 +2439,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_saturn_joint_watch",
     "reth_live_deposit_regime",
     "reth_burnable_collateral_regime",
+    "reth_saturn_exit_settlement_forecast",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -2496,6 +2608,12 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_burnable_collateral_regime" in engines:
         engines["reth_burnable_collateral_regime"] = _build_reth_burnable_collateral_regime(
             engines["reth_burnable_collateral_regime"]
+        )
+    if "reth_saturn_exit_settlement_forecast" in engines:
+        engines["reth_saturn_exit_settlement_forecast"] = (
+            _build_reth_saturn_exit_settlement_forecast(
+                engines["reth_saturn_exit_settlement_forecast"]
+            )
         )
     return engines
 
@@ -3506,6 +3624,27 @@ def _empty_reth_burnable_collateral_regime() -> dict[str, Any]:
         "release_permitted": False,
         "promotion_evaluated": False,
     }
+
+
+def _empty_reth_saturn_exit_settlement_forecast() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_SATURN_EXIT_SETTLEMENT_FORECAST_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _is_canonical_utc_str(value: object) -> bool:
+    if type(value) is not str or _CANONICAL_UTC_STR_RE.fullmatch(value) is None:
+        return False
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return False
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ") == value
 
 
 def _req_pos_uint_str(section: dict[str, Any], key: str, label: str) -> str:
@@ -13668,6 +13807,274 @@ def _build_reth_burnable_collateral_regime(raw: dict[str, Any]) -> dict[str, Any
     return normalized
 
 
+def _build_reth_saturn_exit_settlement_forecast(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_saturn_exit_settlement_forecast`` fail-closed."""
+    label = "reth_saturn_exit_settlement_forecast"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS) or any(
+            raw.get(field) is not None
+            for field in _SATURN_EXIT_SETTLEMENT_FORECAST_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_saturn_exit_settlement_forecast availability")
+        return _empty_reth_saturn_exit_settlement_forecast()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _SATURN_EXIT_SETTLEMENT_FORECAST_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("schema") != _SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    forecast_binding_sha256 = _req_sha256(raw, "forecast_binding_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    capture_mode = raw.get("capture_mode")
+    el_requests_used = _req_nonneg_int(raw, "el_requests_used", label)
+    if type(capture_mode) is not str or capture_mode not in _SATURN_EXIT_FORECAST_CAPTURE_MODES:
+        raise ValueError(f"{label}.capture_mode invalid")
+    if capture_mode == _SATURN_EXIT_FORECAST_CAPTURE_OFFLINE:
+        if el_requests_used != 0:
+            raise ValueError(f"{label} offline capture_mode requires el_requests_used == 0")
+    elif el_requests_used != _SATURN_EXIT_FORECAST_LIVE_REQUESTS:
+        raise ValueError(
+            f"{label} live capture_mode requires el_requests_used == "
+            f"{_SATURN_EXIT_FORECAST_LIVE_REQUESTS}"
+        )
+
+    block_number = _req_nonneg_int(raw, "block_number", label)
+    block_hash = raw.get("block_hash")
+    abi_version = raw.get("abi_version")
+    if (
+        block_number < 1
+        or block_number > _SATURN_EXIT_FORECAST_UINT64_MAX
+        or type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _SATURN_EXIT_FORECAST_ZERO_HASH32
+        or type(abi_version) is not str
+        or abi_version not in _SATURN_EXIT_FORECAST_ABI_VERSIONS
+    ):
+        raise ValueError(f"{label} block binding or abi_version invalid")
+
+    target_rate_s = _req_uint_str(raw, "target_collateral_rate_wad", label)
+    target_eth_s = _req_uint_str(raw, "target_collateral_eth_wei", label)
+    reth_bal_s = _req_uint_str(raw, "reth_contract_eth_balance_wei", label)
+    dp_excess_s = _req_uint_str(raw, "deposit_pool_excess_balance_wei", label)
+    imm_burn_s = _req_uint_str(raw, "immediately_burnable_eth_wei", label)
+    shortfall_s = _req_uint_str(raw, "collateral_shortfall_eth_wei", label)
+    conservation_verified = _req_bool(raw, "reth_total_collateral_conservation_verified", label)
+    buffer_accepts = _req_bool(raw, "buffer_accepts_direct_retention", label)
+
+    target_rate = int(target_rate_s, 10)
+    target_eth = int(target_eth_s, 10)
+    reth_bal = int(reth_bal_s, 10)
+    dp_excess = int(dp_excess_s, 10)
+    imm_burn = int(imm_burn_s, 10)
+    shortfall = int(shortfall_s, 10)
+    if (
+        target_rate > _SATURN_EXIT_FORECAST_WAD
+        or target_eth > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or reth_bal > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or dp_excess > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or imm_burn > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or shortfall > _SATURN_EXIT_FORECAST_UINT256_MAX
+    ):
+        raise ValueError(f"{label} collateral buffer numeric fields exceed bounds")
+    if target_rate == 0 and target_eth != 0:
+        raise ValueError(f"{label}.target_collateral_eth_wei must be 0 when target rate is 0")
+    if (
+        conservation_verified is not True
+        or imm_burn != reth_bal + dp_excess
+        or shortfall != max(0, target_eth - reth_bal)
+        or buffer_accepts is not (shortfall > 0)
+    ):
+        raise ValueError(f"{label} 0-wei collateral buffer / conservation invariant failed")
+
+    dp_bal_s = _req_uint_str(raw, "deposit_pool_balance_wei", label)
+    dp_node_s = _opt_uint_str(raw, "deposit_pool_node_balance_wei", label)
+    mq_cap_s = _req_uint_str(raw, "minipool_queue_effective_capacity_wei", label)
+    req_total_s = _req_uint_str(raw, "requested_total_wei", label)
+    q_demand_s = _req_uint_str(raw, "queue_total_demand_wei", label)
+    q_deficit_s = _req_uint_str(raw, "queue_deficit_to_excess_wei", label)
+    dp_excess_id_verified = _req_bool(raw, "deposit_pool_excess_identity_verified", label)
+    dp_is_queue_locked = _req_bool(raw, "deposit_pool_is_queue_locked", label)
+
+    dp_bal = int(dp_bal_s, 10)
+    dp_node = None if dp_node_s is None else int(dp_node_s, 10)
+    mq_cap = int(mq_cap_s, 10)
+    req_total = int(req_total_s, 10)
+    q_demand = int(q_demand_s, 10)
+    q_deficit = int(q_deficit_s, 10)
+    if (
+        dp_bal > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or (dp_node is not None and dp_node > _SATURN_EXIT_FORECAST_UINT256_MAX)
+        or mq_cap > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or req_total > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or q_demand > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or q_deficit > _SATURN_EXIT_FORECAST_UINT256_MAX
+    ):
+        raise ValueError(f"{label} deposit pool queue fields exceed uint256 max")
+    if (
+        dp_excess_id_verified is not True
+        or q_demand != mq_cap + req_total
+        or dp_excess != max(0, dp_bal - q_demand)
+        or q_deficit != max(0, q_demand - dp_bal)
+        or dp_is_queue_locked is not (dp_excess == 0 and q_demand > 0)
+    ):
+        raise ValueError(f"{label} 0-wei DepositPool queue demand / excess identity failed")
+
+    tracked_mps = _req_nonneg_int(raw, "tracked_megapool_count", label)
+    exiting_mps = _req_nonneg_int(raw, "megapools_with_exiting_validators", label)
+    total_active = _req_nonneg_int(raw, "total_active_validator_count", label)
+    total_exiting = _req_nonneg_int(raw, "total_exiting_validator_count", label)
+    total_locked = _req_nonneg_int(raw, "total_locked_validator_count", label)
+    if (
+        tracked_mps > _SATURN_EXIT_FORECAST_MAX_MEGAPOOLS
+        or exiting_mps > tracked_mps
+        or total_active > tracked_mps * _SATURN_EXIT_FORECAST_MAX_VALIDATORS_PER_MP
+        or total_exiting > total_active
+        or total_locked > total_active
+        or (exiting_mps > 0) != (total_exiting > 0)
+        or total_exiting < exiting_mps
+    ):
+        raise ValueError(f"{label} Megapool / validator count invariants failed")
+
+    to_user_s = _req_uint_str(raw, "total_exiting_to_user_eth_wei", label)
+    to_node_s = _req_uint_str(raw, "total_exiting_to_node_eth_wei", label)
+    debt_repaid_s = _req_uint_str(raw, "total_exiting_debt_repaid_eth_wei", label)
+    agg_retained_s = _req_uint_str(raw, "aggregate_retained_burnable_eth_wei", label)
+    agg_swept_s = _req_uint_str(raw, "aggregate_swept_to_deposit_pool_eth_wei", label)
+    rem_shortfall_s = _req_uint_str(raw, "remaining_collateral_shortfall_after_exits_wei", label)
+    agg_bypasses = _req_bool(raw, "aggregate_bypasses_deposit_pool_queue", label)
+
+    to_user = int(to_user_s, 10)
+    to_node = int(to_node_s, 10)
+    debt_repaid = int(debt_repaid_s, 10)
+    agg_retained = int(agg_retained_s, 10)
+    agg_swept = int(agg_swept_s, 10)
+    rem_shortfall = int(rem_shortfall_s, 10)
+    if (
+        to_user > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or to_node > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or debt_repaid > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or agg_retained > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or agg_swept > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or rem_shortfall > _SATURN_EXIT_FORECAST_UINT256_MAX
+    ):
+        raise ValueError(f"{label} exiting principal / retention fields exceed uint256 max")
+    if (
+        to_user + to_node != total_exiting * _SATURN_EXIT_FORECAST_VAL_DEPOSIT_WEI
+        or debt_repaid > to_user
+        or agg_retained + agg_swept != to_user
+        or agg_retained != min(to_user, shortfall)
+        or rem_shortfall != shortfall - agg_retained
+        or agg_bypasses is not (agg_swept == 0 and to_user > 0)
+    ):
+        raise ValueError(f"{label} exiting principal / retention / sweep invariants failed")
+
+    dual_2tx_mps = _req_nonneg_int(raw, "dual_deep_2tx_zone_megapool_count", label)
+    ekubo_mps = _req_nonneg_int(raw, "ekubo_direct_zone_megapool_count", label)
+    below_min_mps = _req_nonneg_int(raw, "below_min_profitable_megapool_count", label)
+    if dual_2tx_mps + ekubo_mps + below_min_mps != tracked_mps:
+        raise ValueError(f"{label} regime zone Megapool counts must sum to tracked_megapool_count")
+
+    no_ex_epochs = _req_nonneg_int(raw, "no_exclusive_window_epochs", label)
+    no_ex_sec = _req_nonneg_int(raw, "no_exclusive_window_seconds", label)
+    sf_epochs = _req_nonneg_int(raw, "shortfall_delay_epochs", label)
+    dissolve_sec = _req_nonneg_int(raw, "time_before_dissolve_seconds", label)
+    if (
+        no_ex_epochs > _SATURN_EXIT_FORECAST_MAX_DELAY_EPOCHS
+        or no_ex_sec != no_ex_epochs * _SATURN_EXIT_FORECAST_EPOCH_SECONDS
+        or sf_epochs > _SATURN_EXIT_FORECAST_MAX_DELAY_EPOCHS
+        or dissolve_sec > _SATURN_EXIT_FORECAST_MAX_DISSOLVE_SECONDS
+    ):
+        raise ValueError(f"{label} protocol timing delay invariants failed")
+
+    earliest_mp = raw.get("earliest_cl_megapool")
+    earliest_utc = raw.get("earliest_cl_unlock_utc")
+    earliest_secs = raw.get("earliest_cl_seconds_until_unlock")
+    if earliest_mp is None:
+        if earliest_utc is not None or earliest_secs is not None:
+            raise ValueError(f"{label} earliest CL unlock fields must all be null together")
+    else:
+        if (
+            tracked_mps < 1
+            or type(earliest_mp) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(earliest_mp) is None
+            or earliest_mp == _SATURN_EXIT_FORECAST_ZERO_ADDRESS
+            or not _is_canonical_utc_str(earliest_utc)
+            or type(earliest_secs) is not int
+            or earliest_secs < 0
+            or earliest_secs > _SATURN_EXIT_FORECAST_UINT64_MAX
+        ):
+            raise ValueError(f"{label} earliest CL unlock fields invalid")
+
+    return {
+        "available": True,
+        "schema": _SATURN_EXIT_SETTLEMENT_FORECAST_SCHEMA,
+        "report_sha256": report_sha256,
+        "forecast_binding_sha256": forecast_binding_sha256,
+        "capture_mode": capture_mode,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "abi_version": abi_version,
+        "el_requests_used": el_requests_used,
+        "rpc_cost_usd_micros": 0,
+        "target_collateral_rate_wad": target_rate_s,
+        "target_collateral_eth_wei": target_eth_s,
+        "reth_contract_eth_balance_wei": reth_bal_s,
+        "deposit_pool_excess_balance_wei": dp_excess_s,
+        "immediately_burnable_eth_wei": imm_burn_s,
+        "collateral_shortfall_eth_wei": shortfall_s,
+        "reth_total_collateral_conservation_verified": True,
+        "buffer_accepts_direct_retention": buffer_accepts,
+        "deposit_pool_balance_wei": dp_bal_s,
+        "deposit_pool_node_balance_wei": dp_node_s,
+        "minipool_queue_effective_capacity_wei": mq_cap_s,
+        "requested_total_wei": req_total_s,
+        "queue_total_demand_wei": q_demand_s,
+        "queue_deficit_to_excess_wei": q_deficit_s,
+        "deposit_pool_excess_identity_verified": True,
+        "deposit_pool_is_queue_locked": dp_is_queue_locked,
+        "tracked_megapool_count": tracked_mps,
+        "megapools_with_exiting_validators": exiting_mps,
+        "total_active_validator_count": total_active,
+        "total_exiting_validator_count": total_exiting,
+        "total_locked_validator_count": total_locked,
+        "total_exiting_to_user_eth_wei": to_user_s,
+        "total_exiting_to_node_eth_wei": to_node_s,
+        "total_exiting_debt_repaid_eth_wei": debt_repaid_s,
+        "aggregate_retained_burnable_eth_wei": agg_retained_s,
+        "aggregate_swept_to_deposit_pool_eth_wei": agg_swept_s,
+        "remaining_collateral_shortfall_after_exits_wei": rem_shortfall_s,
+        "aggregate_bypasses_deposit_pool_queue": agg_bypasses,
+        "dual_deep_2tx_zone_megapool_count": dual_2tx_mps,
+        "ekubo_direct_zone_megapool_count": ekubo_mps,
+        "below_min_profitable_megapool_count": below_min_mps,
+        "no_exclusive_window_epochs": no_ex_epochs,
+        "no_exclusive_window_seconds": no_ex_sec,
+        "shortfall_delay_epochs": sf_epochs,
+        "time_before_dissolve_seconds": dissolve_sec,
+        "earliest_cl_megapool": earliest_mp,
+        "earliest_cl_unlock_utc": earliest_utc,
+        "earliest_cl_seconds_until_unlock": earliest_secs,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -13722,6 +14129,10 @@ def _validate_manifest_reth_digests(
         ("reth_saturn_joint_watch_sha256", "reth_saturn_joint_watch"),
         ("reth_live_deposit_regime_sha256", "reth_live_deposit_regime"),
         ("reth_burnable_collateral_regime_sha256", "reth_burnable_collateral_regime"),
+        (
+            "reth_saturn_exit_settlement_forecast_sha256",
+            "reth_saturn_exit_settlement_forecast",
+        ),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

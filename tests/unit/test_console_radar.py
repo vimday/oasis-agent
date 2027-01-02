@@ -59,6 +59,7 @@ from .test_server_radar_api import (
     _valid_reth_route_arbiter,
     _valid_reth_saturn_el_balance_watch,
     _valid_reth_saturn_el_balance_watch_with_audit,
+    _valid_reth_saturn_exit_settlement_forecast,
     _valid_reth_saturn_exit_unlocks,
     _valid_reth_saturn_joint_watch,
     _valid_reth_saturn_scan,
@@ -7901,6 +7902,321 @@ for (const bad of badBundles) {
                 "w61NaiveDual": w61_naive_dual_bundle,
                 "w61Legacy": w61_legacy_bundle,
                 "w61Unavail": w61_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave62_saturn_exit_settlement_forecast_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 62 32nd card passes 0 innerHTML, node --check, pure-DOM badges & fail-closed wipes."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Block 26,759,161 live bundle (31st + 32nd: QUEUE BYPASSED, v1.4 6-arg, exact-wei burnable).
+    w62_live_report = _v2_report()
+    w62_live_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="saturn1_phantom_trap_live"
+    )
+    w62_live_report["reth_saturn_exit_settlement_forecast"] = (
+        _valid_reth_saturn_exit_settlement_forecast(variant="block_26759161_live_queue_bypassed")
+    )
+    w62_live_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w62-live",
+        w62_live_report,
+        manifest_overrides={
+            "reth_burnable_collateral_regime_sha256": w62_live_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+            "reth_saturn_exit_settlement_forecast_sha256": w62_live_report[
+                "reth_saturn_exit_settlement_forecast"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w62_live_dir) as client:
+        w62_live_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Upgraded v1.4.1 Gloas ABI + partial sweep variant (no CL join).
+    w62_upgraded_report = _v2_report()
+    w62_upgraded_report["reth_saturn_exit_settlement_forecast"] = (
+        _valid_reth_saturn_exit_settlement_forecast(variant="upgraded_v141_gloas_partial_sweep")
+    )
+    w62_upgraded_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w62-upgraded",
+        w62_upgraded_report,
+        manifest_overrides={
+            "reth_saturn_exit_settlement_forecast_sha256": w62_upgraded_report[
+                "reth_saturn_exit_settlement_forecast"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w62_upgraded_dir) as client:
+        w62_upgraded_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Mixed zero-exiting tracked Megapool variant.
+    w62_mixed_report = _v2_report()
+    w62_mixed_report["reth_saturn_exit_settlement_forecast"] = (
+        _valid_reth_saturn_exit_settlement_forecast(variant="mixed_zero_exiting_megapool")
+    )
+    w62_mixed_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w62-mixed",
+        w62_mixed_report,
+        manifest_overrides={
+            "reth_saturn_exit_settlement_forecast_sha256": w62_mixed_report[
+                "reth_saturn_exit_settlement_forecast"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w62_mixed_dir) as client:
+        w62_mixed_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy 40-key bundle omitting 32nd artifact.
+    w62_legacy_report = _v2_report()
+    w62_legacy_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="saturn1_phantom_trap_live"
+    )
+    w62_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w62-legacy",
+        w62_legacy_report,
+        manifest_overrides={
+            "reth_burnable_collateral_regime_sha256": w62_legacy_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w62_legacy_dir) as client:
+        w62_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Explicit unavailable sentinel section (available: false).
+    w62_unavail_report = _v2_report()
+    w62_unavail_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="saturn1_phantom_trap_live"
+    )
+    w62_unavail_report["reth_saturn_exit_settlement_forecast"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w62_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w62-unavail",
+        w62_unavail_report,
+        manifest_overrides={
+            "reth_burnable_collateral_regime_sha256": w62_unavail_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w62_unavail_dir) as client:
+        w62_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w62Live, w62Upgraded, w62Mixed, w62Legacy, w62Unavail} = JSON.parse(
+  readFileSync(0, 'utf8'),
+);
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w62Live['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w62Live;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Block 26,759,161 live bundle renders all pure-DOM cards, details, exact wei & badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(
+  stats,
+  /Saturn-1 Exit-Settlement Forecast \(Exiting Principal \/ Validators \/ 2-Tx Zone\)/,
+);
+assert.match(stats, /1,932\.000000 ETH toUser/);
+assert.match(stats, /69 exiting \/ 973 active across 4\/4 Megapools/);
+assert.match(stats, /4\/4 2-tx zone/);
+assert.match(stats, /shortfall=3,420\.776682 ETH/);
+assert.match(stats, /queue_demand=22,464\.000000 ETH/);
+assert.match(stats, /QUEUE BYPASSED/);
+assert.match(stats, /burnable_now=59,063,753,772 wei/);
+assert.match(stats, /ABI=v1\.4 6-arg/);
+assert.match(stats, /NO-exclusive=1,575 epochs \/ 7d/);
+assert.match(stats, /earliest_unlock=0x3fe49eae72… @ \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/);
+assert.doesNotMatch(stats, /burnable_now=0\.000000 ETH/);
+
+assert.match(detail, /Saturn-1 Exit-Settlement Forecast \[shadow_only \/ non-direct-gate\]/);
+assert.match(detail, /burnable_now=59,063,753,772 wei/);
+assert.match(gates, /<span class="badge[^"]*">v1\.4 6-arg<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">QUEUE BYPASSED<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">burnable=59,063,753,772 wei<\/span>/);
+assert.match(gates, /<span class="badge[^"]*">NO-excl=1,575 epochs \/ 7d<\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 2. Upgraded v1.4.1 Gloas ABI + partial sweep renders upgrade warning badge & QUEUE SWEEP.
+bundle = w62Upgraded;
+await loadRadar();
+assert.match(text('reth-stats'), /ABI=UPGRADED v1\.4\.1 Gloas CHECK/);
+assert.match(text('reth-stats'), /QUEUE SWEEP/);
+assert.match(text('reth-stats'), /burnable_now=160\.000000 ETH/);
+assert.match(text('reth-stats'), /earliest_unlock=none \(EL-only\)/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">UPGRADED v1\.4\.1 Gloas CHECK<\/span>/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">QUEUE SWEEP<\/span>/);
+
+// 3. Mixed zero-exiting tracked Megapool renders cleanly.
+bundle = w62Mixed;
+await loadRadar();
+assert.match(text('reth-stats'), /1\/2 Megapools/);
+assert.match(text('reth-stats'), /2\/2 2-tx zone/);
+
+// 4. Legacy 40-key bundle omitting 32nd renders 31st cleanly with zero 32nd panel.
+bundle = w62Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Burnable Collateral Regime/);
+assert.doesNotMatch(details(), /Saturn-1 Exit-Settlement Forecast/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 5. Explicit unavailable sentinel renders Not loaded row cleanly.
+bundle = w62Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Saturn-1 Exit-Settlement Forecast: Not loaded/);
+assert.match(text('reth-gates'), /Saturn-1 Exit-Settlement Forecast.*Not loaded/);
+
+// 6. Fail-closed JS tamper & HTTP 503 matrix wipes ALL stale DOM!
+const key = 'reth_saturn_exit_settlement_forecast';
+const badBundles = [
+  mutateAllThree(w62Live, key, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w62Live, key, m => { m.execution_eligible = true; }),
+  mutateAllThree(w62Live, key, m => { m.release_permitted = true; }),
+  mutateAllThree(w62Live, key, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w62Live, key, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w62Live, key, m => { m.shadow_only = false; }),
+  mutateAllThree(w62Live, key, m => { m.observation_only = false; }),
+  mutateAllThree(w62Live, key, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w62Live, key, m => { m.block_number = 26759161.5; }),
+  mutateAllThree(w62Live, key, m => { m.abi_version = 'v1.3_legacy'; }),
+  mutateAllThree(w62Live, key, m => { m.el_requests_used = 2; }),
+  mutateAllThree(w62Upgraded, key, m => { m.el_requests_used = 3; }),
+  mutateAllThree(w62Live, key, m => { m.immediately_burnable_eth_wei = '59063753773'; }),
+  mutateAllThree(w62Live, key, m => { m.reth_total_collateral_conservation_verified = false; }),
+  mutateAllThree(w62Live, key, m => { m.collateral_shortfall_eth_wei = '1'; }),
+  mutateAllThree(w62Live, key, m => { m.buffer_accepts_direct_retention = false; }),
+  mutateAllThree(w62Live, key, m => { m.queue_total_demand_wei = '1'; }),
+  mutateAllThree(w62Live, key, m => { m.queue_deficit_to_excess_wei = '0'; }),
+  mutateAllThree(w62Live, key, m => { m.deposit_pool_excess_identity_verified = false; }),
+  mutateAllThree(w62Live, key, m => { m.deposit_pool_is_queue_locked = false; }),
+  mutateAllThree(w62Live, key, m => { m.total_exiting_to_node_eth_wei = '0'; }),
+  mutateAllThree(w62Live, key, m => { m.aggregate_swept_to_deposit_pool_eth_wei = '1'; }),
+  mutateAllThree(w62Live, key, m => { m.remaining_collateral_shortfall_after_exits_wei = '0'; }),
+  mutateAllThree(w62Live, key, m => { m.aggregate_bypasses_deposit_pool_queue = false; }),
+  mutateAllThree(w62Live, key, m => { m.dual_deep_2tx_zone_megapool_count = 3; }),
+  mutateAllThree(w62Live, key, m => { m.no_exclusive_window_seconds = 604801; }),
+  mutateAllThree(w62Live, key, m => { m.earliest_cl_unlock_utc = '2027-02-30T00:00:00Z'; }),
+  mutateAllThree(w62Live, key, m => { m.earliest_cl_unlock_utc = null; }),
+  mutateAllThree(w62Live, key, m => { m.extra_field = '1'; }),
+  mutateAllThree(w62Unavail, key, m => { m.block_number = 26759161; }),
+  mutateOne(w62Live, 'summary', key, m => { m.abi_version = 'upgraded_check_v141_gloas_abi'; }),
+  {...w62Live, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w62Live;
+  await loadRadar();
+  assert.match(text('reth-gates'), /QUEUE BYPASSED/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /Saturn-1 Exit-Settlement Forecast/);
+  assert.doesNotMatch(details(), /QUEUE BYPASSED/);
+  assert.doesNotMatch(details(), /1,932\.000000 ETH/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w62Live": w62_live_bundle,
+                "w62Upgraded": w62_upgraded_bundle,
+                "w62Mixed": w62_mixed_bundle,
+                "w62Legacy": w62_legacy_bundle,
+                "w62Unavail": w62_unavail_bundle,
             }
         ),
         capture_output=True,
