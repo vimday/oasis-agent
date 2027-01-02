@@ -290,6 +290,25 @@ from oasis_agent.fastpath.reth_split_backtest import (
 from oasis_agent.fastpath.reth_split_backtest import (
     compute_probe_report_sha256,
 )
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    BRIBE_POLICY_PROPORTIONAL as TRI_DEEP_3TX_BRIBE_PROPORTIONAL,
+)
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    BRIBE_POLICY_REVERSE_WATERFALL as TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL,
+)
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    MODE_TRI_DEEP_FLUID_DISJOINT_3TX as TRI_DEEP_3TX_MODE_FLUID_DISJOINT,
+)
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    MODE_TRI_DEEP_SHARED_EKUBO_3TX as TRI_DEEP_3TX_MODE_SHARED_EKUBO,
+)
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    SHADOW_BUNDLE_3TX_SCHEMA as TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    build_tri_deep_3tx_shadow_bundle_from_eval,
+    verify_tri_deep_3tx_shadow_bundle_report,
+)
 from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
     EIP170_EXECUTOR_REMAINING_BYTES as TRI_DEEP_CURVE_EIP170_MARGIN_BYTES,
 )
@@ -310,6 +329,27 @@ from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
 )
 from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
     VERDICT_KEEP_EKUBO_UNIV4_2TX_ONLY as TRI_DEEP_VERDICT_KEEP,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    ARCH_VERDICT_EVALUATE_COMPANION_TX3_FLUID_CURVE_EXECUTOR as TRI_DISJOINT_VERDICT_COMPANION,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    ARCH_VERDICT_EVALUATE_MONOLITHIC_IF_MARGIN_EXPANDED as TRI_DISJOINT_VERDICT_MONOLITHIC,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    ARCH_VERDICT_KEEP_DUAL_DEEP_2TX_ONLY as TRI_DISJOINT_VERDICT_KEEP,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    CAPTURE_MODE_LIVE_SAME_BLOCK as TRI_DISJOINT_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    CAPTURE_MODE_OFFLINE as TRI_DISJOINT_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    TRI_DEEP_FLUID_DISJOINT_SCHEMA,
+    evaluate_reth_tri_deep_fluid_disjoint,
+    seal_reth_tri_deep_fluid_disjoint_report,
+    verify_reth_tri_deep_fluid_disjoint_report,
 )
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as WHALE_EXIT_SPLIT_SCHEMA,
@@ -655,6 +695,15 @@ from .test_reth_saturn_unlock_watcher import (
 from .test_reth_saturn_unlock_watcher import (
     _build_saturn_three_cluster_pair as _build_w55_saturn_three_cluster_pair,
 )
+from .test_reth_tri_deep_3tx_pbs import (
+    _make_fluid_probe_report as _make_w65_3tx_fluid_probe,
+)
+from .test_reth_tri_deep_3tx_pbs import (
+    _make_tri_deep_eval_report as _make_w65_3tx_tri_eval,
+)
+from .test_reth_tri_deep_3tx_pbs import (
+    _reseal_report as _reseal_w65_3tx_report,
+)
 from .test_reth_tri_deep_curve_eval import (
     BLOCK_SWEEP as _W64_TRI_BLOCK_SWEEP,
 )
@@ -672,6 +721,9 @@ from .test_reth_tri_deep_curve_eval import (
 )
 from .test_reth_tri_deep_curve_eval import (
     _make_wsteth_pools_snapshot as _make_w64_tri_wsteth_pools,
+)
+from .test_reth_tri_deep_fluid_disjoint import (
+    _make_baseline_four_bundle as _make_w65_disjoint_four_bundle,
 )
 from .test_run_reth_dual_deep_2tx_shadow_monitor import (
     _build_matching_multi_surge_osaka_drill as _build_w63_matching_osaka_drill,
@@ -14636,7 +14688,7 @@ def test_opportunity_radar_wave64_35th_36th_tri_deep_curve_and_fluid_probe_45key
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 36
+    assert len(parser_flags) >= 36
     assert "--reth-tri-deep-curve-eval-json" in parser_flags
     assert "--reth-fluid-wsteth-probe-json" in parser_flags
 
@@ -15081,6 +15133,674 @@ def test_opportunity_radar_refuses_tampered_wave64_fluid_wsteth_probe(
             "--bench-iters",
             "5",
             "--reth-fluid-wsteth-probe-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Wave 65 Track 2: 37th (`reth_tri_deep_fluid_disjoint`) & 38th (`reth_tri_deep_3tx_shadow_bundle`)
+# ---------------------------------------------------------------------------
+
+
+def _sample_wave65_tri_deep_fluid_disjoint_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 65 37th 4-strategy Fluid+Curve disjoint evaluator reports."""
+    eth = 10**18
+    cl_same, ws_same, cv_same, fl_same = _make_w65_disjoint_four_bundle(
+        same_block=True,
+        ek_liq=45_000 * eth,
+        ek_lower_tick_spans=4,
+    )
+    live_companion = evaluate_reth_tri_deep_fluid_disjoint(
+        cl_probe=cl_same,
+        wsteth_pools=ws_same,
+        curve_venues=cv_same,
+        fluid_probe=fl_same,
+        capture_mode=TRI_DISJOINT_CAPTURE_LIVE,
+        rpc_requests_used=14,
+        rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        pinned_block_number=cl_same["block"]["block_number"],
+        pinned_block_hash=cl_same["block"]["block_hash"],
+        surge_deposits_eth_wei=(28 * eth, 56 * eth, 112 * eth),
+        base_fees_wei=(250_000_000, 500_000_000),
+    )
+    assert verify_reth_tri_deep_fluid_disjoint_report(live_companion) is True
+    assert live_companion["provenance"]["same_block_all_four"] is True
+    assert live_companion["provenance"]["max_block_drift"] == 0
+    assert (
+        live_companion["summary"]["eip170_architecture_verdict"] == TRI_DISJOINT_VERDICT_COMPANION
+    )
+
+    cl_cb, ws_cb, cv_cb, fl_cb = _make_w65_disjoint_four_bundle(
+        same_block=False,
+        ek_liq=45_000 * eth,
+        ek_lower_tick_spans=4,
+    )
+    offline_monolithic = evaluate_reth_tri_deep_fluid_disjoint(
+        cl_probe=cl_cb,
+        wsteth_pools=ws_cb,
+        curve_venues=cv_cb,
+        fluid_probe=fl_cb,
+        capture_mode=TRI_DISJOINT_CAPTURE_OFFLINE,
+        rpc_requests_used=0,
+        surge_deposits_eth_wei=(56 * eth, 112 * eth),
+        base_fees_wei=(250_000_000,),
+        eip170_executor_remaining_bytes=4_000,
+    )
+    assert verify_reth_tri_deep_fluid_disjoint_report(offline_monolithic) is True
+    assert offline_monolithic["provenance"]["same_block_all_four"] is False
+    assert offline_monolithic["provenance"]["max_block_drift"] > 0
+    assert (
+        offline_monolithic["summary"]["eip170_architecture_verdict"]
+        == TRI_DISJOINT_VERDICT_MONOLITHIC
+    )
+
+    offline_keep = evaluate_reth_tri_deep_fluid_disjoint(
+        cl_probe=cl_same,
+        wsteth_pools=ws_same,
+        curve_venues=cv_same,
+        fluid_probe=fl_same,
+        capture_mode=TRI_DISJOINT_CAPTURE_OFFLINE,
+        rpc_requests_used=0,
+        surge_deposits_eth_wei=(28 * eth,),
+        base_fees_wei=(250_000_000,),
+        eip170_executor_remaining_bytes=800,
+        companion_eip170_budget_bytes=5_000,
+        estimated_companion_bytecode_bytes=6_500,
+    )
+    assert verify_reth_tri_deep_fluid_disjoint_report(offline_keep) is True
+    assert offline_keep["summary"]["eip170_architecture_verdict"] == TRI_DISJOINT_VERDICT_KEEP
+    assert (
+        offline_keep["eip170_architecture_verdict"]["monolithic_executor"][
+            "monolithic_post_margin_bytes"
+        ]
+        < 0
+    )
+    assert (
+        offline_keep["eip170_architecture_verdict"]["companion_tx3_executor"][
+            "companion_post_margin_bytes"
+        ]
+        < 0
+    )
+
+    return {
+        "live_same_block_companion_verdict": live_companion,
+        "offline_cross_block_monolithic_expanded": offline_monolithic,
+        "offline_keep_2tx_only": offline_keep,
+    }
+
+
+def _sample_wave65_tri_deep_3tx_shadow_bundle_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 65 38th 3-tx sequential PBS shadow bundle spec reports."""
+    eth = 10**18
+    tri_eval = _make_w65_3tx_tri_eval(
+        surge_deposits_eth=(56, 84, 112),
+        base_fees_wei=(250_000_000, 500_000_000),
+    )
+    fluid_probe = _make_w65_3tx_fluid_probe()
+
+    fluid_rw = build_tri_deep_3tx_shadow_bundle_from_eval(
+        tri_deep_eval=tri_eval,
+        fluid_probe=fluid_probe,
+        architecture_mode=TRI_DEEP_3TX_MODE_FLUID_DISJOINT,
+        surge_deposit_eth_wei=112 * eth,
+        base_fee_wei=250_000_000,
+        bribe_policy=TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL,
+        bribe_share_bps=9_000,
+        base_nonce=42,
+    )
+    assert verify_tri_deep_3tx_shadow_bundle_report(fluid_rw) is True
+    assert fluid_rw["summary"]["all_legs_pool_disjoint"] is True
+    assert fluid_rw["summary"]["unique_pool_count"] == 5
+    assert fluid_rw["summary"]["pool_overlap_count"] == 0
+    assert fluid_rw["summary"]["builder_count"] == 4
+
+    fluid_prop = build_tri_deep_3tx_shadow_bundle_from_eval(
+        tri_deep_eval=tri_eval,
+        fluid_probe=fluid_probe,
+        architecture_mode=TRI_DEEP_3TX_MODE_FLUID_DISJOINT,
+        surge_deposit_eth_wei=112 * eth,
+        base_fee_wei=250_000_000,
+        bribe_policy=TRI_DEEP_3TX_BRIBE_PROPORTIONAL,
+        bribe_share_bps=9_000,
+        base_nonce=42,
+    )
+    assert verify_tri_deep_3tx_shadow_bundle_report(fluid_prop) is True
+
+    shared_rw = build_tri_deep_3tx_shadow_bundle_from_eval(
+        tri_deep_eval=tri_eval,
+        fluid_probe=None,
+        architecture_mode=TRI_DEEP_3TX_MODE_SHARED_EKUBO,
+        surge_deposit_eth_wei=112 * eth,
+        base_fee_wei=250_000_000,
+        bribe_policy=TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL,
+        bribe_share_bps=9_000,
+        base_nonce=7,
+        builder_targets=("titan", "beaverbuild"),
+    )
+    assert verify_tri_deep_3tx_shadow_bundle_report(shared_rw) is True
+    assert shared_rw["summary"]["all_legs_pool_disjoint"] is False
+    assert shared_rw["summary"]["unique_pool_count"] == 4
+    assert shared_rw["summary"]["pool_overlap_count"] == 1
+    assert shared_rw["summary"]["fluid_disjoint_net_gain_vs_shared_wei"] is None
+    assert shared_rw["summary"]["builder_count"] == 2
+
+    zero_bribe = build_tri_deep_3tx_shadow_bundle_from_eval(
+        tri_deep_eval=tri_eval,
+        fluid_probe=fluid_probe,
+        architecture_mode=TRI_DEEP_3TX_MODE_FLUID_DISJOINT,
+        surge_deposit_eth_wei=56 * eth,
+        base_fee_wei=250_000_000,
+        bribe_policy=TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL,
+        bribe_share_bps=0,
+        base_nonce=1,
+    )
+    assert verify_tri_deep_3tx_shadow_bundle_report(zero_bribe) is True
+    assert zero_bribe["summary"]["total_policy_bribe_wei"] == 0
+    assert zero_bribe["summary"]["final_tx3_bribe_share_bps"] == 0
+    assert zero_bribe["summary"]["bribe_concentration_lift_bps"] == 0
+
+    return {
+        "fluid_disjoint_reverse_waterfall": fluid_rw,
+        "fluid_disjoint_proportional": fluid_prop,
+        "shared_ekubo_reverse_waterfall": shared_rw,
+        "zero_bribe_fluid_disjoint": zero_bribe,
+    }
+
+
+def test_opportunity_radar_wave65_37th_38th_disjoint_and_3tx_pbs_47key_manifest(
+    tmp_path: Path,
+) -> None:
+    """Wave 65 expands parser flags 36 -> 38 & manifest keys 45 -> 47 with exact verification."""
+    tri_samples = _sample_wave64_tri_deep_curve_eval_reports()
+    fluid_samples = _sample_wave64_fluid_wsteth_probe_reports()
+    disjoint_samples = _sample_wave65_tri_deep_fluid_disjoint_reports()
+    pbs3_samples = _sample_wave65_tri_deep_3tx_shadow_bundle_reports()
+
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 38
+    assert "--reth-tri-deep-fluid-disjoint-json" in parser_flags
+    assert "--reth-tri-deep-3tx-shadow-bundle-json" in parser_flags
+
+    tri_path = tmp_path / "tri_deep_curve_eval_35.json"
+    tri_path.write_bytes(canonical_json(tri_samples["cross_block_drift_plus3_eval_bytecode"]))
+    fluid_path = tmp_path / "fluid_wsteth_probe_36.json"
+    fluid_path.write_bytes(
+        canonical_json(fluid_samples["live_2rpc_ekubo_56eth_crossover_112eth_cliff"])
+    )
+    disjoint_path = tmp_path / "tri_deep_fluid_disjoint_37.json"
+    disjoint_bytes = canonical_json(disjoint_samples["live_same_block_companion_verdict"])
+    disjoint_path.write_bytes(disjoint_bytes)
+    pbs3_path = tmp_path / "tri_deep_3tx_shadow_bundle_38.json"
+    pbs3_bytes = canonical_json(pbs3_samples["fluid_disjoint_reverse_waterfall"])
+    pbs3_path.write_bytes(pbs3_bytes)
+
+    out_36 = tmp_path / "radar-w65-35-36-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_36),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-curve-eval-json",
+                str(tri_path),
+                "--reth-fluid-wsteth-probe-json",
+                str(fluid_path),
+            ]
+        )
+        == 0
+    )
+    manifest_36 = json.loads((out_36 / "evidence_manifest.json").read_bytes())
+
+    out_38 = tmp_path / "radar-w65-35-36-37-38"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_38),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-curve-eval-json",
+                str(tri_path),
+                "--reth-fluid-wsteth-probe-json",
+                str(fluid_path),
+                "--reth-tri-deep-fluid-disjoint-json",
+                str(disjoint_path),
+                "--reth-tri-deep-3tx-shadow-bundle-json",
+                str(pbs3_path),
+            ]
+        )
+        == 0
+    )
+    manifest_38 = json.loads((out_38 / "evidence_manifest.json").read_bytes())
+    report_38 = json.loads((out_38 / "radar_report.json").read_bytes())
+    assert len(manifest_38) == len(manifest_36) + 2
+    assert (
+        manifest_38["reth_tri_deep_fluid_disjoint_sha256"]
+        == disjoint_samples["live_same_block_companion_verdict"]["report_sha256"]
+    )
+    assert (
+        manifest_38["reth_tri_deep_3tx_shadow_bundle_sha256"]
+        == pbs3_samples["fluid_disjoint_reverse_waterfall"]["report_sha256"]
+    )
+
+    dsec = report_38["reth_tri_deep_fluid_disjoint"]
+    dsrc = disjoint_samples["live_same_block_companion_verdict"]
+    assert len(dsec) == 36
+    assert dsec["available"] is True
+    assert dsec["status"] == "verified"
+    assert dsec["schema"] == TRI_DEEP_FLUID_DISJOINT_SCHEMA
+    assert dsec["report_sha256"] == dsrc["report_sha256"]
+    assert dsec["eval_binding_sha256"] == dsrc["provenance"]["eval_binding_sha256"]
+    assert dsec["source_file_sha256"] == sha256_hex(disjoint_bytes)
+    assert dsec["capture_mode"] == TRI_DISJOINT_CAPTURE_LIVE
+    assert dsec["rpc_requests_used"] == 14
+    assert dsec["cl_probe_block_number"] == dsrc["provenance"]["cl_probe_block_number"]
+    assert dsec["same_block_all_four"] is True
+    assert dsec["max_block_drift"] == 0
+    assert dsec["candidate_d_disjoint_pools_verified"] is True
+    assert dsec["candidate_d_unique_pool_count"] == 5
+    assert dsec["candidate_d_shared_pool_count"] == 0
+    assert (
+        dsec["incumbent_win_count"]
+        + dsec["candidate_b_win_count"]
+        + dsec["candidate_c_win_count"]
+        + dsec["candidate_d_win_count"]
+        + dsec["none_profitable_count"]
+        == dsec["total_cells"]
+    )
+    assert (
+        dsec["cells_candidate_d_beats_incumbent"]
+        == (dsrc["summary"]["cells_candidate_d_beats_incumbent"])
+    )
+    assert (
+        dsec["cells_candidate_d_beats_candidate_c"]
+        == (dsrc["summary"]["cells_candidate_d_beats_candidate_c"])
+    )
+    assert (
+        dsec["max_candidate_d_gain_vs_incumbent_wei"]
+        == (dsrc["summary"]["max_candidate_d_gain_vs_incumbent_wei"])
+    )
+    assert (
+        dsec["max_candidate_d_gain_vs_incumbent_bps"]
+        == (dsrc["summary"]["max_candidate_d_gain_vs_incumbent_bps"])
+    )
+    assert (
+        dsec["max_candidate_d_gain_vs_candidate_c_wei"]
+        == (dsrc["summary"]["max_candidate_d_gain_vs_candidate_c_wei"])
+    )
+    assert (
+        dsec["max_shared_first_hop_slippage_wei"]
+        == (dsrc["summary"]["max_shared_first_hop_slippage_wei"])
+    )
+    assert dsec["eip170_architecture_verdict"] == TRI_DISJOINT_VERDICT_COMPANION
+    assert (
+        dsec["monolithic_post_margin_bytes"]
+        == (
+            dsrc["eip170_architecture_verdict"]["monolithic_executor"][
+                "monolithic_post_margin_bytes"
+            ]
+        )
+    )
+    assert (
+        dsec["companion_post_margin_bytes"]
+        == (
+            dsrc["eip170_architecture_verdict"]["companion_tx3_executor"][
+                "companion_post_margin_bytes"
+            ]
+        )
+    )
+    assert dsec["rpc_cost_usd_micros"] == 0
+    assert dsec["shadow_only"] is True
+    assert dsec["observation_only"] is True
+    assert dsec["execution_eligible"] is False
+    assert dsec["release_permitted"] is False
+    assert dsec["promotion_evaluated"] is False
+    assert dsec["counts_toward_direct_5bps_gate"] is False
+    _assert_no_floats(dsec)
+
+    bsec = report_38["reth_tri_deep_3tx_shadow_bundle"]
+    bsrc = pbs3_samples["fluid_disjoint_reverse_waterfall"]
+    assert len(bsec) == 32
+    assert bsec["available"] is True
+    assert bsec["status"] == "verified"
+    assert bsec["schema"] == TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA
+    assert bsec["report_sha256"] == bsrc["report_sha256"]
+    assert bsec["spec_sha256"] == bsrc["pbs_bundle_spec"]["spec_sha256"]
+    assert bsec["source_file_sha256"] == sha256_hex(pbs3_bytes)
+    assert bsec["architecture_mode"] == TRI_DEEP_3TX_MODE_FLUID_DISJOINT
+    assert bsec["bribe_policy"] == TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL
+    assert bsec["builder_count"] == 4
+    assert bsec["tx_count"] == 3
+    assert bsec["all_legs_pool_disjoint"] is True
+    assert bsec["unique_pool_count"] == 5
+    assert bsec["pool_overlap_count"] == 0
+    assert bsec["self_bid_collisions_admitted"] == 0
+    assert bsec["sequential_depletion_accounted"] is True
+    assert int(bsec["combined_net_before_bribe_wei"], 10) == (
+        int(bsec["total_policy_bribe_wei"], 10)
+        + int(bsec["combined_net_profit_after_bribe_wei"], 10)
+    )
+    assert bsec["final_tx3_bribe_share_bps"] == bsrc["summary"]["final_tx3_bribe_share_bps"]
+    assert bsec["bribe_concentration_lift_bps"] == bsrc["summary"]["bribe_concentration_lift_bps"]
+    assert bsec["fluid_disjoint_net_gain_vs_shared_wei"] == str(
+        bsrc["summary"]["fluid_disjoint_net_gain_vs_shared_wei"]
+    )
+    assert bsec["total_gas_used"] == bsrc["summary"]["total_gas_used"]
+    assert bsec["rpc_cost_usd_micros"] == 0
+    assert bsec["shadow_only"] is True
+    assert bsec["observation_only"] is True
+    assert bsec["unsigned_only"] is True
+    assert bsec["raw_signed_tx_present"] is False
+    assert bsec["broadcast_attempted"] is False
+    assert bsec["execution_eligible"] is False
+    assert bsec["release_permitted"] is False
+    assert bsec["promotion_evaluated"] is False
+    assert bsec["counts_toward_direct_5bps_gate"] is False
+    _assert_no_floats(bsec)
+
+    # Alternate variants for both 37th and 38th ingest cleanly.
+    for variant_name, doc in disjoint_samples.items():
+        if variant_name == "live_same_block_companion_verdict":
+            continue
+        vp = tmp_path / f"disjoint_{variant_name}.json"
+        vp.write_bytes(canonical_json(doc))
+        out_v = tmp_path / f"radar-w65-disjoint-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_v),
+                    "--now-ms",
+                    "1796400000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-tri-deep-fluid-disjoint-json",
+                    str(vp),
+                ]
+            )
+            == 0
+        )
+
+    for variant_name, doc in pbs3_samples.items():
+        if variant_name == "fluid_disjoint_reverse_waterfall":
+            continue
+        vp = tmp_path / f"pbs3_{variant_name}.json"
+        vp.write_bytes(canonical_json(doc))
+        out_v = tmp_path / f"radar-w65-pbs3-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_v),
+                    "--now-ms",
+                    "1796400000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-tri-deep-3tx-shadow-bundle-json",
+                    str(vp),
+                ]
+            )
+            == 0
+        )
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_block_number",
+        "resealed_disjoint_shared_pool",
+        "resealed_winner_count_tamper",
+        "resealed_verdict_mismatch",
+        "resealed_eval_binding_tamper",
+        "resealed_live_drift_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave65_tri_deep_fluid_disjoint(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 37th artifact fails closed (exit 2)."""
+    samples = _sample_wave65_tri_deep_fluid_disjoint_reports()
+    doc = copy.deepcopy(samples["live_same_block_companion_verdict"])
+    artifact_path = tmp_path / f"bad_w65_disjoint_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_disjoint.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-tri-deep-fluid-disjoint.v999"
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "float_block_number":
+        doc["provenance"]["cl_probe_block_number"] = 26_762_000.0
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_disjoint_shared_pool":
+        doc["pool_disjointness_proof"]["candidate_d_shared_pool_count"] = 1
+        doc["summary"]["candidate_d_shared_pool_count"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "resealed_winner_count_tamper":
+        doc["summary"]["candidate_d_win_count"] = doc["summary"]["candidate_d_win_count"] + 1
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "resealed_verdict_mismatch":
+        doc["eip170_architecture_verdict"]["verdict"] = TRI_DISJOINT_VERDICT_KEEP
+        doc["summary"]["eip170_architecture_verdict"] = TRI_DISJOINT_VERDICT_KEEP
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "resealed_eval_binding_tamper":
+        doc["provenance"]["eval_binding_sha256"] = "e" * 64
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    elif tamper_case == "resealed_live_drift_tamper":
+        doc["provenance"]["max_block_drift"] = 1
+        doc["provenance"]["same_block_all_four"] = False
+        doc["summary"]["max_block_drift"] = 1
+        doc["summary"]["same_block_all_four"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_tri_deep_fluid_disjoint_report(doc)))
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w65_disjoint_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796400000000",
+            "--bench-iters",
+            "5",
+            "--reth-tri-deep-fluid-disjoint-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "unsigned_only_false",
+        "raw_signed_tx_present_true",
+        "broadcast_attempted_true",
+        "nonzero_rpc_cost",
+        "float_total_gas",
+        "resealed_pool_overlap_tamper",
+        "resealed_self_bid_collision_tamper",
+        "resealed_bribe_conservation_drift",
+        "resealed_can_revert_tamper",
+        "resealed_spec_sha256_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave65_tri_deep_3tx_shadow_bundle(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 38th artifact fails closed (exit 2)."""
+    samples = _sample_wave65_tri_deep_3tx_shadow_bundle_reports()
+    doc = copy.deepcopy(samples["fluid_disjoint_reverse_waterfall"])
+    artifact_path = tmp_path / f"bad_w65_pbs3_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_pbs3.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-tri-deep-3tx-shadow-bundle.v999"
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "unsigned_only_false":
+        doc["unsigned_only"] = False
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "raw_signed_tx_present_true":
+        doc["raw_signed_tx_present"] = True
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "broadcast_attempted_true":
+        doc["broadcast_attempted"] = True
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "float_total_gas":
+        doc["summary"]["total_gas_used"] = 968_455.5
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_pool_overlap_tamper":
+        doc["disjointness_ledger"]["pool_overlap_count"] = 1
+        doc["summary"]["pool_overlap_count"] = 1
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "resealed_self_bid_collision_tamper":
+        doc["disjointness_ledger"]["self_bid_collisions_admitted"] = 1
+        doc["summary"]["self_bid_collisions_admitted"] = 1
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "resealed_bribe_conservation_drift":
+        doc["bribe_allocation"]["total_policy_bribe_wei"] += 1
+        doc["summary"]["total_policy_bribe_wei"] += 1
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "resealed_can_revert_tamper":
+        doc["pbs_bundle_spec"]["canRevert"] = [False, False, True]
+        artifact_path.write_bytes(canonical_json(_reseal_w65_3tx_report(doc)))
+    elif tamper_case == "resealed_spec_sha256_tamper":
+        doc["pbs_bundle_spec"]["spec_sha256"] = "b" * 64
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(
+            canonical_json({**body, "report_sha256": sha256_hex(canonical_json(body))})
+        )
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w65_pbs3_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796400000000",
+            "--bench-iters",
+            "5",
+            "--reth-tri-deep-3tx-shadow-bundle-json",
             str(artifact_path),
         ]
     )

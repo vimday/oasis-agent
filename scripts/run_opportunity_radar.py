@@ -192,11 +192,23 @@ from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
 from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
     verify_saturn_unlock_watcher_report,
 )
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    SHADOW_BUNDLE_3TX_SCHEMA as _TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_tri_deep_3tx_pbs import (
+    verify_tri_deep_3tx_shadow_bundle_report,
+)
 from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
     TRI_DEEP_CURVE_EVAL_SCHEMA as _TRI_DEEP_CURVE_EVAL_SCHEMA,
 )
 from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
     verify_reth_tri_deep_curve_eval_report,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    TRI_DEEP_FLUID_DISJOINT_SCHEMA as _TRI_DEEP_FLUID_DISJOINT_SCHEMA,
+)
+from oasis_agent.fastpath.reth_tri_deep_fluid_disjoint import (
+    verify_reth_tri_deep_fluid_disjoint_report,
 )
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as _WHALE_EXIT_SPLIT_SCHEMA,
@@ -12449,6 +12461,147 @@ def _ingest_reth_fluid_wsteth_probe(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_tri_deep_fluid_disjoint(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth tri deep fluid disjoint"
+    )
+    _require_nested_non_authority(
+        doc, "reth tri deep fluid disjoint", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth tri deep fluid disjoint")
+    label = "reth_tri_deep_fluid_disjoint"
+    if doc.get("schema") != _TRI_DEEP_FLUID_DISJOINT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_TRI_DEEP_FLUID_DISJOINT_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_reth_tri_deep_fluid_disjoint_report(doc):
+        raise ValueError(f"{label} failed fail-closed tri-deep Fluid disjoint verification")
+
+    prov = doc["provenance"]
+    arch_verdict = doc["eip170_architecture_verdict"]
+    mono = arch_verdict["monolithic_executor"]
+    comp = arch_verdict["companion_tx3_executor"]
+    summary = doc["summary"]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _TRI_DEEP_FLUID_DISJOINT_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "eval_binding_sha256": str(prov["eval_binding_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "capture_mode": str(prov["capture_mode"]),
+        "rpc_requests_used": int(prov["rpc_requests_used"]),
+        "cl_probe_block_number": int(prov["cl_probe_block_number"]),
+        "same_block_all_four": bool(prov["same_block_all_four"]),
+        "max_block_drift": int(prov["max_block_drift"]),
+        "candidate_d_disjoint_pools_verified": bool(summary["candidate_d_disjoint_pools_verified"]),
+        "candidate_d_unique_pool_count": int(summary["candidate_d_unique_pool_count"]),
+        "candidate_d_shared_pool_count": int(summary["candidate_d_shared_pool_count"]),
+        "total_cells": int(summary["total_cells"]),
+        "incumbent_win_count": int(summary["incumbent_win_count"]),
+        "candidate_b_win_count": int(summary["candidate_b_win_count"]),
+        "candidate_c_win_count": int(summary["candidate_c_win_count"]),
+        "candidate_d_win_count": int(summary["candidate_d_win_count"]),
+        "none_profitable_count": int(summary["none_profitable_count"]),
+        "cells_candidate_d_beats_incumbent": int(summary["cells_candidate_d_beats_incumbent"]),
+        "cells_candidate_d_beats_candidate_c": int(summary["cells_candidate_d_beats_candidate_c"]),
+        "max_candidate_d_gain_vs_incumbent_wei": str(
+            summary["max_candidate_d_gain_vs_incumbent_wei"]
+        ),
+        "max_candidate_d_gain_vs_incumbent_bps": (
+            None
+            if summary["max_candidate_d_gain_vs_incumbent_bps"] is None
+            else int(summary["max_candidate_d_gain_vs_incumbent_bps"])
+        ),
+        "max_candidate_d_gain_vs_candidate_c_wei": str(
+            summary["max_candidate_d_gain_vs_candidate_c_wei"]
+        ),
+        "max_shared_first_hop_slippage_wei": str(summary["max_shared_first_hop_slippage_wei"]),
+        "eip170_architecture_verdict": str(summary["eip170_architecture_verdict"]),
+        "monolithic_post_margin_bytes": int(mono["monolithic_post_margin_bytes"]),
+        "companion_post_margin_bytes": int(comp["companion_post_margin_bytes"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _ingest_reth_tri_deep_3tx_shadow_bundle(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth tri deep 3tx shadow bundle"
+    )
+    _require_nested_non_authority(
+        doc, "reth tri deep 3tx shadow bundle", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth tri deep 3tx shadow bundle")
+    label = "reth_tri_deep_3tx_shadow_bundle"
+    if doc.get("schema") != _TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or doc.get("unsigned_only") is not True
+        or doc.get("raw_signed_tx_present") is not False
+        or doc.get("broadcast_attempted") is not False
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(
+            f"{label} safety flags must lock shadow/observation/unsigned-only/no-broadcast/USD-0"
+        )
+    if not verify_tri_deep_3tx_shadow_bundle_report(doc):
+        raise ValueError(f"{label} failed fail-closed 3-tx PBS shadow bundle verification")
+
+    spec = doc["pbs_bundle_spec"]
+    summary = doc["summary"]
+    fluid_gain = summary["fluid_disjoint_net_gain_vs_shared_wei"]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "spec_sha256": str(spec["spec_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "architecture_mode": str(summary["architecture_mode"]),
+        "bribe_policy": str(summary["bribe_policy"]),
+        "builder_count": int(summary["builder_count"]),
+        "tx_count": int(summary["tx_count"]),
+        "all_legs_pool_disjoint": bool(summary["all_legs_pool_disjoint"]),
+        "unique_pool_count": int(summary["unique_pool_count"]),
+        "pool_overlap_count": int(summary["pool_overlap_count"]),
+        "self_bid_collisions_admitted": int(summary["self_bid_collisions_admitted"]),
+        "sequential_depletion_accounted": bool(summary["sequential_depletion_accounted"]),
+        "combined_net_before_bribe_wei": str(summary["combined_net_before_bribe_wei"]),
+        "total_policy_bribe_wei": str(summary["total_policy_bribe_wei"]),
+        "combined_net_profit_after_bribe_wei": str(summary["combined_net_profit_after_bribe_wei"]),
+        "final_tx3_bribe_share_bps": int(summary["final_tx3_bribe_share_bps"]),
+        "bribe_concentration_lift_bps": int(summary["bribe_concentration_lift_bps"]),
+        "fluid_disjoint_net_gain_vs_shared_wei": (None if fluid_gain is None else str(fluid_gain)),
+        "total_gas_used": int(summary["total_gas_used"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "unsigned_only": True,
+        "raw_signed_tx_present": False,
+        "broadcast_attempted": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -12499,6 +12652,8 @@ def run_radar(
     reth_dual_deep_crossover_sweep_json: Path | None = None,
     reth_tri_deep_curve_eval_json: Path | None = None,
     reth_fluid_wsteth_probe_json: Path | None = None,
+    reth_tri_deep_fluid_disjoint_json: Path | None = None,
+    reth_tri_deep_3tx_shadow_bundle_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -12685,6 +12840,16 @@ def run_radar(
         if reth_fluid_wsteth_probe_json is not None
         else None
     )
+    reth_tri_deep_fluid_disjoint_report = (
+        _ingest_reth_tri_deep_fluid_disjoint(reth_tri_deep_fluid_disjoint_json)
+        if reth_tri_deep_fluid_disjoint_json is not None
+        else None
+    )
+    reth_tri_deep_3tx_shadow_bundle_report = (
+        _ingest_reth_tri_deep_3tx_shadow_bundle(reth_tri_deep_3tx_shadow_bundle_json)
+        if reth_tri_deep_3tx_shadow_bundle_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -12801,6 +12966,10 @@ def run_radar(
         report["reth_tri_deep_curve_eval"] = reth_tri_deep_curve_eval_report
     if reth_fluid_wsteth_probe_report is not None:
         report["reth_fluid_wsteth_probe"] = reth_fluid_wsteth_probe_report
+    if reth_tri_deep_fluid_disjoint_report is not None:
+        report["reth_tri_deep_fluid_disjoint"] = reth_tri_deep_fluid_disjoint_report
+    if reth_tri_deep_3tx_shadow_bundle_report is not None:
+        report["reth_tri_deep_3tx_shadow_bundle"] = reth_tri_deep_3tx_shadow_bundle_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -12923,6 +13092,14 @@ def run_radar(
         ]
     if reth_fluid_wsteth_probe_report is not None:
         manifest["reth_fluid_wsteth_probe_sha256"] = reth_fluid_wsteth_probe_report["report_sha256"]
+    if reth_tri_deep_fluid_disjoint_report is not None:
+        manifest["reth_tri_deep_fluid_disjoint_sha256"] = reth_tri_deep_fluid_disjoint_report[
+            "report_sha256"
+        ]
+    if reth_tri_deep_3tx_shadow_bundle_report is not None:
+        manifest["reth_tri_deep_3tx_shadow_bundle_sha256"] = reth_tri_deep_3tx_shadow_bundle_report[
+            "report_sha256"
+        ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -13277,6 +13454,26 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-fluid-wsteth-probe.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-tri-deep-fluid-disjoint-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only same-block zero-shared-pool 4-strategy Fluid+Curve "
+            "disjoint evaluator & EIP-170 verdict report JSON "
+            "(oasis.reth-tri-deep-fluid-disjoint.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-tri-deep-3tx-shadow-bundle-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only 0-RPC unsigned non-splitting 3-tx sequential PBS "
+            "shadow bundle specification & reverse-waterfall bribe report JSON "
+            "(oasis.reth-tri-deep-3tx-shadow-bundle.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -13331,6 +13528,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_dual_deep_crossover_sweep_json=args.reth_dual_deep_crossover_sweep_json,
             reth_tri_deep_curve_eval_json=args.reth_tri_deep_curve_eval_json,
             reth_fluid_wsteth_probe_json=args.reth_fluid_wsteth_probe_json,
+            reth_tri_deep_fluid_disjoint_json=args.reth_tri_deep_fluid_disjoint_json,
+            reth_tri_deep_3tx_shadow_bundle_json=args.reth_tri_deep_3tx_shadow_bundle_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

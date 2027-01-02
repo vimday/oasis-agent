@@ -382,6 +382,27 @@ from ..fastpath.reth_saturn_unlock_watcher import (
 from ..fastpath.reth_saturn_unlock_watcher import (
     verify_saturn_unlock_watcher_report,
 )
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    BRIBE_POLICY_PROPORTIONAL as _TRI_DEEP_3TX_BRIBE_PROPORTIONAL,
+)
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    BRIBE_POLICY_REVERSE_WATERFALL as _TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL,
+)
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    CANONICAL_3TX_PBS_BUILDERS as _TRI_DEEP_3TX_PBS_BUILDERS,
+)
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    MODE_TRI_DEEP_FLUID_DISJOINT_3TX as _TRI_DEEP_3TX_MODE_FLUID_DISJOINT,
+)
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    SHADOW_BUNDLE_3TX_SCHEMA as _TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA,
+)
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    VALID_ARCHITECTURE_MODES as _TRI_DEEP_3TX_ARCH_MODES,
+)
+from ..fastpath.reth_tri_deep_3tx_pbs import (
+    VALID_BRIBE_POLICIES as _TRI_DEEP_3TX_BRIBE_POLICIES,
+)
 from ..fastpath.reth_tri_deep_curve_eval import (
     TRI_DEEP_CURVE_EVAL_SCHEMA as _TRI_DEEP_CURVE_EVAL_SCHEMA,
 )
@@ -390,6 +411,33 @@ from ..fastpath.reth_tri_deep_curve_eval import (
 )
 from ..fastpath.reth_tri_deep_curve_eval import (
     VERDICT_KEEP_EKUBO_UNIV4_2TX_ONLY as _TRI_DEEP_CURVE_VERDICT_KEEP,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    ARCH_VERDICT_EVALUATE_COMPANION_TX3_FLUID_CURVE_EXECUTOR as _DISJOINT_VERDICT_COMPANION,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    ARCH_VERDICT_EVALUATE_MONOLITHIC_IF_MARGIN_EXPANDED as _DISJOINT_VERDICT_MONOLITHIC,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    ARCH_VERDICT_KEEP_DUAL_DEEP_2TX_ONLY as _DISJOINT_VERDICT_KEEP,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    CAPTURE_MODE_LIVE_SAME_BLOCK as _TRI_DEEP_DISJOINT_CAPTURE_LIVE,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    CAPTURE_MODE_OFFLINE as _TRI_DEEP_DISJOINT_CAPTURE_OFFLINE,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    CAPTURE_MODES as _TRI_DEEP_DISJOINT_CAPTURE_MODES,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    EIP170_MAX_CONTRACT_BYTES as _TRI_DEEP_DISJOINT_EIP170_MAX_BYTES,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    TRI_DEEP_FLUID_DISJOINT_SCHEMA as _TRI_DEEP_FLUID_DISJOINT_SCHEMA,
+)
+from ..fastpath.reth_tri_deep_fluid_disjoint import (
+    VALID_ARCHITECTURE_VERDICTS as _TRI_DEEP_DISJOINT_VERDICTS,
 )
 from ..models.common import canonical_json, sha256_hex
 from .console_contract import validate_projection
@@ -2672,12 +2720,96 @@ _FLUID_WSTETH_PROBE_SECTION_KEYS = frozenset(
         "counts_toward_direct_5bps_gate",
     }
 )
+_TRI_DEEP_FLUID_DISJOINT_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "eval_binding_sha256",
+    "source_file_sha256",
+    "capture_mode",
+    "rpc_requests_used",
+    "cl_probe_block_number",
+    "same_block_all_four",
+    "max_block_drift",
+    "candidate_d_disjoint_pools_verified",
+    "candidate_d_unique_pool_count",
+    "candidate_d_shared_pool_count",
+    "total_cells",
+    "incumbent_win_count",
+    "candidate_b_win_count",
+    "candidate_c_win_count",
+    "candidate_d_win_count",
+    "none_profitable_count",
+    "cells_candidate_d_beats_incumbent",
+    "cells_candidate_d_beats_candidate_c",
+    "max_candidate_d_gain_vs_incumbent_wei",
+    "max_candidate_d_gain_vs_incumbent_bps",
+    "max_candidate_d_gain_vs_candidate_c_wei",
+    "max_shared_first_hop_slippage_wei",
+    "eip170_architecture_verdict",
+    "monolithic_post_margin_bytes",
+    "companion_post_margin_bytes",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "observation_only",
+)
+_TRI_DEEP_FLUID_DISJOINT_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_TRI_DEEP_FLUID_DISJOINT_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
+_TRI_DEEP_3TX_SHADOW_BUNDLE_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "spec_sha256",
+    "source_file_sha256",
+    "architecture_mode",
+    "bribe_policy",
+    "builder_count",
+    "tx_count",
+    "all_legs_pool_disjoint",
+    "unique_pool_count",
+    "pool_overlap_count",
+    "self_bid_collisions_admitted",
+    "sequential_depletion_accounted",
+    "combined_net_before_bribe_wei",
+    "total_policy_bribe_wei",
+    "combined_net_profit_after_bribe_wei",
+    "final_tx3_bribe_share_bps",
+    "bribe_concentration_lift_bps",
+    "fluid_disjoint_net_gain_vs_shared_wei",
+    "total_gas_used",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "observation_only",
+    "unsigned_only",
+    "raw_signed_tx_present",
+    "broadcast_attempted",
+)
+_TRI_DEEP_3TX_SHADOW_BUNDLE_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_TRI_DEEP_3TX_SHADOW_BUNDLE_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
 _NULLABLE_WAVE_MANIFEST_KEYS = frozenset(
     {
         "reth_curve_venues_probe_sha256",
         "reth_dual_deep_crossover_sweep_sha256",
         "reth_tri_deep_curve_eval_sha256",
         "reth_fluid_wsteth_probe_sha256",
+        "reth_tri_deep_fluid_disjoint_sha256",
+        "reth_tri_deep_3tx_shadow_bundle_sha256",
     }
 )
 _BPS_DENOM = 10_000
@@ -2718,6 +2850,8 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_dual_deep_crossover_sweep",
     "reth_tri_deep_curve_eval",
     "reth_fluid_wsteth_probe",
+    "reth_tri_deep_fluid_disjoint",
+    "reth_tri_deep_3tx_shadow_bundle",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -2908,6 +3042,14 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_fluid_wsteth_probe" in engines:
         engines["reth_fluid_wsteth_probe"] = _build_reth_fluid_wsteth_probe(
             engines["reth_fluid_wsteth_probe"]
+        )
+    if "reth_tri_deep_fluid_disjoint" in engines:
+        engines["reth_tri_deep_fluid_disjoint"] = _build_reth_tri_deep_fluid_disjoint(
+            engines["reth_tri_deep_fluid_disjoint"]
+        )
+    if "reth_tri_deep_3tx_shadow_bundle" in engines:
+        engines["reth_tri_deep_3tx_shadow_bundle"] = _build_reth_tri_deep_3tx_shadow_bundle(
+            engines["reth_tri_deep_3tx_shadow_bundle"]
         )
     return engines
 
@@ -3968,6 +4110,28 @@ def _empty_reth_fluid_wsteth_probe() -> dict[str, Any]:
     return {
         "available": False,
         **dict.fromkeys(_FLUID_WSTETH_PROBE_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_tri_deep_fluid_disjoint() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_TRI_DEEP_FLUID_DISJOINT_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_tri_deep_3tx_shadow_bundle() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_TRI_DEEP_3TX_SHADOW_BUNDLE_EMPTY_NON_AUTH_FIELDS, None),
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -15108,6 +15272,356 @@ def _build_reth_fluid_wsteth_probe(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_reth_tri_deep_fluid_disjoint(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_tri_deep_fluid_disjoint`` fail-closed."""
+    label = "reth_tri_deep_fluid_disjoint"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_TRI_DEEP_FLUID_DISJOINT_SECTION_KEYS) or any(
+            raw.get(field) is not None for field in _TRI_DEEP_FLUID_DISJOINT_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_tri_deep_fluid_disjoint availability")
+        return _empty_reth_tri_deep_fluid_disjoint()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _TRI_DEEP_FLUID_DISJOINT_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _TRI_DEEP_FLUID_DISJOINT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_TRI_DEEP_FLUID_DISJOINT_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    eval_binding_sha256 = _req_sha256(raw, "eval_binding_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    capture_mode = raw.get("capture_mode")
+    if type(capture_mode) is not str or capture_mode not in _TRI_DEEP_DISJOINT_CAPTURE_MODES:
+        raise ValueError(f"{label}.capture_mode invalid")
+    rpc_reqs = _req_nonneg_int(raw, "rpc_requests_used", label)
+    if rpc_reqs > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.rpc_requests_used out of uint64 range")
+    if capture_mode == _TRI_DEEP_DISJOINT_CAPTURE_OFFLINE:
+        if rpc_reqs != 0:
+            raise ValueError(f"{label} offline mode requires rpc_requests_used == 0")
+    elif rpc_reqs < 1:
+        raise ValueError(f"{label} live_same_block mode requires rpc_requests_used >= 1")
+
+    cl_blk = _req_nonneg_int(raw, "cl_probe_block_number", label)
+    if cl_blk < 1 or cl_blk > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.cl_probe_block_number out of uint64 positive range")
+
+    same_block = _req_bool(raw, "same_block_all_four", label)
+    max_drift = _req_nonneg_int(raw, "max_block_drift", label)
+    if max_drift > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.max_block_drift out of uint64 range")
+    if same_block is not (max_drift == 0):
+        raise ValueError(f"{label}.same_block_all_four disagrees with max_block_drift")
+    if capture_mode == _TRI_DEEP_DISJOINT_CAPTURE_LIVE and (not same_block or max_drift != 0):
+        raise ValueError(f"{label} live_same_block mode requires same_block_all_four and 0 drift")
+
+    disjoint_verified = _req_bool(raw, "candidate_d_disjoint_pools_verified", label)
+    unique_pools = _req_nonneg_int(raw, "candidate_d_unique_pool_count", label)
+    shared_pools = _req_nonneg_int(raw, "candidate_d_shared_pool_count", label)
+    if disjoint_verified is not True or unique_pools != 5 or shared_pools != 0:
+        raise ValueError(f"{label} 5-pool Candidate D disjointness proof inconsistent")
+
+    total_cells = _req_nonneg_int(raw, "total_cells", label)
+    if total_cells < 1 or total_cells > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.total_cells out of bounds")
+    inc_wins = _req_nonneg_int(raw, "incumbent_win_count", label)
+    cand_b_wins = _req_nonneg_int(raw, "candidate_b_win_count", label)
+    cand_c_wins = _req_nonneg_int(raw, "candidate_c_win_count", label)
+    cand_d_wins = _req_nonneg_int(raw, "candidate_d_win_count", label)
+    none_wins = _req_nonneg_int(raw, "none_profitable_count", label)
+    if inc_wins + cand_b_wins + cand_c_wins + cand_d_wins + none_wins != total_cells:
+        raise ValueError(f"{label} winner counts do not sum to total_cells")
+
+    cells_d_beats_inc = _req_nonneg_int(raw, "cells_candidate_d_beats_incumbent", label)
+    cells_d_beats_c = _req_nonneg_int(raw, "cells_candidate_d_beats_candidate_c", label)
+    if cells_d_beats_inc > cand_b_wins + cand_c_wins + cand_d_wins:
+        raise ValueError(f"{label}.cells_candidate_d_beats_incumbent conflicts with win counts")
+    if cells_d_beats_c > inc_wins + cand_b_wins + cand_d_wins:
+        raise ValueError(f"{label}.cells_candidate_d_beats_candidate_c conflicts with win counts")
+
+    max_d_inc_s = _req_signed_int_str(raw, "max_candidate_d_gain_vs_incumbent_wei", label)
+    max_d_inc = int(max_d_inc_s, 10)
+    if abs(max_d_inc) > _SATURN_EXIT_FORECAST_UINT256_MAX:
+        raise ValueError(f"{label}.max_candidate_d_gain_vs_incumbent_wei exceeds uint256 magnitude")
+    if (max_d_inc > 0) is not (cells_d_beats_inc > 0):
+        raise ValueError(
+            f"{label}.max_candidate_d_gain_vs_incumbent_wei sign conflicts with beating cells"
+        )
+    if cand_d_wins > 0 and max_d_inc < 0:
+        raise ValueError(
+            f"{label}.max_candidate_d_gain_vs_incumbent_wei negative despite Candidate D wins"
+        )
+
+    max_d_bps = raw.get("max_candidate_d_gain_vs_incumbent_bps")
+    if max_d_bps is not None:
+        if (
+            type(max_d_bps) is not int
+            or max_d_bps < -_BPS_DENOM
+            or max_d_bps > _SATURN_EXIT_FORECAST_UINT64_MAX
+        ):
+            raise ValueError(f"{label}.max_candidate_d_gain_vs_incumbent_bps out of bounds")
+        if max_d_bps > 0 and cells_d_beats_inc == 0:
+            raise ValueError(
+                f"{label}.max_candidate_d_gain_vs_incumbent_bps positive with 0 beating cells"
+            )
+
+    max_d_c_s = _req_signed_int_str(raw, "max_candidate_d_gain_vs_candidate_c_wei", label)
+    max_d_c = int(max_d_c_s, 10)
+    if abs(max_d_c) > _SATURN_EXIT_FORECAST_UINT256_MAX:
+        raise ValueError(
+            f"{label}.max_candidate_d_gain_vs_candidate_c_wei exceeds uint256 magnitude"
+        )
+    if (max_d_c > 0) is not (cells_d_beats_c > 0):
+        raise ValueError(
+            f"{label}.max_candidate_d_gain_vs_candidate_c_wei sign conflicts with beating cells"
+        )
+    if cand_d_wins > 0 and max_d_c < 0:
+        raise ValueError(
+            f"{label}.max_candidate_d_gain_vs_candidate_c_wei negative despite Candidate D wins"
+        )
+
+    max_slip_s = _req_signed_int_str(raw, "max_shared_first_hop_slippage_wei", label)
+    if abs(int(max_slip_s, 10)) > _SATURN_EXIT_FORECAST_UINT256_MAX:
+        raise ValueError(f"{label}.max_shared_first_hop_slippage_wei exceeds uint256 magnitude")
+
+    arch_verdict = raw.get("eip170_architecture_verdict")
+    if type(arch_verdict) is not str or arch_verdict not in _TRI_DEEP_DISJOINT_VERDICTS:
+        raise ValueError(f"{label}.eip170_architecture_verdict invalid")
+
+    mono_margin = raw.get("monolithic_post_margin_bytes")
+    comp_margin = raw.get("companion_post_margin_bytes")
+    if (
+        type(mono_margin) is not int
+        or mono_margin < -2 * _TRI_DEEP_DISJOINT_EIP170_MAX_BYTES
+        or mono_margin > _TRI_DEEP_DISJOINT_EIP170_MAX_BYTES - 2
+    ):
+        raise ValueError(f"{label}.monolithic_post_margin_bytes out of EIP-170 bounds")
+    if (
+        type(comp_margin) is not int
+        or comp_margin < 1 - _TRI_DEEP_DISJOINT_EIP170_MAX_BYTES
+        or comp_margin > _TRI_DEEP_DISJOINT_EIP170_MAX_BYTES - 1
+    ):
+        raise ValueError(f"{label}.companion_post_margin_bytes out of EIP-170 bounds")
+    if mono_margin < 0 and arch_verdict == _DISJOINT_VERDICT_MONOLITHIC:
+        raise ValueError(f"{label} negative monolithic margin conflicts with monolithic verdict")
+    if comp_margin < 0 and arch_verdict == _DISJOINT_VERDICT_COMPANION:
+        raise ValueError(f"{label} negative companion margin conflicts with companion verdict")
+    if arch_verdict == _DISJOINT_VERDICT_MONOLITHIC and (
+        cells_d_beats_c == 0 or cells_d_beats_inc == 0
+    ):
+        raise ValueError(f"{label} monolithic Fluid verdict requires Candidate D beating C and A")
+    if none_wins == total_cells and arch_verdict != _DISJOINT_VERDICT_KEEP:
+        raise ValueError(f"{label} zero profitable cells requires {_DISJOINT_VERDICT_KEEP!r}")
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _TRI_DEEP_FLUID_DISJOINT_SCHEMA,
+        "report_sha256": report_sha256,
+        "eval_binding_sha256": eval_binding_sha256,
+        "source_file_sha256": source_file_sha256,
+        "capture_mode": capture_mode,
+        "rpc_requests_used": rpc_reqs,
+        "cl_probe_block_number": cl_blk,
+        "same_block_all_four": same_block,
+        "max_block_drift": max_drift,
+        "candidate_d_disjoint_pools_verified": True,
+        "candidate_d_unique_pool_count": 5,
+        "candidate_d_shared_pool_count": 0,
+        "total_cells": total_cells,
+        "incumbent_win_count": inc_wins,
+        "candidate_b_win_count": cand_b_wins,
+        "candidate_c_win_count": cand_c_wins,
+        "candidate_d_win_count": cand_d_wins,
+        "none_profitable_count": none_wins,
+        "cells_candidate_d_beats_incumbent": cells_d_beats_inc,
+        "cells_candidate_d_beats_candidate_c": cells_d_beats_c,
+        "max_candidate_d_gain_vs_incumbent_wei": max_d_inc_s,
+        "max_candidate_d_gain_vs_incumbent_bps": max_d_bps,
+        "max_candidate_d_gain_vs_candidate_c_wei": max_d_c_s,
+        "max_shared_first_hop_slippage_wei": max_slip_s,
+        "eip170_architecture_verdict": arch_verdict,
+        "monolithic_post_margin_bytes": mono_margin,
+        "companion_post_margin_bytes": comp_margin,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _build_reth_tri_deep_3tx_shadow_bundle(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_tri_deep_3tx_shadow_bundle`` fail-closed."""
+    label = "reth_tri_deep_3tx_shadow_bundle"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_TRI_DEEP_3TX_SHADOW_BUNDLE_SECTION_KEYS) or any(
+            raw.get(field) is not None
+            for field in _TRI_DEEP_3TX_SHADOW_BUNDLE_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_tri_deep_3tx_shadow_bundle availability")
+        return _empty_reth_tri_deep_3tx_shadow_bundle()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _TRI_DEEP_3TX_SHADOW_BUNDLE_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    spec_sha256 = _req_sha256(raw, "spec_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or raw.get("unsigned_only") is not True
+        or raw.get("raw_signed_tx_present") is not False
+        or raw.get("broadcast_attempted") is not False
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(
+            f"{label} safety flags must lock shadow/observation/unsigned-only/no-broadcast/USD-0"
+        )
+
+    arch_mode = raw.get("architecture_mode")
+    if type(arch_mode) is not str or arch_mode not in _TRI_DEEP_3TX_ARCH_MODES:
+        raise ValueError(f"{label}.architecture_mode invalid")
+    bribe_policy = raw.get("bribe_policy")
+    if type(bribe_policy) is not str or bribe_policy not in _TRI_DEEP_3TX_BRIBE_POLICIES:
+        raise ValueError(f"{label}.bribe_policy invalid")
+
+    builder_count = _req_nonneg_int(raw, "builder_count", label)
+    if builder_count < 1 or builder_count > len(_TRI_DEEP_3TX_PBS_BUILDERS):
+        raise ValueError(f"{label}.builder_count out of canonical builder bounds")
+    tx_count = _req_nonneg_int(raw, "tx_count", label)
+    if tx_count != 3:
+        raise ValueError(f"{label}.tx_count must be 3")
+
+    all_disjoint = _req_bool(raw, "all_legs_pool_disjoint", label)
+    unique_pools = _req_nonneg_int(raw, "unique_pool_count", label)
+    overlap_pools = _req_nonneg_int(raw, "pool_overlap_count", label)
+    self_bid_collisions = _req_nonneg_int(raw, "self_bid_collisions_admitted", label)
+    seq_depletion = _req_bool(raw, "sequential_depletion_accounted", label)
+    if self_bid_collisions != 0 or seq_depletion is not True:
+        raise ValueError(
+            f"{label} requires 0 admitted self-bid collisions and sequential depletion accounted"
+        )
+
+    raw_fluid_gain = raw.get("fluid_disjoint_net_gain_vs_shared_wei")
+    fluid_gain_s: str | None
+    if arch_mode == _TRI_DEEP_3TX_MODE_FLUID_DISJOINT:
+        if all_disjoint is not True or unique_pools != 5 or overlap_pools != 0:
+            raise ValueError(f"{label} fluid disjoint mode requires 5 unique / 0 overlap pools")
+        if raw_fluid_gain is None:
+            raise ValueError(
+                f"{label} fluid disjoint mode requires fluid_disjoint_net_gain_vs_shared_wei"
+            )
+        fluid_gain_s = _req_signed_int_str(raw, "fluid_disjoint_net_gain_vs_shared_wei", label)
+        if abs(int(fluid_gain_s, 10)) > _SATURN_EXIT_FORECAST_UINT256_MAX:
+            raise ValueError(
+                f"{label}.fluid_disjoint_net_gain_vs_shared_wei exceeds uint256 magnitude"
+            )
+    else:
+        if all_disjoint is not False or unique_pools != 4 or overlap_pools != 1:
+            raise ValueError(f"{label} shared Ekubo mode requires 4 unique / 1 overlap pools")
+        if raw_fluid_gain is not None:
+            raise ValueError(
+                f"{label} shared Ekubo mode must have null fluid_disjoint_net_gain_vs_shared_wei"
+            )
+        fluid_gain_s = None
+
+    net_pre_s = _req_uint_str(raw, "combined_net_before_bribe_wei", label)
+    bribe_s = _req_uint_str(raw, "total_policy_bribe_wei", label)
+    net_post_s = _req_uint_str(raw, "combined_net_profit_after_bribe_wei", label)
+    net_pre = int(net_pre_s, 10)
+    bribe_w = int(bribe_s, 10)
+    net_post = int(net_post_s, 10)
+    if (
+        net_pre > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or bribe_w > _SATURN_EXIT_FORECAST_UINT256_MAX
+        or net_post > _SATURN_EXIT_FORECAST_UINT256_MAX
+    ):
+        raise ValueError(f"{label} wei accounting fields exceed uint256 range")
+    if net_pre != bribe_w + net_post:
+        raise ValueError(
+            f"{label} violates 0-wei conservation: net_before != total_bribe + net_after"
+        )
+
+    final_share_bps = _req_bps_int(raw, "final_tx3_bribe_share_bps", label)
+    lift_bps = _req_bps_int(raw, "bribe_concentration_lift_bps", label)
+    if bribe_w == 0 and (final_share_bps != 0 or lift_bps != 0):
+        raise ValueError(f"{label} zero total_policy_bribe_wei requires 0 share and 0 lift bps")
+    if bribe_policy == _TRI_DEEP_3TX_BRIBE_REVERSE_WATERFALL and final_share_bps < lift_bps:
+        raise ValueError(
+            f"{label} reverse-waterfall final_tx3_bribe_share_bps cannot be below lift bps"
+        )
+    if bribe_policy == _TRI_DEEP_3TX_BRIBE_PROPORTIONAL and (
+        final_share_bps + lift_bps > _BPS_DENOM
+    ):
+        raise ValueError(f"{label} proportional share + concentration lift exceeds 10,000 bps")
+
+    total_gas = _req_nonneg_int(raw, "total_gas_used", label)
+    if total_gas < 3 or total_gas > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.total_gas_used out of bounds")
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _TRI_DEEP_3TX_SHADOW_BUNDLE_SCHEMA,
+        "report_sha256": report_sha256,
+        "spec_sha256": spec_sha256,
+        "source_file_sha256": source_file_sha256,
+        "architecture_mode": arch_mode,
+        "bribe_policy": bribe_policy,
+        "builder_count": builder_count,
+        "tx_count": 3,
+        "all_legs_pool_disjoint": all_disjoint,
+        "unique_pool_count": unique_pools,
+        "pool_overlap_count": overlap_pools,
+        "self_bid_collisions_admitted": 0,
+        "sequential_depletion_accounted": True,
+        "combined_net_before_bribe_wei": net_pre_s,
+        "total_policy_bribe_wei": bribe_s,
+        "combined_net_profit_after_bribe_wei": net_post_s,
+        "final_tx3_bribe_share_bps": final_share_bps,
+        "bribe_concentration_lift_bps": lift_bps,
+        "fluid_disjoint_net_gain_vs_shared_wei": fluid_gain_s,
+        "total_gas_used": total_gas,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "unsigned_only": True,
+        "raw_signed_tx_present": False,
+        "broadcast_attempted": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -15170,6 +15684,8 @@ def _validate_manifest_reth_digests(
         ("reth_dual_deep_crossover_sweep_sha256", "reth_dual_deep_crossover_sweep"),
         ("reth_tri_deep_curve_eval_sha256", "reth_tri_deep_curve_eval"),
         ("reth_fluid_wsteth_probe_sha256", "reth_fluid_wsteth_probe"),
+        ("reth_tri_deep_fluid_disjoint_sha256", "reth_tri_deep_fluid_disjoint"),
+        ("reth_tri_deep_3tx_shadow_bundle_sha256", "reth_tri_deep_3tx_shadow_bundle"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
