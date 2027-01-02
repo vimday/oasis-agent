@@ -144,6 +144,12 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     verify_dual_deep_whale_report,
 )
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    FLUID_WSTETH_PROBE_SCHEMA as _FLUID_WSTETH_PROBE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_fluid_wsteth_probe import (
+    verify_reth_fluid_wsteth_probe_report,
+)
 from oasis_agent.fastpath.reth_live_deposit_regime import (
     REPORT_SCHEMA as _LIVE_DEPOSIT_REGIME_SCHEMA,
 )
@@ -185,6 +191,12 @@ from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
 )
 from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
     verify_saturn_unlock_watcher_report,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    TRI_DEEP_CURVE_EVAL_SCHEMA as _TRI_DEEP_CURVE_EVAL_SCHEMA,
+)
+from oasis_agent.fastpath.reth_tri_deep_curve_eval import (
+    verify_reth_tri_deep_curve_eval_report,
 )
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as _WHALE_EXIT_SPLIT_SCHEMA,
@@ -12299,6 +12311,144 @@ def _ingest_reth_dual_deep_crossover_sweep(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_tri_deep_curve_eval(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth tri deep curve eval"
+    )
+    _require_nested_non_authority(doc, "reth tri deep curve eval", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth tri deep curve eval")
+    label = "reth_tri_deep_curve_eval"
+    if doc.get("schema") != _TRI_DEEP_CURVE_EVAL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_TRI_DEEP_CURVE_EVAL_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_reth_tri_deep_curve_eval_report(doc):
+        raise ValueError(f"{label} failed fail-closed tri-deep Curve eval verification")
+
+    prov = doc["provenance"]
+    verdict = doc["eip170_verdict"]
+    summary = doc["summary"]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _TRI_DEEP_CURVE_EVAL_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "eval_binding_sha256": str(prov["eval_binding_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "cl_probe_block_number": int(prov["cl_probe_block_number"]),
+        "wsteth_pools_block_number": int(prov["wsteth_pools_block_number"]),
+        "curve_venues_block_number": int(prov["curve_venues_block_number"]),
+        "same_block_all_three": bool(prov["same_block_all_three"]),
+        "block_drift_curve_vs_cl": int(prov["block_drift_curve_vs_cl"]),
+        "target_curve_pool_key": str(prov["target_curve_pool_key"]),
+        "total_cells": int(summary["total_cells"]),
+        "incumbent_win_count": int(summary["incumbent_win_count"]),
+        "candidate_b_win_count": int(summary["candidate_b_win_count"]),
+        "candidate_c_win_count": int(summary["candidate_c_win_count"]),
+        "none_profitable_count": int(summary["none_profitable_count"]),
+        "cells_any_curve_beats_incumbent": int(summary["cells_any_curve_beats_incumbent"]),
+        "max_best_curve_gain_vs_incumbent_wei": str(
+            summary["max_best_curve_gain_vs_incumbent_wei"]
+        ),
+        "max_best_curve_gain_bps_of_incumbent": (
+            None
+            if summary["max_best_curve_gain_bps_of_incumbent"] is None
+            else int(summary["max_best_curve_gain_bps_of_incumbent"])
+        ),
+        "max_shared_first_hop_marginal_slippage_wei": str(
+            summary["max_shared_first_hop_marginal_slippage_wei"]
+        ),
+        "qualifying_max_c_unshared_potential_wei": str(
+            verdict["qualifying_max_c_unshared_potential_wei"]
+        ),
+        "curve_adapter_contract_verdict": str(verdict["curve_adapter_contract_verdict"]),
+        "eip170_executor_remaining_bytes": int(verdict["eip170_executor_remaining_bytes"]),
+        "projected_post_adapter_margin_bytes": int(verdict["projected_post_adapter_margin_bytes"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _ingest_reth_fluid_wsteth_probe(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth fluid wsteth probe"
+    )
+    _require_nested_non_authority(doc, "reth fluid wsteth probe", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth fluid wsteth probe")
+    label = "reth_fluid_wsteth_probe"
+    if doc.get("schema") != _FLUID_WSTETH_PROBE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_FLUID_WSTETH_PROBE_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_reth_fluid_wsteth_probe_report(doc):
+        raise ValueError(f"{label} failed fail-closed Fluid wstETH probe verification")
+
+    prov = doc["provenance"]
+    pool = doc["fluid_pool"]
+    verdict = doc["first_hop_adapter_verdict"]
+    summary = doc["summary"]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _FLUID_WSTETH_PROBE_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "probe_binding_sha256": str(prov["probe_binding_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "block_number": int(prov["block_number"]),
+        "block_hash": str(prov["block_hash"]),
+        "capture_mode": str(prov["capture_mode"]),
+        "el_requests_used": int(prov["el_requests_used"]),
+        "pool_key": str(pool["pool_key"]),
+        "pool_address": str(pool["address"]),
+        "fee_pips": int(pool["fee_pips"]),
+        "total_available_wsteth_wei": str(pool["total_available_wsteth_wei"]),
+        "total_available_eth_wei": str(pool["total_available_eth_wei"]),
+        "ladder_count": int(summary["ladder_count"]),
+        "fluid_quotable_count": int(summary["fluid_quotable_count"]),
+        "ekubo_baseline_available": bool(verdict["ekubo_baseline_available"]),
+        "crossover_size_eth": (
+            None if verdict["crossover_size_eth"] is None else int(verdict["crossover_size_eth"])
+        ),
+        "crossover_size_gross_eth": (
+            None
+            if verdict["crossover_size_gross_eth"] is None
+            else int(verdict["crossover_size_gross_eth"])
+        ),
+        "ekubo_depth_cliff_sizes_eth": [int(s) for s in verdict["ekubo_depth_cliff_sizes_eth"]],
+        "max_size_fluid_price_impact_vs_1eth_millibps": (
+            None
+            if summary["max_size_fluid_price_impact_vs_1eth_millibps"] is None
+            else int(summary["max_size_fluid_price_impact_vs_1eth_millibps"])
+        ),
+        "first_hop_adapter_verdict": str(verdict["verdict"]),
+        "eip170_executor_remaining_bytes": int(verdict["eip170_executor_remaining_bytes"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -12347,6 +12497,8 @@ def run_radar(
     reth_saturn_exit_settlement_forecast_json: Path | None = None,
     reth_curve_venues_probe_json: Path | None = None,
     reth_dual_deep_crossover_sweep_json: Path | None = None,
+    reth_tri_deep_curve_eval_json: Path | None = None,
+    reth_fluid_wsteth_probe_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -12523,6 +12675,16 @@ def run_radar(
         if reth_dual_deep_crossover_sweep_json is not None
         else None
     )
+    reth_tri_deep_curve_eval_report = (
+        _ingest_reth_tri_deep_curve_eval(reth_tri_deep_curve_eval_json)
+        if reth_tri_deep_curve_eval_json is not None
+        else None
+    )
+    reth_fluid_wsteth_probe_report = (
+        _ingest_reth_fluid_wsteth_probe(reth_fluid_wsteth_probe_json)
+        if reth_fluid_wsteth_probe_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -12635,6 +12797,10 @@ def run_radar(
         report["reth_curve_venues_probe"] = reth_curve_venues_probe_report
     if reth_dual_deep_crossover_sweep_report is not None:
         report["reth_dual_deep_crossover_sweep"] = reth_dual_deep_crossover_sweep_report
+    if reth_tri_deep_curve_eval_report is not None:
+        report["reth_tri_deep_curve_eval"] = reth_tri_deep_curve_eval_report
+    if reth_fluid_wsteth_probe_report is not None:
+        report["reth_fluid_wsteth_probe"] = reth_fluid_wsteth_probe_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -12751,6 +12917,12 @@ def run_radar(
         manifest["reth_dual_deep_crossover_sweep_sha256"] = reth_dual_deep_crossover_sweep_report[
             "report_sha256"
         ]
+    if reth_tri_deep_curve_eval_report is not None:
+        manifest["reth_tri_deep_curve_eval_sha256"] = reth_tri_deep_curve_eval_report[
+            "report_sha256"
+        ]
+    if reth_fluid_wsteth_probe_report is not None:
+        manifest["reth_fluid_wsteth_probe_sha256"] = reth_fluid_wsteth_probe_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -13085,6 +13257,26 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-dual-deep-2tx-crossover-sweep.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-tri-deep-curve-eval-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only 0-RPC three-deep-pool Curve second-leg & EIP-170 "
+            "bytecode economic evaluation report JSON "
+            "(oasis.reth-tri-deep-curve-eval.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-fluid-wsteth-probe-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only 2-RPC Fluid DEX Pool #1 wstETH/ETH first-hop & "
+            "Ekubo head-to-head probe report JSON "
+            "(oasis.reth-fluid-wsteth-probe.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -13137,6 +13329,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             reth_curve_venues_probe_json=args.reth_curve_venues_probe_json,
             reth_dual_deep_crossover_sweep_json=args.reth_dual_deep_crossover_sweep_json,
+            reth_tri_deep_curve_eval_json=args.reth_tri_deep_curve_eval_json,
+            reth_fluid_wsteth_probe_json=args.reth_fluid_wsteth_probe_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
