@@ -49,6 +49,108 @@ from ..fastpath.reth_burnable_collateral_regime import (
 from ..fastpath.reth_burnable_collateral_regime import (
     classify_immediate_actionability as _classify_burnable_collateral_actionability,
 )
+from ..fastpath.reth_curve_adapter_spec import (
+    ATOMIC_EKUBO_WSTETH_CURVE_PACKED_CALLDATA_BYTES as _CURVE_ADAPTER_PACKED_BYTES,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    ATOMIC_EKUBO_WSTETH_CURVE_PACKED_SELECTOR_HEX as _CURVE_ADAPTER_SELECTOR_HEX,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    CALLDATA_BYTES_SAVED_VS_STANDARD_ABI as _CURVE_ADAPTER_BYTES_SAVED,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    EIP170_LIMIT_BYTES as _CURVE_ADAPTER_EIP170_LIMIT,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    EIP3860_INITCODE_LIMIT_BYTES as _CURVE_ADAPTER_EIP3860_LIMIT,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    MAX_CURVE_ADAPTER_BUDGET_BYTES as _CURVE_ADAPTER_MAX_BUDGET,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    READINESS_DEFER_TO_COMPANION_TX3_DESIGN as _CURVE_ADAPTER_READINESS_DEFER,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    READINESS_HOLD_PENDING_MULTIBLOCK_EVIDENCE as _CURVE_ADAPTER_READINESS_HOLD,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    READINESS_READY_FOR_ISOLATED_ANVIL_PROTOTYPE as _CURVE_ADAPTER_READINESS_READY,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_DEFER_EIP170_MARGIN_BREACHED as _CURVE_ADAPTER_REASON_EIP170_BREACHED,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_DEFER_MONITOR_RECOMMENDS_COMPANION_TX3 as _CURVE_ADAPTER_REASON_COMPANION,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_HOLD_MONITOR_ABSENT as _CURVE_ADAPTER_REASON_MONITOR_ABSENT,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_HOLD_MONITOR_INSUFFICIENT_SAMPLES as _CURVE_ADAPTER_REASON_INSUFFICIENT,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_HOLD_MONITOR_KEEP_INCUMBENT as _CURVE_ADAPTER_REASON_KEEP_INCUMBENT,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_HOLD_MONITOR_SAME_BLOCK_SAMPLES_BELOW_FLOOR as _CURVE_ADAPTER_REASON_BELOW_FLOOR,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    REASON_READY_EIP170_AND_MONOLITHIC_CONSENSUS as _CURVE_ADAPTER_REASON_READY,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    RETH_CURVE_ADAPTER_EIP170_AUDIT_SCHEMA as _CURVE_ADAPTER_EIP170_AUDIT_SCHEMA,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    VALID_CONTRACT_PROTOTYPE_READINESS as _CURVE_ADAPTER_VALID_READINESS,
+)
+from ..fastpath.reth_curve_adapter_spec import (
+    VALID_READINESS_REASONS as _CURVE_ADAPTER_VALID_REASONS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    CONSERVATIVE_CURVE_WSTETH_TX_BASE_GAS as _CURVE_OSAKA_DRILL_BASELINE_GAS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    CURVE_OSAKA_DRILL_SCHEMA as _CURVE_OSAKA_DRILL_SCHEMA,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    MAX_DRILL_SIZES_LEN as _CURVE_OSAKA_DRILL_MAX_SIZES,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    MAX_EKUBO_FIRST_HOP_OVERHEAD_GAS as _CURVE_OSAKA_DRILL_MAX_OVERHEAD_GAS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    MAX_RECEIPT_GAS_USED as _CURVE_OSAKA_DRILL_MAX_RECEIPT_GAS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    MIN_DRILL_SIZES_LEN as _CURVE_OSAKA_DRILL_MIN_SIZES,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    MIN_EKUBO_FIRST_HOP_OVERHEAD_GAS as _CURVE_OSAKA_DRILL_MIN_OVERHEAD_GAS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    MIN_RECEIPT_GAS_USED as _CURVE_OSAKA_DRILL_MIN_RECEIPT_GAS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    PARITY_TOLERANCE_BPS as _CURVE_OSAKA_DRILL_PARITY_TOL_BPS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    RECOMMENDED_GAS_BUFFER_STEP as _CURVE_OSAKA_DRILL_BUFFER_STEP,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    SUPPORTED_HARDFORKS as _CURVE_OSAKA_DRILL_HARDFORKS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    VALID_CAPTURE_MODES as _CURVE_OSAKA_DRILL_CAPTURE_MODES,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    VALID_GAS_CALIBRATION_VERDICTS as _CURVE_OSAKA_DRILL_VERDICTS,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    classify_gas_calibration_verdict as _classify_curve_osaka_gas_verdict,
+)
+from ..fastpath.reth_curve_osaka_drill import (
+    compute_recommended_curve_tx_base_gas as _compute_curve_osaka_rec_gas,
+)
 from ..fastpath.reth_curve_venues import (
     ADAPTER_VERDICT_SET as _CURVE_VENUES_ADAPTER_VERDICTS,
 )
@@ -2883,6 +2985,106 @@ _TRI_DEEP_FLUID_MONITOR_SECTION_KEYS = frozenset(
         "counts_toward_direct_5bps_gate",
     }
 )
+_CURVE_OSAKA_GAS_DRILL_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "source_file_sha256",
+    "capture_mode",
+    "fork_block_number",
+    "fork_block_hash",
+    "hardfork",
+    "size_count",
+    "executed_size_count",
+    "failed_size_count",
+    "all_sizes_executed",
+    "all_exact_0wei_parity",
+    "all_within_1bps_parity",
+    "all_burn_eth_parity_0wei",
+    "all_probe_get_dy_match_0wei",
+    "all_offline_lower_bound_conservative",
+    "max_abs_evm_vs_get_dy_drift_wei",
+    "max_evm_vs_get_dy_drift_bps",
+    "median_curve_exchange_gas",
+    "max_curve_exchange_gas",
+    "median_reth_burn_gas",
+    "ekubo_first_hop_overhead_gas",
+    "median_calibrated_curve_tx_total_gas",
+    "max_calibrated_curve_tx_total_gas",
+    "conservative_baseline_gas",
+    "recommended_calibrated_curve_tx_base_gas",
+    "gas_calibration_verdict",
+    "delta_vs_470k_gas",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "observation_only",
+    "local_fork_only",
+)
+_CURVE_OSAKA_GAS_DRILL_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_CURVE_OSAKA_GAS_DRILL_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
+_CURVE_ADAPTER_MIN_COMPONENT_BYTES = 7
+_CURVE_ADAPTER_HOLD_MONITOR_REASONS = frozenset(
+    {
+        _CURVE_ADAPTER_REASON_BELOW_FLOOR,
+        _CURVE_ADAPTER_REASON_INSUFFICIENT,
+        _CURVE_ADAPTER_REASON_KEEP_INCUMBENT,
+    }
+)
+_CURVE_ADAPTER_EIP170_AUDIT_EMPTY_NON_AUTH_FIELDS = (
+    "status",
+    "schema",
+    "report_sha256",
+    "source_file_sha256",
+    "runtime_bytecode_bytes",
+    "eip170_limit_bytes",
+    "remaining_eip170_margin_bytes",
+    "within_eip170_limit",
+    "creation_bytecode_bytes",
+    "eip3860_initcode_limit_bytes",
+    "remaining_eip3860_margin_bytes",
+    "within_eip3860_limit",
+    "runtime_bytecode_keccak256",
+    "estimated_curve_adapter_bytes",
+    "safe_margin_floor_bytes",
+    "projected_runtime_bytes",
+    "projected_remaining_margin_bytes",
+    "fits_within_eip170_safely",
+    "selector_hex",
+    "packed_calldata_bytes",
+    "calldata_bytes_saved_vs_standard_abi",
+    "selector_non_collision_verified",
+    "eip2028_calldata_gas",
+    "eip7623_calldata_floor_gas",
+    "monitor_provided",
+    "monitor_verified",
+    "monitor_report_sha256",
+    "contract_prototype_readiness",
+    "readiness_reason",
+    "safety_invariants_all_passed",
+    "contract_modified",
+    "rpc_requests_used",
+    "rpc_cost_usd_micros",
+    "shadow_only",
+    "observation_only",
+)
+_CURVE_ADAPTER_EIP170_AUDIT_SECTION_KEYS = frozenset(
+    {
+        "available",
+        *_CURVE_ADAPTER_EIP170_AUDIT_EMPTY_NON_AUTH_FIELDS,
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+)
 _NULLABLE_WAVE_MANIFEST_KEYS = frozenset(
     {
         "reth_curve_venues_probe_sha256",
@@ -2892,6 +3094,8 @@ _NULLABLE_WAVE_MANIFEST_KEYS = frozenset(
         "reth_tri_deep_fluid_disjoint_sha256",
         "reth_tri_deep_3tx_shadow_bundle_sha256",
         "reth_tri_deep_fluid_monitor_sha256",
+        "reth_curve_osaka_gas_drill_sha256",
+        "reth_curve_adapter_eip170_audit_sha256",
     }
 )
 _BPS_DENOM = 10_000
@@ -2935,6 +3139,8 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_tri_deep_fluid_disjoint",
     "reth_tri_deep_3tx_shadow_bundle",
     "reth_tri_deep_fluid_monitor",
+    "reth_curve_osaka_gas_drill",
+    "reth_curve_adapter_eip170_audit",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -3137,6 +3343,14 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_tri_deep_fluid_monitor" in engines:
         engines["reth_tri_deep_fluid_monitor"] = _build_reth_tri_deep_fluid_monitor(
             engines["reth_tri_deep_fluid_monitor"]
+        )
+    if "reth_curve_osaka_gas_drill" in engines:
+        engines["reth_curve_osaka_gas_drill"] = _build_reth_curve_osaka_gas_drill(
+            engines["reth_curve_osaka_gas_drill"]
+        )
+    if "reth_curve_adapter_eip170_audit" in engines:
+        engines["reth_curve_adapter_eip170_audit"] = _build_reth_curve_adapter_eip170_audit(
+            engines["reth_curve_adapter_eip170_audit"]
         )
     return engines
 
@@ -4230,6 +4444,28 @@ def _empty_reth_tri_deep_fluid_monitor() -> dict[str, Any]:
     return {
         "available": False,
         **dict.fromkeys(_TRI_DEEP_FLUID_MONITOR_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_curve_osaka_gas_drill() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_CURVE_OSAKA_GAS_DRILL_EMPTY_NON_AUTH_FIELDS, None),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_curve_adapter_eip170_audit() -> dict[str, Any]:
+    return {
+        "available": False,
+        **dict.fromkeys(_CURVE_ADAPTER_EIP170_AUDIT_EMPTY_NON_AUTH_FIELDS, None),
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -15931,6 +16167,399 @@ def _build_reth_tri_deep_fluid_monitor(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_reth_curve_osaka_gas_drill(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_curve_osaka_gas_drill`` fail-closed."""
+    label = "reth_curve_osaka_gas_drill"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_CURVE_OSAKA_GAS_DRILL_SECTION_KEYS) or any(
+            raw.get(field) is not None for field in _CURVE_OSAKA_GAS_DRILL_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_curve_osaka_gas_drill availability")
+        return _empty_reth_curve_osaka_gas_drill()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _CURVE_OSAKA_GAS_DRILL_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _CURVE_OSAKA_DRILL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CURVE_OSAKA_DRILL_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or raw.get("local_fork_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation/local-fork-only/USD-0")
+
+    capture_mode = raw.get("capture_mode")
+    if type(capture_mode) is not str or capture_mode not in _CURVE_OSAKA_DRILL_CAPTURE_MODES:
+        raise ValueError(f"{label}.capture_mode invalid")
+    fork_block_number = _req_nonneg_int(raw, "fork_block_number", label)
+    if fork_block_number < 1 or fork_block_number > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.fork_block_number out of bounds")
+    fork_block_hash = raw.get("fork_block_hash")
+    if (
+        type(fork_block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(fork_block_hash) is None
+        or fork_block_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.fork_block_hash must be a non-zero lowercase 32-byte hex hash")
+    hardfork = raw.get("hardfork")
+    if type(hardfork) is not str or hardfork not in _CURVE_OSAKA_DRILL_HARDFORKS:
+        raise ValueError(f"{label}.hardfork invalid")
+
+    size_count = _req_nonneg_int(raw, "size_count", label)
+    if not (_CURVE_OSAKA_DRILL_MIN_SIZES <= size_count <= _CURVE_OSAKA_DRILL_MAX_SIZES):
+        raise ValueError(f"{label}.size_count out of bounds")
+    executed_size_count = _req_nonneg_int(raw, "executed_size_count", label)
+    failed_size_count = _req_nonneg_int(raw, "failed_size_count", label)
+    if executed_size_count < 1 or executed_size_count + failed_size_count != size_count:
+        raise ValueError(f"{label} executed_size_count + failed_size_count != size_count")
+    all_sizes_executed = _req_bool(raw, "all_sizes_executed", label)
+    if all_sizes_executed is not (failed_size_count == 0 and executed_size_count == size_count):
+        raise ValueError(f"{label}.all_sizes_executed inconsistent with counts")
+
+    all_exact_0wei_parity = _req_bool(raw, "all_exact_0wei_parity", label)
+    all_within_1bps_parity = _req_bool(raw, "all_within_1bps_parity", label)
+    all_burn_eth_parity_0wei = _req_bool(raw, "all_burn_eth_parity_0wei", label)
+    all_probe_get_dy_match = _opt_bool(raw, "all_probe_get_dy_match_0wei")
+    all_lb_conservative = _opt_bool(raw, "all_offline_lower_bound_conservative")
+
+    max_abs_drift_wei = _req_uint_str(raw, "max_abs_evm_vs_get_dy_drift_wei", label)
+    if int(max_abs_drift_wei, 10) > _SATURN_EXIT_FORECAST_UINT256_MAX:
+        raise ValueError(f"{label}.max_abs_evm_vs_get_dy_drift_wei exceeds uint256 range")
+    max_drift_bps = _req_nonneg_int(raw, "max_evm_vs_get_dy_drift_bps", label)
+    if max_drift_bps > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.max_evm_vs_get_dy_drift_bps out of uint64 range")
+    if (max_abs_drift_wei == "0") is not (max_drift_bps == 0):
+        raise ValueError(
+            f"{label} max_abs_evm_vs_get_dy_drift_wei zero-state conflicts with drift bps"
+        )
+    if all_exact_0wei_parity is not (max_abs_drift_wei == "0" and max_drift_bps == 0):
+        raise ValueError(f"{label}.all_exact_0wei_parity conflicts with max drift fields")
+    if all_within_1bps_parity is not (max_drift_bps <= _CURVE_OSAKA_DRILL_PARITY_TOL_BPS):
+        raise ValueError(f"{label}.all_within_1bps_parity conflicts with drift bps")
+
+    med_exchange_gas = _req_nonneg_int(raw, "median_curve_exchange_gas", label)
+    max_exchange_gas = _req_nonneg_int(raw, "max_curve_exchange_gas", label)
+    med_burn_gas = _req_nonneg_int(raw, "median_reth_burn_gas", label)
+    ekubo_overhead_gas = _req_nonneg_int(raw, "ekubo_first_hop_overhead_gas", label)
+    med_calibrated_gas = _req_nonneg_int(raw, "median_calibrated_curve_tx_total_gas", label)
+    max_calibrated_gas = _req_nonneg_int(raw, "max_calibrated_curve_tx_total_gas", label)
+    conservative_baseline = _req_nonneg_int(raw, "conservative_baseline_gas", label)
+    recommended_gas = _req_nonneg_int(raw, "recommended_calibrated_curve_tx_base_gas", label)
+
+    if not (
+        _CURVE_OSAKA_DRILL_MIN_RECEIPT_GAS <= med_exchange_gas <= _CURVE_OSAKA_DRILL_MAX_RECEIPT_GAS
+    ):
+        raise ValueError(f"{label}.median_curve_exchange_gas out of receipt gas range")
+    if not (med_exchange_gas <= max_exchange_gas <= _CURVE_OSAKA_DRILL_MAX_RECEIPT_GAS):
+        raise ValueError(f"{label}.max_curve_exchange_gas inconsistent with median/cap")
+    if not (
+        _CURVE_OSAKA_DRILL_MIN_RECEIPT_GAS <= med_burn_gas <= _CURVE_OSAKA_DRILL_MAX_RECEIPT_GAS
+    ):
+        raise ValueError(f"{label}.median_reth_burn_gas out of receipt gas range")
+    if not (
+        _CURVE_OSAKA_DRILL_MIN_OVERHEAD_GAS
+        <= ekubo_overhead_gas
+        <= _CURVE_OSAKA_DRILL_MAX_OVERHEAD_GAS
+    ):
+        raise ValueError(f"{label}.ekubo_first_hop_overhead_gas out of range")
+    min_calibrated_possible = ekubo_overhead_gas + 2 * _CURVE_OSAKA_DRILL_MIN_RECEIPT_GAS
+    min_max_calibrated = ekubo_overhead_gas + max_exchange_gas + _CURVE_OSAKA_DRILL_MIN_RECEIPT_GAS
+    max_max_calibrated = ekubo_overhead_gas + max_exchange_gas + _CURVE_OSAKA_DRILL_MAX_RECEIPT_GAS
+    if med_calibrated_gas < min_calibrated_possible or max_calibrated_gas < med_calibrated_gas:
+        raise ValueError(f"{label} calibrated total gas bounds inconsistent")
+    if not (min_max_calibrated <= max_calibrated_gas <= max_max_calibrated):
+        raise ValueError(f"{label}.max_calibrated_curve_tx_total_gas inconsistent with components")
+    if executed_size_count == 1 and (
+        max_exchange_gas != med_exchange_gas
+        or max_calibrated_gas != med_calibrated_gas
+        or max_calibrated_gas != ekubo_overhead_gas + med_exchange_gas + med_burn_gas
+    ):
+        raise ValueError(f"{label} single-size gas aggregates inconsistent")
+
+    if conservative_baseline != _CURVE_OSAKA_DRILL_BASELINE_GAS:
+        raise ValueError(
+            f"{label}.conservative_baseline_gas must be {_CURVE_OSAKA_DRILL_BASELINE_GAS}"
+        )
+    exp_recommended = _compute_curve_osaka_rec_gas(
+        max_calibrated_gas, step=_CURVE_OSAKA_DRILL_BUFFER_STEP
+    )
+    if recommended_gas != exp_recommended:
+        raise ValueError(f"{label}.recommended_calibrated_curve_tx_base_gas formula mismatch")
+
+    delta_vs_470k = raw.get("delta_vs_470k_gas")
+    if type(delta_vs_470k) is not int or delta_vs_470k != recommended_gas - conservative_baseline:
+        raise ValueError(f"{label}.delta_vs_470k_gas must equal recommended - baseline")
+
+    verdict = raw.get("gas_calibration_verdict")
+    exp_verdict = _classify_curve_osaka_gas_verdict(
+        recommended_gas, conservative_baseline_gas=conservative_baseline
+    )
+    if (
+        type(verdict) is not str
+        or verdict not in _CURVE_OSAKA_DRILL_VERDICTS
+        or verdict != exp_verdict
+    ):
+        raise ValueError(f"{label}.gas_calibration_verdict conflicts with calibrated gas")
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _CURVE_OSAKA_DRILL_SCHEMA,
+        "report_sha256": report_sha256,
+        "source_file_sha256": source_file_sha256,
+        "capture_mode": capture_mode,
+        "fork_block_number": fork_block_number,
+        "fork_block_hash": fork_block_hash,
+        "hardfork": hardfork,
+        "size_count": size_count,
+        "executed_size_count": executed_size_count,
+        "failed_size_count": failed_size_count,
+        "all_sizes_executed": all_sizes_executed,
+        "all_exact_0wei_parity": all_exact_0wei_parity,
+        "all_within_1bps_parity": all_within_1bps_parity,
+        "all_burn_eth_parity_0wei": all_burn_eth_parity_0wei,
+        "all_probe_get_dy_match_0wei": all_probe_get_dy_match,
+        "all_offline_lower_bound_conservative": all_lb_conservative,
+        "max_abs_evm_vs_get_dy_drift_wei": max_abs_drift_wei,
+        "max_evm_vs_get_dy_drift_bps": max_drift_bps,
+        "median_curve_exchange_gas": med_exchange_gas,
+        "max_curve_exchange_gas": max_exchange_gas,
+        "median_reth_burn_gas": med_burn_gas,
+        "ekubo_first_hop_overhead_gas": ekubo_overhead_gas,
+        "median_calibrated_curve_tx_total_gas": med_calibrated_gas,
+        "max_calibrated_curve_tx_total_gas": max_calibrated_gas,
+        "conservative_baseline_gas": conservative_baseline,
+        "recommended_calibrated_curve_tx_base_gas": recommended_gas,
+        "gas_calibration_verdict": verdict,
+        "delta_vs_470k_gas": delta_vs_470k,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "local_fork_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _build_reth_curve_adapter_eip170_audit(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_curve_adapter_eip170_audit`` fail-closed."""
+    label = "reth_curve_adapter_eip170_audit"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if not set(raw).issubset(_CURVE_ADAPTER_EIP170_AUDIT_SECTION_KEYS) or any(
+            raw.get(field) is not None
+            for field in _CURVE_ADAPTER_EIP170_AUDIT_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_curve_adapter_eip170_audit availability")
+        return _empty_reth_curve_adapter_eip170_audit()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _CURVE_ADAPTER_EIP170_AUDIT_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("status") != "verified":
+        raise ValueError(f"{label}.status must be 'verified'")
+    if raw.get("schema") != _CURVE_ADAPTER_EIP170_AUDIT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CURVE_ADAPTER_EIP170_AUDIT_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    source_file_sha256 = _req_sha256(raw, "source_file_sha256", label)
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or raw.get("contract_modified") is not False
+        or type(raw.get("rpc_requests_used")) is not int
+        or raw.get("rpc_requests_used") != 0
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(
+            f"{label} safety flags must lock shadow/observation-only/contract_modified=false/0-RPC"
+        )
+
+    runtime_bytes = _req_nonneg_int(raw, "runtime_bytecode_bytes", label)
+    if runtime_bytes < 1 or runtime_bytes > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.runtime_bytecode_bytes out of bounds")
+    eip170_limit = _req_nonneg_int(raw, "eip170_limit_bytes", label)
+    if eip170_limit != _CURVE_ADAPTER_EIP170_LIMIT:
+        raise ValueError(f"{label}.eip170_limit_bytes must be {_CURVE_ADAPTER_EIP170_LIMIT}")
+    rem_eip170 = raw.get("remaining_eip170_margin_bytes")
+    if type(rem_eip170) is not int or rem_eip170 != eip170_limit - runtime_bytes:
+        raise ValueError(f"{label}.remaining_eip170_margin_bytes arithmetic mismatch")
+    within_eip170 = _req_bool(raw, "within_eip170_limit", label)
+    if within_eip170 is not (rem_eip170 >= 0):
+        raise ValueError(f"{label}.within_eip170_limit disagrees with margin")
+
+    creation_bytes = _req_nonneg_int(raw, "creation_bytecode_bytes", label)
+    if creation_bytes < 1 or creation_bytes > _SATURN_EXIT_FORECAST_UINT64_MAX:
+        raise ValueError(f"{label}.creation_bytecode_bytes out of bounds")
+    eip3860_limit = _req_nonneg_int(raw, "eip3860_initcode_limit_bytes", label)
+    if eip3860_limit != _CURVE_ADAPTER_EIP3860_LIMIT:
+        raise ValueError(
+            f"{label}.eip3860_initcode_limit_bytes must be {_CURVE_ADAPTER_EIP3860_LIMIT}"
+        )
+    rem_eip3860 = raw.get("remaining_eip3860_margin_bytes")
+    if type(rem_eip3860) is not int or rem_eip3860 != eip3860_limit - creation_bytes:
+        raise ValueError(f"{label}.remaining_eip3860_margin_bytes arithmetic mismatch")
+    within_eip3860 = _req_bool(raw, "within_eip3860_limit", label)
+    if within_eip3860 is not (rem_eip3860 >= 0):
+        raise ValueError(f"{label}.within_eip3860_limit disagrees with margin")
+
+    runtime_keccak = raw.get("runtime_bytecode_keccak256")
+    if (
+        type(runtime_keccak) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(runtime_keccak) is None
+    ):
+        raise ValueError(f"{label}.runtime_bytecode_keccak256 must be lowercase 0x 32-byte hex")
+
+    est_adapter_bytes = _req_nonneg_int(raw, "estimated_curve_adapter_bytes", label)
+    if not (_CURVE_ADAPTER_MIN_COMPONENT_BYTES <= est_adapter_bytes <= _CURVE_ADAPTER_MAX_BUDGET):
+        raise ValueError(f"{label}.estimated_curve_adapter_bytes out of budget range")
+    safe_margin_floor = _req_nonneg_int(raw, "safe_margin_floor_bytes", label)
+    if safe_margin_floor > _CURVE_ADAPTER_EIP170_LIMIT:
+        raise ValueError(f"{label}.safe_margin_floor_bytes exceeds EIP-170 limit")
+    proj_runtime = _req_nonneg_int(raw, "projected_runtime_bytes", label)
+    if proj_runtime != runtime_bytes + est_adapter_bytes:
+        raise ValueError(f"{label}.projected_runtime_bytes arithmetic mismatch")
+    proj_rem_margin = raw.get("projected_remaining_margin_bytes")
+    if type(proj_rem_margin) is not int or proj_rem_margin != eip170_limit - proj_runtime:
+        raise ValueError(f"{label}.projected_remaining_margin_bytes arithmetic mismatch")
+    fits_safely = _req_bool(raw, "fits_within_eip170_safely", label)
+    if fits_safely is not (proj_rem_margin >= safe_margin_floor):
+        raise ValueError(f"{label}.fits_within_eip170_safely disagrees with margin/floor")
+
+    selector_hex = raw.get("selector_hex")
+    if type(selector_hex) is not str or selector_hex != _CURVE_ADAPTER_SELECTOR_HEX:
+        raise ValueError(f"{label}.selector_hex must be {_CURVE_ADAPTER_SELECTOR_HEX!r}")
+    packed_bytes = _req_nonneg_int(raw, "packed_calldata_bytes", label)
+    if packed_bytes != _CURVE_ADAPTER_PACKED_BYTES:
+        raise ValueError(f"{label}.packed_calldata_bytes must be {_CURVE_ADAPTER_PACKED_BYTES}")
+    bytes_saved = _req_nonneg_int(raw, "calldata_bytes_saved_vs_standard_abi", label)
+    if bytes_saved != _CURVE_ADAPTER_BYTES_SAVED:
+        raise ValueError(
+            f"{label}.calldata_bytes_saved_vs_standard_abi must be {_CURVE_ADAPTER_BYTES_SAVED}"
+        )
+    selector_non_collision = _req_bool(raw, "selector_non_collision_verified", label)
+    if selector_non_collision is not True:
+        raise ValueError(f"{label}.selector_non_collision_verified must be true")
+
+    eip2028_gas = _req_nonneg_int(raw, "eip2028_calldata_gas", label)
+    eip7623_floor_gas = _req_nonneg_int(raw, "eip7623_calldata_floor_gas", label)
+    if eip2028_gas % 4 != 0:
+        raise ValueError(f"{label}.eip2028_calldata_gas must be a multiple of 4")
+    eip7623_tokens = eip2028_gas // 4
+    if (
+        not (packed_bytes <= eip7623_tokens <= packed_bytes * 4)
+        or (eip7623_tokens - packed_bytes) % 3 != 0
+        or eip7623_floor_gas != eip7623_tokens * 10
+    ):
+        raise ValueError(f"{label} EIP-2028 / EIP-7623 calldata gas relation invalid")
+
+    monitor_provided = _req_bool(raw, "monitor_provided", label)
+    monitor_verified = _req_bool(raw, "monitor_verified", label)
+    if monitor_verified is not monitor_provided:
+        raise ValueError(f"{label}.monitor_verified must agree with monitor_provided")
+    monitor_report_sha256: str | None
+    if monitor_provided:
+        monitor_report_sha256 = _req_sha256(raw, "monitor_report_sha256", label)
+    else:
+        if raw.get("monitor_report_sha256") is not None:
+            raise ValueError(f"{label}.monitor_report_sha256 must be null when monitor absent")
+        monitor_report_sha256 = None
+
+    safety_all_passed = _req_bool(raw, "safety_invariants_all_passed", label)
+    if safety_all_passed is not True:
+        raise ValueError(f"{label}.safety_invariants_all_passed must be true")
+
+    readiness = raw.get("contract_prototype_readiness")
+    reason = raw.get("readiness_reason")
+    if (
+        type(readiness) is not str
+        or readiness not in _CURVE_ADAPTER_VALID_READINESS
+        or type(reason) is not str
+        or reason not in _CURVE_ADAPTER_VALID_REASONS
+    ):
+        raise ValueError(f"{label} readiness or readiness_reason invalid")
+
+    if not fits_safely:
+        if (
+            readiness != _CURVE_ADAPTER_READINESS_DEFER
+            or reason != _CURVE_ADAPTER_REASON_EIP170_BREACHED
+        ):
+            raise ValueError(f"{label} breached EIP-170 floor must defer with breach reason")
+    elif not monitor_provided:
+        if (
+            readiness != _CURVE_ADAPTER_READINESS_HOLD
+            or reason != _CURVE_ADAPTER_REASON_MONITOR_ABSENT
+        ):
+            raise ValueError(f"{label} absent monitor must hold with monitor_report_absent")
+    elif readiness == _CURVE_ADAPTER_READINESS_READY:
+        if reason != _CURVE_ADAPTER_REASON_READY:
+            raise ValueError(f"{label} ready verdict requires consensus readiness_reason")
+    elif readiness == _CURVE_ADAPTER_READINESS_DEFER:
+        if reason != _CURVE_ADAPTER_REASON_COMPANION:
+            raise ValueError(f"{label} defer verdict with safe EIP-170 requires companion reason")
+    elif reason not in _CURVE_ADAPTER_HOLD_MONITOR_REASONS:
+        raise ValueError(f"{label} hold verdict with monitor present has invalid reason")
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _CURVE_ADAPTER_EIP170_AUDIT_SCHEMA,
+        "report_sha256": report_sha256,
+        "source_file_sha256": source_file_sha256,
+        "runtime_bytecode_bytes": runtime_bytes,
+        "eip170_limit_bytes": eip170_limit,
+        "remaining_eip170_margin_bytes": rem_eip170,
+        "within_eip170_limit": within_eip170,
+        "creation_bytecode_bytes": creation_bytes,
+        "eip3860_initcode_limit_bytes": eip3860_limit,
+        "remaining_eip3860_margin_bytes": rem_eip3860,
+        "within_eip3860_limit": within_eip3860,
+        "runtime_bytecode_keccak256": runtime_keccak,
+        "estimated_curve_adapter_bytes": est_adapter_bytes,
+        "safe_margin_floor_bytes": safe_margin_floor,
+        "projected_runtime_bytes": proj_runtime,
+        "projected_remaining_margin_bytes": proj_rem_margin,
+        "fits_within_eip170_safely": fits_safely,
+        "selector_hex": selector_hex,
+        "packed_calldata_bytes": packed_bytes,
+        "calldata_bytes_saved_vs_standard_abi": bytes_saved,
+        "selector_non_collision_verified": selector_non_collision,
+        "eip2028_calldata_gas": eip2028_gas,
+        "eip7623_calldata_floor_gas": eip7623_floor_gas,
+        "monitor_provided": monitor_provided,
+        "monitor_verified": monitor_verified,
+        "monitor_report_sha256": monitor_report_sha256,
+        "contract_prototype_readiness": readiness,
+        "readiness_reason": reason,
+        "safety_invariants_all_passed": safety_all_passed,
+        "contract_modified": False,
+        "rpc_requests_used": 0,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -15996,6 +16625,8 @@ def _validate_manifest_reth_digests(
         ("reth_tri_deep_fluid_disjoint_sha256", "reth_tri_deep_fluid_disjoint"),
         ("reth_tri_deep_3tx_shadow_bundle_sha256", "reth_tri_deep_3tx_shadow_bundle"),
         ("reth_tri_deep_fluid_monitor_sha256", "reth_tri_deep_fluid_monitor"),
+        ("reth_curve_osaka_gas_drill_sha256", "reth_curve_osaka_gas_drill"),
+        ("reth_curve_adapter_eip170_audit_sha256", "reth_curve_adapter_eip170_audit"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

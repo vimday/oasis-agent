@@ -17,6 +17,7 @@ import { ModifyLiquidityParams } from "@uniswap/v4-core/src/types/PoolOperation.
 
 import { IUniswapV3SwapCallback } from "../src/interfaces/IUniswapV3SwapCallback.sol";
 import {
+    ICurveCryptoSwap,
     IEkuboCore,
     IUniswapV3Pool,
     IWETH9,
@@ -334,6 +335,7 @@ contract MockEkuboCore is IEkuboCore {
     bool public shortReturnData;
     bool public flipDeltaSigns;
     uint128 public partialFillOut;
+    uint128 public overchargeEthOwed;
 
     constructor(MockAtomicRocketTokenRETH rethToken_, uint256 rethPriceWad_) {
         RETH_TOKEN = rethToken_;
@@ -351,6 +353,10 @@ contract MockEkuboCore is IEkuboCore {
 
     function setPartialFillOut(uint128 partialOut_) external {
         partialFillOut = partialOut_;
+    }
+
+    function setOverchargeEthOwed(uint128 ethOwed_) external {
+        overchargeEthOwed = ethOwed_;
     }
 
     function setAdversarialFlags(
@@ -443,12 +449,22 @@ contract MockEkuboCore is IEkuboCore {
                 _rethCredit += tokenOut;
             } else {
                 require(token1 == twoHopToken && twoHopToken != address(0), "BAD_TOKENS");
-                // Canonical Ekubo `SwapParameters`: exact-output `ETH -> token1` MUST set bit 31
-                // (`isToken1 = true`) alongside negative `swapAmount`.
-                require(swapAmount < 0 && (tail >> 31) == 1, "BAD_TWOHOP_DIR");
-                tokenOut =
-                    partialFillOut > 0 ? partialFillOut : uint128(uint256(-int256(swapAmount)));
-                ethOwed = uint128((uint256(tokenOut) * twoHopPriceWad + 1e18 - 1) / 1e18);
+                if (swapAmount < 0) {
+                    // Canonical Ekubo `SwapParameters`: exact-output `ETH -> token1` MUST set
+                    // bit 31 (`isToken1 = true`) alongside negative `swapAmount`.
+                    require((tail >> 31) == 1, "BAD_TWOHOP_DIR");
+                    tokenOut =
+                        partialFillOut > 0 ? partialFillOut : uint128(uint256(-int256(swapAmount)));
+                    ethOwed = uint128((uint256(tokenOut) * twoHopPriceWad + 1e18 - 1) / 1e18);
+                } else {
+                    // Canonical Ekubo `SwapParameters`: exact-input `ETH -> token1` MUST clear
+                    // bit 31 (`isToken1 = false`) alongside positive `swapAmount`.
+                    require((tail >> 31) == 0, "BAD_TWOHOP_DIR");
+                    ethOwed = overchargeEthOwed > 0 ? overchargeEthOwed : uint128(swapAmount);
+                    tokenOut = partialFillOut > 0
+                        ? partialFillOut
+                        : uint128((uint256(uint128(swapAmount)) * 1e18) / twoHopPriceWad);
+                }
                 _ethDebt += ethOwed;
                 _twoHopCredit += tokenOut;
             }
@@ -1107,6 +1123,148 @@ contract SpoofUniV3CallbackDuringEkuboLockMock is IEkuboCore {
     }
 }
 
+/// @notice Configurable Curve CryptoSwap `wstETH/rETH` mock supporting honest swaps, short
+///         transfers with inflated return `dy`, partial input pulls, and reentrancy probes.
+contract MockCurveCryptoSwap is ICurveCryptoSwap {
+    address public immutable COIN0;
+    address public immutable COIN1;
+    uint256 public rateWad;
+
+    uint256 public lastI;
+    uint256 public lastJ;
+    uint256 public lastDx;
+    uint256 public lastMinDy;
+    uint256 public exchangeCallCount;
+
+    // Adversarial knobs.
+    bool public revertCoins;
+    uint256 public shortTransferDeltaWei;
+    uint256 public forceTransferWei;
+    bool public useForceTransfer;
+    uint256 public partialPullBps; // 0 => full pull; 1..9999 => pull fraction of dx
+    address public reenterTarget;
+    bytes public reenterCalldata;
+    bool public propagateReenterRevert;
+    bool public lastReenterSucceeded;
+    bytes4 public lastReenterErrorSelector;
+
+    constructor(address coin0_, address coin1_, uint256 rateWad_) {
+        COIN0 = coin0_;
+        COIN1 = coin1_;
+        rateWad = rateWad_;
+    }
+
+    function coins(uint256 i) external view override returns (address) {
+        require(!revertCoins, "COINS_REVERT");
+        if (i == 0) return COIN0;
+        if (i == 1) return COIN1;
+        revert("BAD_COIN_IDX");
+    }
+
+    function setRateWad(uint256 rateWad_) external {
+        rateWad = rateWad_;
+    }
+
+    function setRevertCoins(bool shouldRevert) external {
+        revertCoins = shouldRevert;
+    }
+
+    function setShortTransferDeltaWei(uint256 deltaWei) external {
+        shortTransferDeltaWei = deltaWei;
+    }
+
+    function setForceTransfer(bool enabled, uint256 amountWei) external {
+        useForceTransfer = enabled;
+        forceTransferWei = amountWei;
+    }
+
+    function setPartialPullBps(uint256 bps) external {
+        partialPullBps = bps;
+    }
+
+    function setReenterAttack(address target, bytes calldata data, bool propagateRevert) external {
+        reenterTarget = target;
+        reenterCalldata = data;
+        propagateReenterRevert = propagateRevert;
+    }
+
+    function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy)
+        external
+        override
+        returns (uint256 dy)
+    {
+        require(i == 0 && j == 1, "CURVE_BAD_IDX");
+        lastI = i;
+        lastJ = j;
+        lastDx = dx;
+        lastMinDy = minDy;
+        ++exchangeCallCount;
+
+        uint256 pullAmount = partialPullBps > 0 ? (dx * partialPullBps) / 10_000 : dx;
+        require(IERC20(COIN0).transferFrom(msg.sender, address(this), pullAmount), "PULL_FAIL");
+
+        if (reenterTarget != address(0)) {
+            (bool ok, bytes memory ret) = reenterTarget.call(reenterCalldata);
+            lastReenterSucceeded = ok;
+            lastReenterErrorSelector = ret.length >= 4 ? bytes4(ret) : bytes4(0);
+            if (!ok && propagateReenterRevert) {
+                assembly ("memory-safe") {
+                    revert(add(ret, 32), mload(ret))
+                }
+            }
+        }
+
+        dy = (dx * rateWad) / 1e18;
+        require(dy >= minDy, "CURVE_SLIPPAGE");
+
+        uint256 actualTransfer = dy;
+        if (useForceTransfer) {
+            actualTransfer = forceTransferWei;
+        } else if (shortTransferDeltaWei > 0) {
+            actualTransfer = dy > shortTransferDeltaWei ? dy - shortTransferDeltaWei : 0;
+        }
+        if (actualTransfer > 0) {
+            require(IERC20(COIN1).transfer(msg.sender, actualTransfer), "PUSH_FAIL");
+        }
+    }
+}
+
+/// @notice Non-standard USDT-like ERC-20 requiring allowance reset to 0 before non-zero updates.
+contract MockUsdtStyleIntermediateToken is IERC20 {
+    string public constant name = "USDT-Style Intermediate";
+    string public constant symbol = "uWST";
+    uint8 public constant decimals = 18;
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        totalSupply += amount;
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        if (amount != 0 && allowance[msg.sender][spender] != 0) return false;
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        uint256 allowed = allowance[from][msg.sender];
+        require(allowed >= amount, "ALLOWANCE");
+        allowance[from][msg.sender] = allowed - amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
 contract OasisAtomicRethBurnExecutorTest is Test {
     // Verified mainnet constants.
     bytes32 private constant _EKUBO_ETH_RETH_CONFIG =
@@ -1128,6 +1286,9 @@ contract OasisAtomicRethBurnExecutorTest is Test {
     // Two-hop pricing: 1 wstETH = 1.22 ETH on Ekubo, UniV4 wstETH/rETH ~= 1.051724 rETH/wstETH
     // => ~1.160 ETH per rETH (~155 bps discount vs 1.178 ETH/rETH Rocket Pool burn rate).
     uint256 private constant _WSTETH_ETH_PRICE_WAD = 1.22 ether;
+    // Curve wstETH -> rETH rate matching ~1.160 ETH/rETH (~155 bps discount vs 1.178 ETH/rETH).
+    uint256 private constant _CURVE_WSTETH_RETH_RATE_WAD = 1.051724137931034482 ether;
+    bytes4 private constant _SEL_CURVE_TWO_HOP_PACKED = 0xbb890557;
     uint256 private constant _DEFAULT_BRIBE_WEI = 0.0001 ether;
 
     address private owner = makeAddr("owner");
@@ -1150,6 +1311,7 @@ contract OasisAtomicRethBurnExecutorTest is Test {
     PoolKey private v4TwoHopPoolKey;
     MockWETH9 private weth;
     MockUniswapV3Pool private v3Pool;
+    MockCurveCryptoSwap private curvePool;
     OasisAtomicRethBurnExecutor private executor;
 
     function setUp() public {
@@ -1170,6 +1332,8 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         v4LiqHelper = new TestV4LiquidityHelper(v4Manager, reth);
         weth = new MockWETH9();
         v3Pool = new MockUniswapV3Pool(address(reth), address(weth), _DEX_PRICE_WAD);
+        curvePool =
+            new MockCurveCryptoSwap(address(wsteth), address(reth), _CURVE_WSTETH_RETH_RATE_WAD);
 
         executor = new OasisAtomicRethBurnExecutor(
             address(reth),
@@ -1197,6 +1361,7 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         executor.setApprovedUniV3Pool(address(v3Pool), address(weth));
         executor.setApprovedEkuboTwoHopPool(address(wsteth), _EKUBO_ETH_WSTETH_CONFIG, true);
         executor.setApprovedUniV4Pool(v4TwoHopPoolKey, true);
+        executor.setApprovedCurvePool(address(curvePool), address(wsteth), 0, 1);
         vm.stopPrank();
 
         // Seed Rocket Pool collateral, minipools, Ekubo liquidity, UniV3 liquidity, and real UniV4.
@@ -1212,6 +1377,7 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         reth.mint(address(ekuboCore), 100 ether);
         wsteth.mint(address(ekuboCore), 200 ether);
         reth.mint(address(v3Pool), 100 ether);
+        reth.mint(address(curvePool), 200 ether);
 
         // Initialize real Uniswap v4 ETH/rETH pool at price ~0.885 rETH/ETH (1.13 ETH/rETH).
         // sqrt(0.885) * 2^96 ~= 74_538_537_141_627_642_670_272_000_000
@@ -5100,6 +5266,11 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         uint256 runtimeSize = address(executor).code.length;
         assertGt(runtimeSize, 0);
         assertLt(runtimeSize, 24_576, "runtime bytecode exceeds EIP-170 24,576 B limit");
+        assertLe(
+            runtimeSize,
+            23_552,
+            "runtime bytecode exceeds 23,552 B ceiling (< 1,024 B EIP-170 safety margin)"
+        );
         console2.log(
             string.concat(
                 "OasisAtomicRethBurnExecutor runtimeBytes=",
@@ -8109,5 +8280,770 @@ contract OasisAtomicRethBurnExecutorTest is Test {
                 vm.toString(twoHopAllowGas - twoHopCanonGas)
             )
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 67 Track 1: Monolithic `ekubo_wsteth_curve_2hop` (`0xbb890557`, 146 B)
+    // -------------------------------------------------------------------------
+
+    struct CurvePackInput {
+        bytes4 selector;
+        bytes32 ekuboPoolConfig;
+        address curvePoolAddr;
+        uint8 iIndex;
+        uint8 jIndex;
+        uint128 ethFlashInWei;
+        uint128 minWstethOutWei;
+        uint128 minRethOutWei;
+        uint128 rethBurnWei;
+        uint64 coinbaseBribeWei;
+        uint64 deadline;
+        uint64 minProfitWei;
+    }
+
+    function _encodeCurveTwoHopPacked(CurvePackInput memory p)
+        private
+        pure
+        returns (bytes memory payload)
+    {
+        payload = abi.encodePacked(
+            p.selector,
+            p.ekuboPoolConfig,
+            p.curvePoolAddr,
+            p.iIndex,
+            p.jIndex,
+            p.ethFlashInWei,
+            p.minWstethOutWei,
+            p.minRethOutWei,
+            p.rethBurnWei,
+            p.coinbaseBribeWei,
+            p.deadline,
+            p.minProfitWei
+        );
+    }
+
+    function _defaultCurvePackInput(uint128 ethFlashInWei, uint64 bribeWei, uint64 minProfitWei)
+        private
+        view
+        returns (CurvePackInput memory)
+    {
+        return CurvePackInput({
+            selector: _SEL_CURVE_TWO_HOP_PACKED,
+            ekuboPoolConfig: _EKUBO_ETH_WSTETH_CONFIG,
+            curvePoolAddr: address(curvePool),
+            iIndex: 0,
+            jIndex: 1,
+            ethFlashInWei: ethFlashInWei,
+            minWstethOutWei: 1,
+            minRethOutWei: 1,
+            rethBurnWei: type(uint128).max,
+            coinbaseBribeWei: bribeWei,
+            deadline: uint64(vm.getBlockTimestamp() + 60),
+            minProfitWei: minProfitWei
+        });
+    }
+
+    function _defaultCurvePackedCalldata(
+        uint128 ethFlashInWei,
+        uint64 bribeWei,
+        uint64 minProfitWei
+    ) private view returns (bytes memory) {
+        return _encodeCurveTwoHopPacked(
+            _defaultCurvePackInput(ethFlashInWei, bribeWei, minProfitWei)
+        );
+    }
+
+    function _callCurvePacked(address caller, bytes memory payload)
+        private
+        returns (bool ok, bytes memory ret)
+    {
+        vm.prank(caller);
+        (ok, ret) = address(executor).call(payload);
+    }
+
+    function _assertRevertSelector(bool ok, bytes memory ret, bytes4 expectedSelector)
+        private
+        pure
+    {
+        assertFalse(ok, "expected revert");
+        assertGe(ret.length, 4, "empty revert");
+        assertEq(bytes4(ret), expectedSelector, "unexpected revert selector");
+    }
+
+    function _sliceBytes(bytes memory data, uint256 start, uint256 len)
+        private
+        pure
+        returns (bytes memory out)
+    {
+        out = new bytes(len);
+        for (uint256 i = 0; i < len; ++i) {
+            out[i] = data[start + i];
+        }
+    }
+
+    function test_setApprovedCurvePool_allowlistValidationAndRevoke() public {
+        MockCurveCryptoSwap altPool =
+            new MockCurveCryptoSwap(address(wsteth), address(reth), _CURVE_WSTETH_RETH_RATE_WAD);
+        MockCurveCryptoSwap badCoin0 =
+            new MockCurveCryptoSwap(address(weth), address(reth), _CURVE_WSTETH_RETH_RATE_WAD);
+        MockCurveCryptoSwap badCoin1 =
+            new MockCurveCryptoSwap(address(wsteth), address(weth), _CURVE_WSTETH_RETH_RATE_WAD);
+        MockCurveCryptoSwap revCoins =
+            new MockCurveCryptoSwap(address(wsteth), address(reth), _CURVE_WSTETH_RETH_RATE_WAD);
+        revCoins.setRevertCoins(true);
+
+        // Non-owner (attacker and operator) cannot approve or revoke.
+        vm.expectRevert(
+            abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker)
+        );
+        vm.prank(attacker);
+        executor.setApprovedCurvePool(address(altPool), address(wsteth), 0, 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, operator)
+        );
+        vm.prank(operator);
+        executor.setApprovedCurvePool(address(curvePool), address(0), 0, 1);
+
+        // Zero curvePool reverts ZeroAddress.
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAddress.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(0), address(wsteth), 0, 1);
+
+        // Revoking an unapproved pool reverts NoStateChange.
+        vm.expectRevert(OasisAtomicRethBurnExecutor.NoStateChange.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(0), 0, 1);
+
+        // intermediateToken == RETH_TOKEN reverts InvalidTwoHopIntermediateToken.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidTwoHopIntermediateToken.selector, address(reth)
+            )
+        );
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(reth), 0, 1);
+
+        // Wrong (iIndex, jIndex) reverts InvalidPackedParams.
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(wsteth), 1, 0);
+
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(wsteth), 0, 0);
+
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(wsteth), 1, 1);
+
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(wsteth), 0, 2);
+
+        // Re-approving with identical intermediateToken reverts NoStateChange.
+        vm.expectRevert(OasisAtomicRethBurnExecutor.NoStateChange.selector);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(curvePool), address(wsteth), 0, 1);
+
+        // Wrong coins(0), coins(1), reverting coins(), or EOA revert InvalidCurvePoolTokens.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidCurvePoolTokens.selector, address(badCoin0)
+            )
+        );
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(badCoin0), address(wsteth), 0, 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidCurvePoolTokens.selector, address(badCoin1)
+            )
+        );
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(badCoin1), address(wsteth), 0, 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidCurvePoolTokens.selector, address(revCoins)
+            )
+        );
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(revCoins), address(wsteth), 0, 1);
+
+        address eoaPool = makeAddr("curveEoaPool");
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidCurvePoolTokens.selector, eoaPool
+            )
+        );
+        vm.prank(owner);
+        executor.setApprovedCurvePool(eoaPool, address(wsteth), 0, 1);
+
+        // Approving valid pool sets mapping and emits ApprovedCurvePoolSet.
+        vm.expectEmit(true, true, true, true, address(executor));
+        emit OasisAtomicRethBurnExecutor.ApprovedCurvePoolSet(
+            address(altPool), address(wsteth), owner
+        );
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(altPool), address(wsteth), 0, 1);
+        assertEq(executor.approvedCurvePools(address(altPool)), address(wsteth));
+
+        // Revoking clears mapping, emits event, and blocks 0xbb890557 execution.
+        vm.expectEmit(true, true, true, true, address(executor));
+        emit OasisAtomicRethBurnExecutor.ApprovedCurvePoolSet(address(curvePool), address(0), owner);
+        vm.prank(owner);
+        executor.setApprovedCurvePool(address(curvePool), address(0), 0, 1);
+        assertEq(executor.approvedCurvePools(address(curvePool)), address(0));
+
+        bytes memory payload = _defaultCurvePackedCalldata(1 ether, uint64(_DEFAULT_BRIBE_WEI), 1);
+        (bool ok, bytes memory ret) = _callCurvePacked(operator, payload);
+        assertFalse(ok);
+        assertEq(
+            ret,
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedCurvePool.selector, address(curvePool)
+            )
+        );
+    }
+
+    function test_executeCurveTwoHopPacked_happyPath_zeroInventoryAndZeroProfit() public {
+        uint256 snap = vm.snapshotState();
+        uint128 ethIn = 2 ether;
+        uint128 expWsteth = uint128((uint256(ethIn) * 1e18) / _WSTETH_ETH_PRICE_WAD);
+        uint128 expReth = uint128((uint256(expWsteth) * _CURVE_WSTETH_RETH_RATE_WAD) / 1e18);
+        uint256 expGross = reth.getEthValue(expReth) - ethIn;
+        uint64 bribe = uint64(_DEFAULT_BRIBE_WEI);
+
+        // 1. Happy path from 0 wei ETH / 0 wei rETH / 0 wei wstETH with coinbase bribe.
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(ethIn, bribe, 1);
+            p.minWstethOutWei = expWsteth;
+            p.minRethOutWei = expReth;
+            p.rethBurnWei = expReth;
+            bytes memory payload = _encodeCurveTwoHopPacked(p);
+            assertEq(payload.length, 146, "packed Curve wire must be exactly 146 B");
+
+            (bool ok, bytes memory ret) = _callCurvePacked(operator, payload);
+            assertTrue(ok, "happy path failed");
+            assertEq(ret.length, 64, "return data must be 64-byte ABI (rethBurned, ethProfit)");
+            (uint256 rethBurned, uint256 ethProfit) = abi.decode(ret, (uint256, uint256));
+            assertEq(rethBurned, expReth);
+            assertEq(ethProfit, expGross - bribe);
+            assertEq(address(executor).balance, ethProfit);
+            assertEq(coinbase.balance, bribe);
+            assertEq(reth.balanceOf(address(executor)), 0);
+            assertEq(wsteth.balanceOf(address(executor)), 0);
+            assertEq(wsteth.allowance(address(executor), address(curvePool)), 0);
+
+            // Verify exact Ekubo 132B wire: token0=0, token1=wstETH, MIN_SQRT_RATIO, +int128, tail=0.
+            bytes memory swapCd = ekuboCore.lastSwapCalldata();
+            assertEq(swapCd.length, 132);
+            assertEq(uint96(bytes12(_sliceBytes(swapCd, 100, 12))), _EKUBO_SQRT_RATIO_LIMIT);
+            assertEq(int128(uint128(bytes16(_sliceBytes(swapCd, 112, 16)))), int128(ethIn));
+            assertEq(uint32(bytes4(_sliceBytes(swapCd, 128, 4))), 0);
+
+            // Consecutive second call in the SAME tx proves `_exitNonReentrant()` unlocked cleanly,
+            // and owner-fallback authorization succeeds too.
+            (bool ok2, bytes memory ret2) = _callCurvePacked(owner, payload);
+            assertTrue(ok2, "consecutive same-tx owner call failed");
+            (uint256 rb2, uint256 ep2) = abi.decode(ret2, (uint256, uint256));
+            assertEq(rb2, expReth);
+            assertEq(ep2, expGross - bribe);
+            assertEq(address(executor).balance, ethProfit + ep2);
+            assertEq(coinbase.balance, uint256(bribe) * 2);
+            assertEq(wsteth.allowance(address(executor), address(curvePool)), 0);
+        }
+
+        // 2. Exact 0-wei profit (coinbaseBribeWei == grossProfit, minProfitWei == 0).
+        vm.revertToState(snap);
+        {
+            vm.prank(owner);
+            executor.setMaxBribeWei(expGross);
+            CurvePackInput memory pz = _defaultCurvePackInput(ethIn, uint64(expGross), 0);
+            pz.minWstethOutWei = expWsteth;
+            pz.minRethOutWei = expReth;
+            pz.rethBurnWei = expReth;
+            (bool okZero, bytes memory retZero) =
+                _callCurvePacked(operator, _encodeCurveTwoHopPacked(pz));
+            assertTrue(okZero, "exact 0-wei profit should succeed");
+            (uint256 rbZero, uint256 epZero) = abi.decode(retZero, (uint256, uint256));
+            assertEq(rbZero, expReth);
+            assertEq(epZero, 0);
+            assertEq(address(executor).balance, 0);
+            assertEq(coinbase.balance, expGross);
+            assertEq(wsteth.allowance(address(executor), address(curvePool)), 0);
+        }
+    }
+
+    function test_executeCurveTwoHopPacked_partialBurnResidualAndPythonParity() public {
+        uint256 snap = vm.snapshotState();
+        uint128 ethIn = 2 ether;
+        uint128 expWsteth = uint128((uint256(ethIn) * 1e18) / _WSTETH_ETH_PRICE_WAD);
+        uint128 expReth = uint128((uint256(expWsteth) * _CURVE_WSTETH_RETH_RATE_WAD) / 1e18);
+        uint64 bribe = uint64(_DEFAULT_BRIBE_WEI);
+
+        // 1. Partial `rethBurnWei < rethReceived` cap: burns `rethBurnWei`, retains residual rETH.
+        {
+            uint128 cappedBurn = uint128((uint256(expReth) * 99) / 100);
+            uint256 expectedResidualReth = uint256(expReth) - cappedBurn;
+            uint256 cappedRedeemed = reth.getEthValue(cappedBurn);
+            assertGt(cappedRedeemed, ethIn + bribe);
+            CurvePackInput memory pc = _defaultCurvePackInput(ethIn, bribe, 1);
+            pc.minWstethOutWei = expWsteth;
+            pc.minRethOutWei = cappedBurn;
+            pc.rethBurnWei = cappedBurn;
+            (bool okCap, bytes memory retCap) =
+                _callCurvePacked(operator, _encodeCurveTwoHopPacked(pc));
+            assertTrue(okCap, "partial rethBurnWei cap failed");
+            (uint256 rbCap, uint256 epCap) = abi.decode(retCap, (uint256, uint256));
+            assertEq(rbCap, cappedBurn);
+            assertEq(epCap, cappedRedeemed - ethIn - bribe);
+            assertEq(reth.balanceOf(address(executor)), expectedResidualReth);
+            assertEq(wsteth.allowance(address(executor), address(curvePool)), 0);
+
+            vm.prank(operator);
+            executor.sweepProfitToRevenueSink(address(reth), expectedResidualReth);
+            assertEq(reth.balanceOf(revenueSink), expectedResidualReth);
+        }
+
+        // 2. Residual wstETH (Curve pool pulls only 90% of wstethOut): allowance STILL resets to 0.
+        vm.revertToState(snap);
+        {
+            curvePool.setPartialPullBps(9_000);
+            CurvePackInput memory pr = _defaultCurvePackInput(ethIn, bribe, 1);
+            pr.minWstethOutWei = expWsteth;
+            pr.minRethOutWei = expReth;
+            pr.rethBurnWei = expReth;
+            (bool okRes, bytes memory retRes) =
+                _callCurvePacked(operator, _encodeCurveTwoHopPacked(pr));
+            assertTrue(okRes, "residual wstETH execution failed");
+            (, uint256 epRes) = abi.decode(retRes, (uint256, uint256));
+            assertEq(epRes, reth.getEthValue(expReth) - ethIn - bribe);
+            uint256 expPulled = (uint256(expWsteth) * 9_000) / 10_000;
+            assertEq(wsteth.balanceOf(address(executor)), uint256(expWsteth) - expPulled);
+            assertEq(wsteth.allowance(address(executor), address(curvePool)), 0);
+        }
+
+        // 3. Cross-language bit-for-bit parity with Python `encode_packed_ekubo_wsteth_curve_calldata`
+        //    default 28 ETH sample vector (pinned mainnet Curve address 0x2570...7193, deadline 1.8e9).
+        vm.revertToState(snap);
+        {
+            address pinnedCurve = 0x2570f1bD5D2735314FC102eb12Fc1aFe9e6E7193;
+            MockCurveCryptoSwap pinnedImpl = new MockCurveCryptoSwap(
+                address(wsteth), address(reth), _CURVE_WSTETH_RETH_RATE_WAD
+            );
+            vm.etch(pinnedCurve, address(pinnedImpl).code);
+            vm.store(pinnedCurve, bytes32(uint256(0)), bytes32(_CURVE_WSTETH_RETH_RATE_WAD));
+            reth.setExchangeRateWad(1.195 ether);
+            reth.mint(pinnedCurve, 100 ether);
+            vm.deal(address(reth), 200 ether);
+            vm.warp(1_799_999_999);
+            vm.prank(owner);
+            executor.setApprovedCurvePool(pinnedCurve, address(wsteth), 0, 1);
+
+            bytes memory pythonVector = bytes.concat(
+                hex"bb890557",
+                abi.encodePacked(_EKUBO_ETH_WSTETH_CONFIG, pinnedCurve),
+                hex"0001",
+                hex"00000000000000018493fba64ef00000",
+                hex"00000000000000013b0699baf15e0000",
+                hex"000000000000000147840af63b380000",
+                hex"000000000000000147840af63b380000",
+                hex"002386f26fc10000",
+                hex"000000006b49d200",
+                hex"00038d7ea4c68000"
+            );
+            assertEq(pythonVector.length, 146);
+            (bool okPy, bytes memory retPy) = _callCurvePacked(operator, pythonVector);
+            assertTrue(okPy, "exact Python 146B vector failed on Solidity executor");
+            (uint256 pyBurned, uint256 pyProfit) = abi.decode(retPy, (uint256, uint256));
+            assertEq(pyBurned, 23_600_000_000_000_000_000);
+            assertGt(pyProfit, 1_000_000_000_000_000);
+            assertEq(coinbase.balance, 10_000_000_000_000_000);
+            assertEq(wsteth.allowance(address(executor), pinnedCurve), 0);
+        }
+    }
+
+    function test_executeCurveTwoHopPacked_fallbackFailClosedAndValidationGuards() public {
+        bytes memory validPayload = _defaultCurvePackedCalldata(1 ether, 0, 1);
+        bool ok;
+        bytes memory ret;
+
+        // 1. Wrong selector with exact 146 B reverts InvalidPackedParams.
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.selector = bytes4(0xdeadbeef);
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        }
+
+        // 2. Wrong lengths: 145 B, 147 B, 4 B, 1 B all revert InvalidPackedParams.
+        (ok, ret) = _callCurvePacked(operator, _sliceBytes(validPayload, 0, 145));
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        (ok, ret) = _callCurvePacked(operator, bytes.concat(validPayload, hex"00"));
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        (ok, ret) = _callCurvePacked(operator, abi.encodePacked(_SEL_CURVE_TWO_HOP_PACKED));
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        (ok, ret) = _callCurvePacked(operator, hex"bb");
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+
+        // 3. 0 B calldata with ETH routes to receive() and succeeds; nonzero calldata with ETH reverts.
+        vm.deal(operator, 1 ether);
+        vm.prank(operator);
+        (ok,) = address(executor).call{ value: 1 wei }("");
+        assertTrue(ok, "receive() must accept 0-byte ETH transfer");
+        assertEq(address(executor).balance, 1 wei);
+
+        vm.prank(operator);
+        (ok,) = address(executor).call{ value: 1 wei }(validPayload);
+        assertFalse(ok, "non-payable fallback must reject ETH with valid 146B calldata");
+
+        vm.prank(operator);
+        (ok,) = address(executor).call{ value: 1 wei }(hex"deadbeef");
+        assertFalse(ok, "non-payable fallback must reject ETH with arbitrary calldata");
+
+        // 4. Unauthorized caller reverts UnauthorizedOperator.
+        (ok, ret) = _callCurvePacked(attacker, validPayload);
+        assertFalse(ok);
+        assertEq(
+            ret,
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnauthorizedOperator.selector, attacker
+            )
+        );
+
+        // 5. Paused executor reverts ExecutorPaused.
+        vm.prank(guardian);
+        executor.setPaused(true);
+        (ok, ret) = _callCurvePacked(operator, validPayload);
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.ExecutorPaused.selector);
+        vm.prank(owner);
+        executor.setPaused(false);
+
+        // 6. Expired deadline reverts DeadlinePassed.
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.deadline = uint64(vm.getBlockTimestamp() - 1);
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.DeadlinePassed.selector);
+        }
+
+        // 7. Bribe exceeds cap reverts BribeExceedsCap.
+        (ok, ret) = _callCurvePacked(
+            operator, _defaultCurvePackedCalldata(1 ether, uint64(executor.maxBribeWei() + 1), 1)
+        );
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.BribeExceedsCap.selector);
+
+        // 8. Wrong (iIndex, jIndex) reverts InvalidPackedParams.
+        {
+            uint8[4] memory badI = [uint8(1), uint8(0), uint8(1), uint8(0)];
+            uint8[4] memory badJ = [uint8(0), uint8(0), uint8(1), uint8(2)];
+            for (uint256 k = 0; k < 4; ++k) {
+                CurvePackInput memory p = _defaultCurvePackInput(1 ether, 0, 1);
+                p.iIndex = badI[k];
+                p.jIndex = badJ[k];
+                (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+                _assertRevertSelector(
+                    ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector
+                );
+            }
+        }
+
+        // 9. ethFlashInWei == 0 -> ZeroAmount; ethFlashInWei > int128.max -> InvalidPackedParams.
+        (ok, ret) = _callCurvePacked(operator, _defaultCurvePackedCalldata(0, 0, 1));
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+
+        (ok, ret) = _callCurvePacked(
+            operator,
+            _defaultCurvePackedCalldata(uint128(uint256(uint128(type(int128).max)) + 1), 0, 1)
+        );
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+
+        // 10. minWstethOut == 0, minRethOut == 0 -> ZeroAmount; rethBurnWei < minRethOut -> InvalidPackedParams.
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.minWstethOutWei = 0;
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+
+            p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.minRethOutWei = 0;
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+
+            p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.minRethOutWei = 100;
+            p.rethBurnWei = 99;
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        }
+
+        // 11. Unapproved Curve pool (non-zero & zero) reverts UnapprovedCurvePool.
+        {
+            address unknownCurve = makeAddr("unknownCurvePool");
+            CurvePackInput memory p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.curvePoolAddr = unknownCurve;
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            assertFalse(ok);
+            assertEq(
+                ret,
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.UnapprovedCurvePool.selector, unknownCurve
+                )
+            );
+
+            p.curvePoolAddr = address(0);
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            assertFalse(ok);
+            assertEq(
+                ret,
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.UnapprovedCurvePool.selector, address(0)
+                )
+            );
+        }
+
+        // 12. Invalid / non-zero-extension / unapproved Ekubo pool config reverts.
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(1 ether, 0, 1);
+            p.ekuboPoolConfig = bytes32(0);
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.InvalidPoolConfig.selector);
+
+            p.ekuboPoolConfig = bytes32((uint256(uint160(attacker)) << 96) | 1);
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(
+                ok, ret, OasisAtomicRethBurnExecutor.DisallowedEkuboExtension.selector
+            );
+
+            p.ekuboPoolConfig = bytes32(uint256(0x000346dc5d63886680000065));
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            _assertRevertSelector(
+                ok, ret, OasisAtomicRethBurnExecutor.UnapprovedEkuboTwoHopPool.selector
+            );
+        }
+    }
+
+    function test_executeCurveTwoHopPacked_adversarialAndEconomicGuards() public {
+        uint256 snap = vm.snapshotState();
+        uint128 ethIn = 2 ether;
+        uint128 expWsteth = uint128((uint256(ethIn) * 1e18) / _WSTETH_ETH_PRICE_WAD);
+        uint128 expReth = uint128((uint256(expWsteth) * _CURVE_WSTETH_RETH_RATE_WAD) / 1e18);
+        bytes memory validPayload = _defaultCurvePackedCalldata(ethIn, 0, 1);
+        bool ok;
+        bytes memory ret;
+
+        // 1. Malicious Curve pool returns inflated `dy >= minRethOutWei` while transferring short rETH:
+        //    authoritative `RETH_TOKEN.balanceOf` delta catches it and reverts InsufficientRethOut!
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(ethIn, 0, 1);
+            p.minWstethOutWei = expWsteth;
+            p.minRethOutWei = expReth;
+            p.rethBurnWei = expReth;
+            bytes memory exactMinPayload = _encodeCurveTwoHopPacked(p);
+
+            curvePool.setShortTransferDeltaWei(1);
+            (ok, ret) = _callCurvePacked(operator, exactMinPayload);
+            assertFalse(ok);
+            assertEq(
+                ret,
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InsufficientRethOut.selector, expReth - 1, expReth
+                )
+            );
+
+            vm.revertToState(snap);
+            curvePool.setForceTransfer(true, 0);
+            (ok, ret) = _callCurvePacked(operator, exactMinPayload);
+            assertFalse(ok);
+            assertEq(
+                ret,
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InsufficientRethOut.selector, 0, expReth
+                )
+            );
+        }
+
+        // 2. Malicious Curve pool attempts reentrancy during `exchange(...)`:
+        //    (a) Reentering `fallback()` (`0xbb890557`) is blocked with `ReentrantCall()`.
+        vm.revertToState(snap);
+        curvePool.setReenterAttack(address(executor), validPayload, false);
+        (ok,) = _callCurvePacked(operator, validPayload);
+        assertTrue(ok, "outer tx completes after inner reentrancy attempt fails");
+        assertFalse(curvePool.lastReenterSucceeded(), "fallback reentrancy MUST fail");
+        assertEq(
+            curvePool.lastReenterErrorSelector(), OasisAtomicRethBurnExecutor.ReentrantCall.selector
+        );
+
+        //    (b) Reentering `sweepEthToRevenueSink` is blocked with `ReentrantCall()`.
+        vm.revertToState(snap);
+        curvePool.setReenterAttack(
+            address(executor),
+            abi.encodeWithSelector(OasisAtomicRethBurnExecutor.sweepEthToRevenueSink.selector, 1),
+            false
+        );
+        (ok,) = _callCurvePacked(operator, validPayload);
+        assertTrue(ok);
+        assertFalse(curvePool.lastReenterSucceeded());
+        assertEq(
+            curvePool.lastReenterErrorSelector(), OasisAtomicRethBurnExecutor.ReentrantCall.selector
+        );
+
+        //    (c) Spoofing `locked_6416899205` from Curve pool is blocked with `UnauthorizedCallbackCaller`.
+        vm.revertToState(snap);
+        curvePool.setReenterAttack(
+            address(executor),
+            abi.encodeWithSelector(OasisAtomicRethBurnExecutor.locked_6416899205.selector, 1),
+            false
+        );
+        (ok,) = _callCurvePacked(operator, validPayload);
+        assertTrue(ok);
+        assertFalse(curvePool.lastReenterSucceeded());
+        assertEq(
+            curvePool.lastReenterErrorSelector(),
+            OasisAtomicRethBurnExecutor.UnauthorizedCallbackCaller.selector
+        );
+
+        // 3. `wstethOut < minWstethOutWei` reverts InsufficientIntermediateOut.
+        vm.revertToState(snap);
+        {
+            CurvePackInput memory p = _defaultCurvePackInput(ethIn, 0, 1);
+            p.minWstethOutWei = expWsteth + 1;
+            (ok, ret) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(p));
+            assertFalse(ok);
+            assertEq(
+                ret,
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InsufficientIntermediateOut.selector,
+                    expWsteth,
+                    expWsteth + 1
+                )
+            );
+        }
+
+        // 4. Malicious Ekubo overcharging ETH (`delta0 > ethFlashInWei`) reverts TwoHopEthOwedExceedsMax.
+        vm.revertToState(snap);
+        ekuboCore.setOverchargeEthOwed(ethIn + 1);
+        (ok, ret) = _callCurvePacked(operator, validPayload);
+        assertFalse(ok);
+        assertEq(
+            ret,
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.TwoHopEthOwedExceedsMax.selector, ethIn + 1, ethIn
+            )
+        );
+
+        // 5. Ekubo callback adversarial modes: skipped callback, double callback, flipped delta signs.
+        vm.revertToState(snap);
+        ekuboCore.setAdversarialFlags(true, false, false, false);
+        (ok, ret) = _callCurvePacked(operator, validPayload);
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.CallbackNotInvoked.selector);
+
+        vm.revertToState(snap);
+        ekuboCore.setAdversarialFlags(false, true, false, false);
+        (ok, ret) = _callCurvePacked(operator, validPayload);
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.UnexpectedCallback.selector);
+
+        vm.revertToState(snap);
+        ekuboCore.setAdversarialFlags(false, false, false, true);
+        (ok, ret) = _callCurvePacked(operator, validPayload);
+        _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.UnexpectedSwapDeltas.selector);
+
+        // 6. Economic guards: minProfit not met, unprofitable rate, reverting coinbase.
+        vm.revertToState(snap);
+        (ok, ret) =
+            _callCurvePacked(operator, _defaultCurvePackedCalldata(ethIn, 0, uint64(1 ether)));
+        _assertRevertSelector(
+            ok, ret, OasisAtomicRethBurnExecutor.InsufficientNetEthAfterBribe.selector
+        );
+
+        vm.revertToState(snap);
+        curvePool.setRateWad(0.9 ether);
+        (ok, ret) = _callCurvePacked(operator, validPayload);
+        _assertRevertSelector(
+            ok, ret, OasisAtomicRethBurnExecutor.InsufficientBurnProceeds.selector
+        );
+
+        vm.revertToState(snap);
+        {
+            RevertingAtomicCoinbaseMock badCoinbase = new RevertingAtomicCoinbaseMock();
+            vm.coinbase(address(badCoinbase));
+            (ok, ret) = _callCurvePacked(
+                operator, _defaultCurvePackedCalldata(ethIn, uint64(_DEFAULT_BRIBE_WEI), 1)
+            );
+            _assertRevertSelector(ok, ret, OasisAtomicRethBurnExecutor.BribeTransferFailed.selector);
+        }
+
+        // 7. USDT-style non-zero->zero->non-zero approval token succeeds via `_forceApprove` and
+        //    resets allowance to 0.
+        vm.revertToState(snap);
+        {
+            MockUsdtStyleIntermediateToken usdtStyle = new MockUsdtStyleIntermediateToken();
+            MockCurveCryptoSwap usdtCurve = new MockCurveCryptoSwap(
+                address(usdtStyle), address(reth), _CURVE_WSTETH_RETH_RATE_WAD
+            );
+            usdtStyle.mint(address(ekuboCore), 100 ether);
+            reth.mint(address(usdtCurve), 100 ether);
+            ekuboCore.setTwoHopToken(address(usdtStyle), _WSTETH_ETH_PRICE_WAD);
+            vm.startPrank(owner);
+            executor.setApprovedEkuboTwoHopPool(address(usdtStyle), _EKUBO_ETH_WSTETH_CONFIG, true);
+            executor.setApprovedCurvePool(address(usdtCurve), address(usdtStyle), 0, 1);
+            vm.stopPrank();
+            vm.prank(address(executor));
+            assertTrue(usdtStyle.approve(address(usdtCurve), 123));
+            CurvePackInput memory pu = _defaultCurvePackInput(ethIn, 0, 1);
+            pu.curvePoolAddr = address(usdtCurve);
+            (ok,) = _callCurvePacked(operator, _encodeCurveTwoHopPacked(pu));
+            assertTrue(ok, "USDT-style forceApprove reset path must succeed");
+            assertEq(usdtStyle.allowance(address(executor), address(usdtCurve)), 0);
+        }
+    }
+
+    function testFuzz_executeCurveTwoHopPacked_profitConservationAndAllowanceReset(
+        uint128 rawEthIn,
+        uint64 rawPreBalance,
+        uint64 rawBribe,
+        uint64 rawMinProfit
+    ) public {
+        uint256 preBalance = bound(uint256(rawPreBalance), 0, 5 ether);
+        if (preBalance > 0) {
+            vm.deal(address(executor), preBalance);
+        }
+
+        uint128 expReth;
+        uint64 bribe;
+        uint256 availNet;
+        bytes memory payload;
+        {
+            uint128 ethIn = uint128(bound(uint256(rawEthIn), 0.05 ether, 20 ether));
+            uint128 expWsteth = uint128((uint256(ethIn) * 1e18) / _WSTETH_ETH_PRICE_WAD);
+            expReth = uint128((uint256(expWsteth) * _CURVE_WSTETH_RETH_RATE_WAD) / 1e18);
+            uint256 grossProfit = reth.getEthValue(expReth) - ethIn;
+            uint256 cap = executor.maxBribeWei();
+            bribe = uint64(bound(uint256(rawBribe), 0, grossProfit < cap ? grossProfit : cap));
+            availNet = grossProfit - bribe;
+            uint64 minProfit = uint64(bound(uint256(rawMinProfit), 0, availNet));
+
+            CurvePackInput memory p = _defaultCurvePackInput(ethIn, bribe, minProfit);
+            p.minWstethOutWei = expWsteth;
+            p.minRethOutWei = expReth;
+            p.rethBurnWei = expReth;
+            payload = _encodeCurveTwoHopPacked(p);
+        }
+
+        uint256 coinbaseBefore = coinbase.balance;
+        (bool ok, bytes memory ret) = _callCurvePacked(operator, payload);
+        assertTrue(ok, "valid fuzzed Curve two-hop must succeed");
+        assertEq(ret.length, 64);
+
+        (uint256 rethBurned, uint256 ethProfit) = abi.decode(ret, (uint256, uint256));
+        assertEq(rethBurned, expReth);
+        assertEq(ethProfit, availNet);
+        assertEq(address(executor).balance, preBalance + ethProfit);
+        assertEq(coinbase.balance, coinbaseBefore + bribe);
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(wsteth.balanceOf(address(executor)), 0);
+        assertEq(wsteth.allowance(address(executor), address(curvePool)), 0);
     }
 }

@@ -2867,6 +2867,144 @@ const triDeepFluidMonitorSectionKeys = [
   "counts_toward_direct_5bps_gate",
 ];
 const triDeepFluidMonitorSectionKeySet = new Set(triDeepFluidMonitorSectionKeys);
+const curveOsakaGasDrillSchema = "oasis.reth-curve-osaka-gas-drill.v1";
+const curveOsakaGasDrillCaptureModes = new Set([
+  "live_osaka_fork",
+  "offline_fixture",
+]);
+const curveOsakaGasDrillHardforks = new Set(["osaka", "prague", "cancun"]);
+const curveOsakaGasDrillVerdicts = new Set([
+  "conservative_470k_has_headroom",
+  "conservative_470k_calibrated_exact",
+  "raise_gas_assumption_above_470k",
+]);
+const curveOsakaGasDrillZeroHash32 = "0x" + "0".repeat(64);
+const curveOsakaGasDrillMinSizes = 1;
+const curveOsakaGasDrillMaxSizes = 16;
+const curveOsakaGasDrillMinReceiptGas = 21_000n;
+const curveOsakaGasDrillMaxReceiptGas = 16_777_216n;
+const curveOsakaGasDrillMaxOverheadGas = 1_000_000n;
+const curveOsakaGasDrillBaselineGas = 470_000n;
+const curveOsakaGasDrillBufferStep = 5_000n;
+const curveOsakaGasDrillParityTolBps = 1n;
+const curveOsakaGasDrillEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "source_file_sha256",
+  "capture_mode",
+  "fork_block_number",
+  "fork_block_hash",
+  "hardfork",
+  "size_count",
+  "executed_size_count",
+  "failed_size_count",
+  "all_sizes_executed",
+  "all_exact_0wei_parity",
+  "all_within_1bps_parity",
+  "all_burn_eth_parity_0wei",
+  "all_probe_get_dy_match_0wei",
+  "all_offline_lower_bound_conservative",
+  "max_abs_evm_vs_get_dy_drift_wei",
+  "max_evm_vs_get_dy_drift_bps",
+  "median_curve_exchange_gas",
+  "max_curve_exchange_gas",
+  "median_reth_burn_gas",
+  "ekubo_first_hop_overhead_gas",
+  "median_calibrated_curve_tx_total_gas",
+  "max_calibrated_curve_tx_total_gas",
+  "conservative_baseline_gas",
+  "recommended_calibrated_curve_tx_base_gas",
+  "gas_calibration_verdict",
+  "delta_vs_470k_gas",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "observation_only",
+  "local_fork_only",
+];
+const curveOsakaGasDrillSectionKeys = [
+  "available",
+  ...curveOsakaGasDrillEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const curveOsakaGasDrillSectionKeySet = new Set(curveOsakaGasDrillSectionKeys);
+
+const curveAdapterEip170AuditSchema = "oasis.reth-curve-adapter-eip170-audit.v1";
+const curveAdapterEip170LimitBytes = 24_576n;
+const curveAdapterEip3860LimitBytes = 49_152n;
+const curveAdapterMinComponentBytes = 7n;
+const curveAdapterMaxBudgetBytes = 1_200n;
+const curveAdapterSelectorHex = "0xbb890557";
+const curveAdapterPackedCalldataBytes = 146n;
+const curveAdapterCalldataBytesSaved = 210n;
+const curveAdapterValidReadiness = new Set([
+  "ready_for_isolated_anvil_prototype",
+  "defer_to_companion_tx3_design",
+  "hold_pending_multiblock_evidence",
+]);
+const curveAdapterValidReasons = new Set([
+  "eip170_safe_headroom_and_multiblock_monolithic_curve_consensus",
+  "eip170_safe_margin_floor_breached",
+  "monitor_recommends_companion_tx3_fluid_curve_executor",
+  "monitor_report_absent",
+  "monitor_same_block_sample_count_below_minimum_floor",
+  "monitor_recommends_insufficient_samples_continue_shadow",
+  "monitor_recommends_hold_dual_deep_2tx_incumbent",
+]);
+const curveAdapterHoldMonitorReasons = new Set([
+  "monitor_same_block_sample_count_below_minimum_floor",
+  "monitor_recommends_insufficient_samples_continue_shadow",
+  "monitor_recommends_hold_dual_deep_2tx_incumbent",
+]);
+const curveAdapterEip170AuditEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "source_file_sha256",
+  "runtime_bytecode_bytes",
+  "eip170_limit_bytes",
+  "remaining_eip170_margin_bytes",
+  "within_eip170_limit",
+  "creation_bytecode_bytes",
+  "eip3860_initcode_limit_bytes",
+  "remaining_eip3860_margin_bytes",
+  "within_eip3860_limit",
+  "runtime_bytecode_keccak256",
+  "estimated_curve_adapter_bytes",
+  "safe_margin_floor_bytes",
+  "projected_runtime_bytes",
+  "projected_remaining_margin_bytes",
+  "fits_within_eip170_safely",
+  "selector_hex",
+  "packed_calldata_bytes",
+  "calldata_bytes_saved_vs_standard_abi",
+  "selector_non_collision_verified",
+  "eip2028_calldata_gas",
+  "eip7623_calldata_floor_gas",
+  "monitor_provided",
+  "monitor_verified",
+  "monitor_report_sha256",
+  "contract_prototype_readiness",
+  "readiness_reason",
+  "safety_invariants_all_passed",
+  "contract_modified",
+  "rpc_requests_used",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "observation_only",
+];
+const curveAdapterEip170AuditSectionKeys = [
+  "available",
+  ...curveAdapterEip170AuditEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const curveAdapterEip170AuditSectionKeySet = new Set(curveAdapterEip170AuditSectionKeys);
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -3108,6 +3246,37 @@ function formatTriDeepFluidMonitorRecLabel(rec) {
     return "HOLD DUAL-DEEP 2-TX INCUMBENT";
   }
   return rec;
+}
+
+function formatCurveOsakaGasVerdictLabel(verdict) {
+  if (verdict === "conservative_470k_has_headroom") {
+    return "470K HAS HEADROOM";
+  }
+  if (verdict === "conservative_470k_calibrated_exact") {
+    return "470K CALIBRATED EXACT";
+  }
+  if (verdict === "raise_gas_assumption_above_470k") {
+    return "RAISE GAS ABOVE 470K";
+  }
+  return verdict;
+}
+
+function formatCurveAdapterReadinessLabel(readiness) {
+  if (readiness === "ready_for_isolated_anvil_prototype") {
+    return "READY FOR ISOLATED ANVIL PROTOTYPE";
+  }
+  if (readiness === "defer_to_companion_tx3_design") {
+    return "DEFER TO COMPANION-TX3 DESIGN";
+  }
+  if (readiness === "hold_pending_multiblock_evidence") {
+    return "HOLD PENDING MULTIBLOCK EVIDENCE";
+  }
+  return readiness;
+}
+
+function formatSignedInt(value) {
+  if (!Number.isSafeInteger(value)) return String(value ?? "–");
+  return value > 0 ? `+${fmtInt(value)}` : fmtInt(value);
 }
 
 function isCanonicalUtcStr(value) {
@@ -12756,6 +12925,326 @@ function isValidTriDeepFluidMonitor(section) {
   return true;
 }
 
+function isValidCurveOsakaGasDrill(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => curveOsakaGasDrillSectionKeySet.has(key)) &&
+      curveOsakaGasDrillEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, curveOsakaGasDrillSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== curveOsakaGasDrillSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.local_fork_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.capture_mode !== "string" ||
+    !curveOsakaGasDrillCaptureModes.has(section.capture_mode) ||
+    !isPosSafeInt(section.fork_block_number) ||
+    typeof section.fork_block_hash !== "string" ||
+    !lowerHash32Pattern.test(section.fork_block_hash) ||
+    section.fork_block_hash === curveOsakaGasDrillZeroHash32 ||
+    typeof section.hardfork !== "string" ||
+    !curveOsakaGasDrillHardforks.has(section.hardfork)
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.size_count) ||
+    section.size_count < curveOsakaGasDrillMinSizes ||
+    section.size_count > curveOsakaGasDrillMaxSizes ||
+    !isPosSafeInt(section.executed_size_count) ||
+    !isNonNegSafeInt(section.failed_size_count) ||
+    BigInt(section.executed_size_count) + BigInt(section.failed_size_count) !==
+      BigInt(section.size_count) ||
+    typeof section.all_sizes_executed !== "boolean" ||
+    section.all_sizes_executed !==
+      (section.failed_size_count === 0 && section.executed_size_count === section.size_count)
+  ) {
+    return false;
+  }
+  if (
+    typeof section.all_exact_0wei_parity !== "boolean" ||
+    typeof section.all_within_1bps_parity !== "boolean" ||
+    typeof section.all_burn_eth_parity_0wei !== "boolean" ||
+    (section.all_probe_get_dy_match_0wei !== null &&
+      typeof section.all_probe_get_dy_match_0wei !== "boolean") ||
+    (section.all_offline_lower_bound_conservative !== null &&
+      typeof section.all_offline_lower_bound_conservative !== "boolean")
+  ) {
+    return false;
+  }
+  if (
+    !isUintStr(section.max_abs_evm_vs_get_dy_drift_wei) ||
+    !isNonNegSafeInt(section.max_evm_vs_get_dy_drift_bps)
+  ) {
+    return false;
+  }
+  const maxDriftWei = BigInt(section.max_abs_evm_vs_get_dy_drift_wei);
+  const maxDriftBps = BigInt(section.max_evm_vs_get_dy_drift_bps);
+  if (maxDriftWei > liveDepositRegimeUint256Max) return false;
+  if ((maxDriftWei === 0n) !== (maxDriftBps === 0n)) return false;
+  if (section.all_exact_0wei_parity !== (maxDriftWei === 0n && maxDriftBps === 0n)) return false;
+  if (section.all_within_1bps_parity !== (maxDriftBps <= curveOsakaGasDrillParityTolBps)) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.median_curve_exchange_gas) ||
+    !isPosSafeInt(section.max_curve_exchange_gas) ||
+    !isPosSafeInt(section.median_reth_burn_gas) ||
+    !isNonNegSafeInt(section.ekubo_first_hop_overhead_gas) ||
+    !isPosSafeInt(section.median_calibrated_curve_tx_total_gas) ||
+    !isPosSafeInt(section.max_calibrated_curve_tx_total_gas) ||
+    !isPosSafeInt(section.conservative_baseline_gas) ||
+    !isPosSafeInt(section.recommended_calibrated_curve_tx_base_gas) ||
+    !Number.isSafeInteger(section.delta_vs_470k_gas)
+  ) {
+    return false;
+  }
+  const medEx = BigInt(section.median_curve_exchange_gas);
+  const maxEx = BigInt(section.max_curve_exchange_gas);
+  const medBurn = BigInt(section.median_reth_burn_gas);
+  const overhead = BigInt(section.ekubo_first_hop_overhead_gas);
+  const medCal = BigInt(section.median_calibrated_curve_tx_total_gas);
+  const maxCal = BigInt(section.max_calibrated_curve_tx_total_gas);
+  const baseline = BigInt(section.conservative_baseline_gas);
+  const recGas = BigInt(section.recommended_calibrated_curve_tx_base_gas);
+  const deltaGas = BigInt(section.delta_vs_470k_gas);
+  if (
+    medEx < curveOsakaGasDrillMinReceiptGas ||
+    medEx > curveOsakaGasDrillMaxReceiptGas ||
+    maxEx < medEx ||
+    maxEx > curveOsakaGasDrillMaxReceiptGas ||
+    medBurn < curveOsakaGasDrillMinReceiptGas ||
+    medBurn > curveOsakaGasDrillMaxReceiptGas ||
+    overhead > curveOsakaGasDrillMaxOverheadGas
+  ) {
+    return false;
+  }
+  const minCalPossible = overhead + 2n * curveOsakaGasDrillMinReceiptGas;
+  const minMaxCal = overhead + maxEx + curveOsakaGasDrillMinReceiptGas;
+  const maxMaxCal = overhead + maxEx + curveOsakaGasDrillMaxReceiptGas;
+  if (medCal < minCalPossible || maxCal < medCal || maxCal < minMaxCal || maxCal > maxMaxCal) {
+    return false;
+  }
+  if (
+    section.executed_size_count === 1 &&
+    (maxEx !== medEx || maxCal !== medCal || maxCal !== overhead + medEx + medBurn)
+  ) {
+    return false;
+  }
+  if (baseline !== curveOsakaGasDrillBaselineGas) return false;
+  const expRecGas =
+    ((maxCal + curveOsakaGasDrillBufferStep - 1n) / curveOsakaGasDrillBufferStep) *
+    curveOsakaGasDrillBufferStep;
+  if (recGas !== expRecGas) return false;
+  if (deltaGas !== recGas - baseline) return false;
+  const expVerdict =
+    recGas < baseline
+      ? "conservative_470k_has_headroom"
+      : recGas === baseline
+        ? "conservative_470k_calibrated_exact"
+        : "raise_gas_assumption_above_470k";
+  if (
+    typeof section.gas_calibration_verdict !== "string" ||
+    !curveOsakaGasDrillVerdicts.has(section.gas_calibration_verdict) ||
+    section.gas_calibration_verdict !== expVerdict
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidCurveAdapterEip170Audit(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => curveAdapterEip170AuditSectionKeySet.has(key)) &&
+      curveAdapterEip170AuditEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, curveAdapterEip170AuditSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== curveAdapterEip170AuditSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.contract_modified !== false ||
+    section.rpc_requests_used !== 0 ||
+    section.rpc_cost_usd_micros !== 0 ||
+    section.shadow_only !== true ||
+    section.observation_only !== true
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.runtime_bytecode_bytes) ||
+    !isPosSafeInt(section.eip170_limit_bytes) ||
+    !Number.isSafeInteger(section.remaining_eip170_margin_bytes) ||
+    typeof section.within_eip170_limit !== "boolean" ||
+    !isPosSafeInt(section.creation_bytecode_bytes) ||
+    !isPosSafeInt(section.eip3860_initcode_limit_bytes) ||
+    !Number.isSafeInteger(section.remaining_eip3860_margin_bytes) ||
+    typeof section.within_eip3860_limit !== "boolean" ||
+    typeof section.runtime_bytecode_keccak256 !== "string" ||
+    !lowerHash32Pattern.test(section.runtime_bytecode_keccak256)
+  ) {
+    return false;
+  }
+  const rtBytes = BigInt(section.runtime_bytecode_bytes);
+  const lim170 = BigInt(section.eip170_limit_bytes);
+  const rem170 = BigInt(section.remaining_eip170_margin_bytes);
+  const crBytes = BigInt(section.creation_bytecode_bytes);
+  const lim3860 = BigInt(section.eip3860_initcode_limit_bytes);
+  const rem3860 = BigInt(section.remaining_eip3860_margin_bytes);
+  if (
+    lim170 !== curveAdapterEip170LimitBytes ||
+    rem170 !== lim170 - rtBytes ||
+    section.within_eip170_limit !== (rem170 >= 0n) ||
+    lim3860 !== curveAdapterEip3860LimitBytes ||
+    rem3860 !== lim3860 - crBytes ||
+    section.within_eip3860_limit !== (rem3860 >= 0n)
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.estimated_curve_adapter_bytes) ||
+    !isNonNegSafeInt(section.safe_margin_floor_bytes) ||
+    !isPosSafeInt(section.projected_runtime_bytes) ||
+    !Number.isSafeInteger(section.projected_remaining_margin_bytes) ||
+    typeof section.fits_within_eip170_safely !== "boolean"
+  ) {
+    return false;
+  }
+  const estAdapter = BigInt(section.estimated_curve_adapter_bytes);
+  const safeFloor = BigInt(section.safe_margin_floor_bytes);
+  const projRt = BigInt(section.projected_runtime_bytes);
+  const projRem = BigInt(section.projected_remaining_margin_bytes);
+  if (
+    estAdapter < curveAdapterMinComponentBytes ||
+    estAdapter > curveAdapterMaxBudgetBytes ||
+    safeFloor > curveAdapterEip170LimitBytes ||
+    projRt !== rtBytes + estAdapter ||
+    projRem !== lim170 - projRt ||
+    section.fits_within_eip170_safely !== (projRem >= safeFloor)
+  ) {
+    return false;
+  }
+  if (
+    section.selector_hex !== curveAdapterSelectorHex ||
+    !isPosSafeInt(section.packed_calldata_bytes) ||
+    BigInt(section.packed_calldata_bytes) !== curveAdapterPackedCalldataBytes ||
+    !isPosSafeInt(section.calldata_bytes_saved_vs_standard_abi) ||
+    BigInt(section.calldata_bytes_saved_vs_standard_abi) !== curveAdapterCalldataBytesSaved ||
+    section.selector_non_collision_verified !== true ||
+    !isPosSafeInt(section.eip2028_calldata_gas) ||
+    !isPosSafeInt(section.eip7623_calldata_floor_gas)
+  ) {
+    return false;
+  }
+  const eip2028Gas = BigInt(section.eip2028_calldata_gas);
+  const eip7623Floor = BigInt(section.eip7623_calldata_floor_gas);
+  if (eip2028Gas % 4n !== 0n) return false;
+  const tokens = eip2028Gas / 4n;
+  if (
+    tokens < curveAdapterPackedCalldataBytes ||
+    tokens > curveAdapterPackedCalldataBytes * 4n ||
+    (tokens - curveAdapterPackedCalldataBytes) % 3n !== 0n ||
+    eip7623Floor !== tokens * 10n
+  ) {
+    return false;
+  }
+  if (
+    typeof section.monitor_provided !== "boolean" ||
+    typeof section.monitor_verified !== "boolean" ||
+    section.monitor_verified !== section.monitor_provided
+  ) {
+    return false;
+  }
+  if (section.monitor_provided) {
+    if (
+      typeof section.monitor_report_sha256 !== "string" ||
+      !sha256Pattern.test(section.monitor_report_sha256)
+    ) {
+      return false;
+    }
+  } else if (section.monitor_report_sha256 !== null) {
+    return false;
+  }
+  if (section.safety_invariants_all_passed !== true) return false;
+  const readiness = section.contract_prototype_readiness;
+  const reason = section.readiness_reason;
+  if (
+    typeof readiness !== "string" ||
+    !curveAdapterValidReadiness.has(readiness) ||
+    typeof reason !== "string" ||
+    !curveAdapterValidReasons.has(reason)
+  ) {
+    return false;
+  }
+  if (!section.fits_within_eip170_safely) {
+    if (
+      readiness !== "defer_to_companion_tx3_design" ||
+      reason !== "eip170_safe_margin_floor_breached"
+    ) {
+      return false;
+    }
+  } else if (!section.monitor_provided) {
+    if (
+      readiness !== "hold_pending_multiblock_evidence" ||
+      reason !== "monitor_report_absent"
+    ) {
+      return false;
+    }
+  } else if (readiness === "ready_for_isolated_anvil_prototype") {
+    if (reason !== "eip170_safe_headroom_and_multiblock_monolithic_curve_consensus") {
+      return false;
+    }
+  } else if (readiness === "defer_to_companion_tx3_design") {
+    if (reason !== "monitor_recommends_companion_tx3_fluid_curve_executor") {
+      return false;
+    }
+  } else if (!curveAdapterHoldMonitorReasons.has(reason)) {
+    return false;
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -12794,6 +13283,8 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_tri_deep_fluid_disjoint", isValidTriDeepFluidDisjoint],
     ["reth_tri_deep_3tx_shadow_bundle", isValidTriDeep3TxShadowBundle],
     ["reth_tri_deep_fluid_monitor", isValidTriDeepFluidMonitor],
+    ["reth_curve_osaka_gas_drill", isValidCurveOsakaGasDrill],
+    ["reth_curve_adapter_eip170_audit", isValidCurveAdapterEip170Audit],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -13272,6 +13763,8 @@ function renderRethBurn(rethBurn) {
   const tdfd = rethBurn.reth_tri_deep_fluid_disjoint ?? null;
   const td3b = rethBurn.reth_tri_deep_3tx_shadow_bundle ?? null;
   const tdfm = rethBurn.reth_tri_deep_fluid_monitor ?? null;
+  const cogd = rethBurn.reth_curve_osaka_gas_drill ?? null;
+  const cae = rethBurn.reth_curve_adapter_eip170_audit ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -13308,7 +13801,9 @@ function renderRethBurn(rethBurn) {
     fwp?.available ||
     tdfd?.available ||
     td3b?.available ||
-    tdfm?.available
+    tdfm?.available ||
+    cogd?.available ||
+    cae?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -14213,6 +14708,43 @@ function renderRethBurn(rethBurn) {
       {
         label: "Multi-Block Rolling 4-Protocol Fluid+Curve Monitor (Median Depths & Cand C / D Gains)",
         value: `med_ekubo=${formatWeiToEth2Grouped(tdfm.ekubo_capacity_median_wsteth_wei)} wstETH · med_fluid=${formatWeiToEth2Grouped(tdfm.fluid_available_median_wsteth_wei)} wstETH · med_curve=${formatWeiToEth2Grouped(tdfm.curve_reth_reserve_median_wei)} rETH · med_C=${formatSignedWeiToEth6(tdfm.candidate_c_gain_median_wei)} ETH · med_D=${formatSignedWeiToEth6(tdfm.candidate_d_gain_median_wei)} ETH · med_D_vs_C=${formatSignedWeiToEth6(tdfm.candidate_d_vs_c_gain_median_wei)} ETH · reqs=${fmtInt(tdfm.total_monitor_rpc_requests_used)} (${tdfm.monitor_capture_mode}) · USD 0 · observation_only=${tdfm.observation_only}`,
+      },
+    );
+  }
+  if (cogd?.available) {
+    const cogdVerdictLabel = formatCurveOsakaGasVerdictLabel(cogd.gas_calibration_verdict);
+    const cogdProbeText =
+      cogd.all_probe_get_dy_match_0wei === null
+        ? "probe_0wei=n/a"
+        : `probe_0wei=${cogd.all_probe_get_dy_match_0wei}`;
+    const cogdLbText =
+      cogd.all_offline_lower_bound_conservative === null
+        ? "offline_lb_safe=n/a"
+        : `offline_lb_safe=${cogd.all_offline_lower_bound_conservative}`;
+    statsCards.push(
+      {
+        label: "Curve CryptoSwap + rETH.burn Osaka Gas & 0-Wei Parity Drill (Fork / Parity)",
+        value: `fork=${fmtInt(cogd.fork_block_number)} (${cogd.hardfork}, ${cogd.capture_mode}) · executed=${fmtInt(cogd.executed_size_count)}/${fmtInt(cogd.size_count)} (all=${cogd.all_sizes_executed}) · 0wei_parity=${cogd.all_exact_0wei_parity} (within_1bps=${cogd.all_within_1bps_parity}, max_drift=${cogd.max_abs_evm_vs_get_dy_drift_wei} wei / ${fmtInt(cogd.max_evm_vs_get_dy_drift_bps)} bps) · burn_0wei=${cogd.all_burn_eth_parity_0wei} · ${cogdProbeText} · ${cogdLbText}`,
+      },
+      {
+        label: "Curve CryptoSwap + rETH.burn Osaka Gas Calibration (Measured vs 470k Baseline)",
+        value: `ex_gas=med ${fmtInt(cogd.median_curve_exchange_gas)} / max ${fmtInt(cogd.max_curve_exchange_gas)} · burn_gas=med ${fmtInt(cogd.median_reth_burn_gas)} · ekubo_oh=${fmtInt(cogd.ekubo_first_hop_overhead_gas)} · cal_total=med ${fmtInt(cogd.median_calibrated_curve_tx_total_gas)} / max ${fmtInt(cogd.max_calibrated_curve_tx_total_gas)} vs ${fmtInt(cogd.conservative_baseline_gas)} -> rec=${fmtInt(cogd.recommended_calibrated_curve_tx_base_gas)} (${formatSignedInt(cogd.delta_vs_470k_gas)}) · verdict=${cogd.gas_calibration_verdict} (${cogdVerdictLabel}) · local_fork_only=${cogd.local_fork_only} · USD 0`,
+      },
+    );
+  }
+  if (cae?.available) {
+    const caeReadinessLabel = formatCurveAdapterReadinessLabel(cae.contract_prototype_readiness);
+    const caeMonText = cae.monitor_provided
+      ? `monitor=verified (${short(cae.monitor_report_sha256, 12)})`
+      : "monitor=absent";
+    statsCards.push(
+      {
+        label: "Pre-Contract Curve Adapter EIP-170 Bytecode Audit (Runtime / Margin Projection)",
+        value: `runtime=${fmtInt(cae.runtime_bytecode_bytes)}/${fmtInt(cae.eip170_limit_bytes)} B (rem=${formatSignedInt(cae.remaining_eip170_margin_bytes)} B) · budget=+${fmtInt(cae.estimated_curve_adapter_bytes)} B -> proj=${fmtInt(cae.projected_runtime_bytes)} B (proj_rem=${formatSignedInt(cae.projected_remaining_margin_bytes)} B vs floor=${fmtInt(cae.safe_margin_floor_bytes)} B, fits=${cae.fits_within_eip170_safely}) · initcode=${fmtInt(cae.creation_bytecode_bytes)}/${fmtInt(cae.eip3860_initcode_limit_bytes)} B (rem=${formatSignedInt(cae.remaining_eip3860_margin_bytes)} B)`,
+      },
+      {
+        label: "Pre-Contract Curve Adapter 146 B Packed Codec & Monitor-Gated Readiness",
+        value: `codec=${cae.selector_hex} (${fmtInt(cae.packed_calldata_bytes)} B, saved=${fmtInt(cae.calldata_bytes_saved_vs_standard_abi)} B vs ABI, non_colliding=${cae.selector_non_collision_verified}) · gas_2028=${fmtInt(cae.eip2028_calldata_gas)} / floor_7623=${fmtInt(cae.eip7623_calldata_floor_gas)} · ${caeMonText} · readiness=${cae.contract_prototype_readiness} (${caeReadinessLabel}) · contract_modified=${cae.contract_modified} · 0 RPC · USD 0`,
       },
     );
   }
@@ -16467,6 +16999,111 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Multi-Block Rolling 4-Protocol Fluid+Curve Monitor: Not loaded");
       tableRows.push([
         esc("Multi-Block Rolling 4-Protocol Fluid+Curve Monitor"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (cogd?.available) {
+      const cogdVerdictLabel = formatCurveOsakaGasVerdictLabel(cogd.gas_calibration_verdict);
+      const cogdForkBadge = `FORK #${fmtInt(cogd.fork_block_number)} (${cogd.hardfork.toUpperCase()})`;
+      const cogdParityBadge = cogd.all_exact_0wei_parity
+        ? `0-WEI PARITY (${fmtInt(cogd.executed_size_count)}/${fmtInt(cogd.size_count)})`
+        : `DRIFT ${fmtInt(cogd.max_evm_vs_get_dy_drift_bps)} BPS (${fmtInt(cogd.executed_size_count)}/${fmtInt(cogd.size_count)})`;
+      const cogdGasBadge = `REC ${fmtInt(cogd.recommended_calibrated_curve_tx_base_gas)} (${formatSignedInt(cogd.delta_vs_470k_gas)} vs 470K)`;
+      const cogdProbeText =
+        cogd.all_probe_get_dy_match_0wei === null
+          ? "probe_0wei=n/a"
+          : `probe_0wei=${cogd.all_probe_get_dy_match_0wei}`;
+      const cogdLbText =
+        cogd.all_offline_lower_bound_conservative === null
+          ? "offline_lb_safe=n/a"
+          : `offline_lb_safe=${cogd.all_offline_lower_bound_conservative}`;
+      const cogdText = [
+        `fork=${fmtInt(cogd.fork_block_number)} (${short(cogd.fork_block_hash, 12)}, ${cogd.hardfork}, ${cogd.capture_mode})`,
+        `executed=${fmtInt(cogd.executed_size_count)}/${fmtInt(cogd.size_count)} (failed=${fmtInt(cogd.failed_size_count)}, all=${cogd.all_sizes_executed})`,
+        `0wei_parity=${cogd.all_exact_0wei_parity} (within_1bps=${cogd.all_within_1bps_parity}, max_drift=${cogd.max_abs_evm_vs_get_dy_drift_wei} wei / ${fmtInt(cogd.max_evm_vs_get_dy_drift_bps)} bps)`,
+        `burn_0wei=${cogd.all_burn_eth_parity_0wei}`,
+        cogdProbeText,
+        cogdLbText,
+        `ex_gas=med ${fmtInt(cogd.median_curve_exchange_gas)} / max ${fmtInt(cogd.max_curve_exchange_gas)}`,
+        `burn_gas=med ${fmtInt(cogd.median_reth_burn_gas)}`,
+        `ekubo_oh=${fmtInt(cogd.ekubo_first_hop_overhead_gas)}`,
+        `cal_total=med ${fmtInt(cogd.median_calibrated_curve_tx_total_gas)} / max ${fmtInt(cogd.max_calibrated_curve_tx_total_gas)}`,
+        `baseline=${fmtInt(cogd.conservative_baseline_gas)} -> rec=${fmtInt(cogd.recommended_calibrated_curve_tx_base_gas)} (${formatSignedInt(cogd.delta_vs_470k_gas)})`,
+        `verdict=${cogd.gas_calibration_verdict} (${cogdVerdictLabel})`,
+        `local_fork_only=${cogd.local_fork_only}`,
+        "USD 0",
+      ].join(" · ");
+      detailLines.push(
+        `Curve CryptoSwap + rETH.burn Osaka Gas Drill [${shadowNonDirectBadge}] · ${cogdText} · sha256=${short(cogd.report_sha256, 12)} · file=${short(cogd.source_file_sha256, 12)}`,
+      );
+      tableRows.push([
+        esc("Curve CryptoSwap + rETH.burn Osaka Gas & 0-Wei Parity Drill"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(cogdVerdictLabel),
+          badgeHtml(cogdForkBadge),
+          badgeHtml(cogdParityBadge),
+          badgeHtml(cogdGasBadge),
+          badgeHtml("LOCAL-FORK ONLY"),
+          badgeHtml("USD 0"),
+        ].join(" "),
+        `${esc(cogdText)} · ${digestHtml(cogd.report_sha256)} · file ${digestHtml(cogd.source_file_sha256)}`,
+      ]);
+    } else if (cogd !== null) {
+      detailLines.push("Curve CryptoSwap + rETH.burn Osaka Gas Drill: Not loaded");
+      tableRows.push([
+        esc("Curve CryptoSwap + rETH.burn Osaka Gas Drill"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (cae?.available) {
+      const caeReadinessLabel = formatCurveAdapterReadinessLabel(cae.contract_prototype_readiness);
+      const caeMarginBadge = `EIP-170 ${fmtInt(cae.runtime_bytecode_bytes)}->${fmtInt(cae.projected_runtime_bytes)} B (REM ${formatSignedInt(cae.projected_remaining_margin_bytes)} B vs ${fmtInt(cae.safe_margin_floor_bytes)} B)`;
+      const caeCodecBadge = `PACKED ${fmtInt(cae.packed_calldata_bytes)} B (${cae.selector_hex})`;
+      const caeContractBadge = "CONTRACT_MODIFIED=FALSE";
+      const caeMonText = cae.monitor_provided
+        ? `monitor=verified (${short(cae.monitor_report_sha256, 12)})`
+        : "monitor=absent";
+      const caeText = [
+        `runtime=${fmtInt(cae.runtime_bytecode_bytes)}/${fmtInt(cae.eip170_limit_bytes)} B (rem=${formatSignedInt(cae.remaining_eip170_margin_bytes)} B, within=${cae.within_eip170_limit})`,
+        `budget=+${fmtInt(cae.estimated_curve_adapter_bytes)} B -> proj=${fmtInt(cae.projected_runtime_bytes)} B (proj_rem=${formatSignedInt(cae.projected_remaining_margin_bytes)} B vs floor=${fmtInt(cae.safe_margin_floor_bytes)} B, fits=${cae.fits_within_eip170_safely})`,
+        `initcode=${fmtInt(cae.creation_bytecode_bytes)}/${fmtInt(cae.eip3860_initcode_limit_bytes)} B (rem=${formatSignedInt(cae.remaining_eip3860_margin_bytes)} B, within=${cae.within_eip3860_limit})`,
+        `keccak=${short(cae.runtime_bytecode_keccak256, 12)}`,
+        `codec=${cae.selector_hex} (${fmtInt(cae.packed_calldata_bytes)} B, saved=${fmtInt(cae.calldata_bytes_saved_vs_standard_abi)} B vs ABI, non_colliding=${cae.selector_non_collision_verified})`,
+        `gas_2028=${fmtInt(cae.eip2028_calldata_gas)} / floor_7623=${fmtInt(cae.eip7623_calldata_floor_gas)}`,
+        caeMonText,
+        `readiness=${cae.contract_prototype_readiness} (${caeReadinessLabel}, reason=${cae.readiness_reason})`,
+        `safety_all_passed=${cae.safety_invariants_all_passed}`,
+        `contract_modified=${cae.contract_modified}`,
+        "0 RPC",
+        "USD 0",
+      ].join(" · ");
+      const caeDigestTail = cae.monitor_report_sha256
+        ? `${digestHtml(cae.report_sha256)} · monitor ${digestHtml(cae.monitor_report_sha256)} · file ${digestHtml(cae.source_file_sha256)}`
+        : `${digestHtml(cae.report_sha256)} · file ${digestHtml(cae.source_file_sha256)}`;
+      detailLines.push(
+        `Pre-Contract Curve Adapter EIP-170 Audit [${shadowNonDirectBadge}] · ${caeText} · sha256=${short(cae.report_sha256, 12)} · file=${short(cae.source_file_sha256, 12)}`,
+      );
+      tableRows.push([
+        esc("Pre-Contract Curve Adapter EIP-170 Audit & 146 B Packed Codec"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(caeReadinessLabel),
+          badgeHtml(caeMarginBadge),
+          badgeHtml(caeCodecBadge),
+          badgeHtml(caeContractBadge),
+          badgeHtml("0 RPC · USD 0"),
+        ].join(" "),
+        `${esc(caeText)} · ${caeDigestTail}`,
+      ]);
+    } else if (cae !== null) {
+      detailLines.push("Pre-Contract Curve Adapter EIP-170 Audit: Not loaded");
+      tableRows.push([
+        esc("Pre-Contract Curve Adapter EIP-170 Audit"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);

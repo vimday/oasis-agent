@@ -345,9 +345,15 @@ def test_measure_live_compiled_executor_artifact_when_present() -> None:
     _assert_no_floats(bm)
     assert bm["contract_modified"] is False
     assert 1 <= bm["runtime_bytecode_bytes"] <= spec_mod.EIP170_LIMIT_BYTES
+    assert bm["runtime_bytecode_bytes"] <= (
+        spec_mod.EIP170_LIMIT_BYTES - spec_mod.SAFE_MARGIN_FLOOR_BYTES
+    )
+    assert bm["remaining_eip170_margin_bytes"] >= spec_mod.SAFE_MARGIN_FLOOR_BYTES
     assert bm["within_eip170_limit"] is True
     assert bm["within_eip3860_limit"] is True
     selectors = spec_mod.extract_artifact_method_selectors(LIVE_ARTIFACT_PATH)
+    assert "approvedCurvePools(address)" in selectors.values()
+    assert "setApprovedCurvePool(address,address,uint8,uint8)" in selectors.values()
     proof = spec_mod.verify_selector_non_collision(
         spec_mod.ATOMIC_EKUBO_WSTETH_CURVE_PACKED_SELECTOR_HEX,
         artifact_method_identifiers=selectors,
