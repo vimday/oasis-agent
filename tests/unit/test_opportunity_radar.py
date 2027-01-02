@@ -53,6 +53,92 @@ from oasis_agent.fastpath.reth_burnable_collateral_regime import (
     analyze_burnable_collateral_regime,
     verify_burnable_collateral_regime_report,
 )
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    ATOMIC_EKUBO_WSTETH_CURVE_PACKED_CALLDATA_BYTES as CURVE_ADAPTER_PACKED_BYTES,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    ATOMIC_EKUBO_WSTETH_CURVE_PACKED_SELECTOR_HEX as CURVE_ADAPTER_SELECTOR_HEX,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    CALLDATA_BYTES_SAVED_VS_STANDARD_ABI as CURVE_ADAPTER_BYTES_SAVED,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    EIP170_LIMIT_BYTES as CURVE_ADAPTER_EIP170_LIMIT,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    EIP3860_INITCODE_LIMIT_BYTES as CURVE_ADAPTER_EIP3860_LIMIT,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    EXISTING_EXECUTOR_AND_PBS_SELECTORS as CURVE_ADAPTER_EXISTING_SELECTORS,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    READINESS_DEFER_TO_COMPANION_TX3_DESIGN as CURVE_ADAPTER_READINESS_DEFER,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    READINESS_HOLD_PENDING_MULTIBLOCK_EVIDENCE as CURVE_ADAPTER_READINESS_HOLD,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    READINESS_READY_FOR_ISOLATED_ANVIL_PROTOTYPE as CURVE_ADAPTER_READINESS_READY,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    REASON_DEFER_EIP170_MARGIN_BREACHED as CURVE_ADAPTER_REASON_EIP170_BREACHED,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    REASON_DEFER_MONITOR_RECOMMENDS_COMPANION_TX3 as CURVE_ADAPTER_REASON_COMPANION,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    REASON_HOLD_MONITOR_ABSENT as CURVE_ADAPTER_REASON_MONITOR_ABSENT,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    REASON_HOLD_MONITOR_KEEP_INCUMBENT as CURVE_ADAPTER_REASON_KEEP_INCUMBENT,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    REASON_READY_EIP170_AND_MONOLITHIC_CONSENSUS as CURVE_ADAPTER_REASON_READY,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    RETH_CURVE_ADAPTER_EIP170_AUDIT_SCHEMA as CURVE_ADAPTER_EIP170_AUDIT_SCHEMA,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    build_reth_curve_adapter_eip170_audit_report,
+    seal_reth_curve_adapter_eip170_audit_report,
+    verify_reth_curve_adapter_eip170_audit_report,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    ANVIL_BACKEND_LOCAL as CURVE_OSAKA_BACKEND_LOCAL,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    ANVIL_BACKEND_OFFLINE as CURVE_OSAKA_BACKEND_OFFLINE,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    CAPTURE_MODE_LIVE_OSAKA_FORK as CURVE_OSAKA_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    CAPTURE_MODE_OFFLINE_FIXTURE as CURVE_OSAKA_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    CONSERVATIVE_CURVE_WSTETH_TX_BASE_GAS as CURVE_OSAKA_BASELINE_GAS,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    CURVE_OSAKA_DRILL_SCHEMA,
+    DEFAULT_DRILL_SIZES_ETH,
+    DEFAULT_HARDFORK,
+    CurveSizeDrillObservation,
+    build_reth_curve_osaka_drill_report,
+    compute_curve_size_dx_wsteth_wei,
+    verify_reth_curve_osaka_drill_report,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    VERDICT_CONSERVATIVE_470K_CALIBRATED_EXACT as CURVE_OSAKA_VERDICT_EXACT,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    VERDICT_CONSERVATIVE_470K_HAS_HEADROOM as CURVE_OSAKA_VERDICT_HEADROOM,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    VERDICT_RAISE_GAS_ASSUMPTION_ABOVE_470K as CURVE_OSAKA_VERDICT_RAISE,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    CANONICAL_CURVE_POOLS as CURVE_VENUES_CANONICAL_POOLS,
+)
 from oasis_agent.fastpath.reth_curve_venues import (
     CAPTURE_MODE_LIVE_EL_PROBE as CURVE_VENUES_CAPTURE_LIVE,
 )
@@ -60,11 +146,27 @@ from oasis_agent.fastpath.reth_curve_venues import (
     CAPTURE_MODE_OFFLINE_SNAPSHOT as CURVE_VENUES_CAPTURE_OFFLINE,
 )
 from oasis_agent.fastpath.reth_curve_venues import (
+    CHAIN_ID as CURVE_VENUES_CHAIN_ID,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
     CURVE_VENUES_PROBE_SCHEMA,
     EXECUTOR_EIP170_BYTECODE_MARGIN_BYTES,
     build_reth_curve_venues_probe_report,
+    compute_wsteth_input_wei,
     seal_reth_curve_venues_probe_report,
     verify_reth_curve_venues_probe_report,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    DEFAULT_SIZE_LADDER_ETH as CURVE_VENUES_DEFAULT_LADDER,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    QUOTE_UNAVAILABLE_REVERTED as CURVE_VENUES_QUOTE_REVERTED,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    RETH_ADDRESS as CURVE_RETH_ADDRESS,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    ROLE_DIRECT_WETH_RETH as CURVE_VENUES_ROLE_DIRECT,
 )
 from oasis_agent.fastpath.reth_curve_venues import (
     VERDICT_EVALUATE_BOTH_CURVE as CURVE_VERDICT_BOTH,
@@ -74,6 +176,9 @@ from oasis_agent.fastpath.reth_curve_venues import (
 )
 from oasis_agent.fastpath.reth_curve_venues import (
     VERDICT_KEEP_EKUBO_UNIV4_ONLY as CURVE_VERDICT_KEEP,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    WSTETH_ADDRESS as CURVE_WSTETH_ADDRESS,
 )
 from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     MULTIBLOCK_REPLAY_SCHEMA as DUAL_DEEP_MULTIBLOCK_SCHEMA,
@@ -15989,7 +16094,7 @@ def test_opportunity_radar_wave66_39th_tri_deep_fluid_monitor_48key_e2e(
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 39
+    assert len(parser_flags) >= 39
     assert "--reth-tri-deep-fluid-monitor-json" in parser_flags
 
     disjoint_path = tmp_path / "tri_deep_fluid_disjoint_37.json"
@@ -16276,6 +16381,837 @@ def test_opportunity_radar_refuses_tampered_wave66_tri_deep_fluid_monitor(
             "--bench-iters",
             "5",
             "--reth-tri-deep-fluid-monitor-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Wave 67 Finale Track 3: 40th (`reth_curve_osaka_gas_drill`) & 41st
+# (`reth_curve_adapter_eip170_audit`) — FINAL MILESTONE 50-KEY MANIFEST
+# ---------------------------------------------------------------------------
+
+
+_W67_DRILL_CACHE: dict[str, dict[str, Any]] = {}
+_W67_AUDIT_CACHE: dict[str, dict[str, Any]] = {}
+
+_W67_FORK_BLOCK = 26_762_000
+_W67_FORK_HASH = "0x" + "11" * 32
+_W67_FORK_PARENT = "0x" + "22" * 32
+_W67_FORK_TS = 1_798_900_000
+_W67_FORK_BASE_FEE = 250_000_000
+_W67_STETH_RATE_WAD = 1_228_500_000_000_000_000
+_W67_RETH_RATE_WAD = 1_179_000_000_000_000_000
+_W67_CURVE_WSTETH_RES = 24_820_000_000_000_000_000
+_W67_CURVE_RETH_RES = 47_340_000_000_000_000_000
+_W67_DONOR_BAL = 1_250_000 * 10**18
+_W67_CURVE_RETH_OUT: dict[int, int] = {
+    1: 847_200_000_000_000_000,
+    5: 4_224_000_000_000_000_000,
+    10: 8_405_000_000_000_000_000,
+    24: 19_920_000_000_000_000_000,
+    28: 23_120_000_000_000_000_000,
+    56: 43_800_000_000_000_000_000,
+}
+
+
+def _w67_seal_drill(doc: dict[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in doc.items() if k != "report_sha256"}
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def _w67_make_curve_venues_ref() -> dict[str, Any]:
+    defaults: dict[str, tuple[int, int, int, dict[int, int]]] = {
+        "curve_weth_reth_ng": (
+            940_000_000_000_000_000,
+            4_520_000_000_000_000_000,
+            1_000_000,
+            {1: 847_900_000_000_000_000, 5: 4_200_000_000_000_000_000},
+        ),
+        "curve_weth_reth_crypto": (
+            12_510_000_000_000_000_000,
+            13_790_000_000_000_000_000,
+            4_870_000,
+            {1: 847_500_000_000_000_000, 5: 4_215_000_000_000_000_000},
+        ),
+        "curve_reth_wsteth_stable": (
+            53_550_000_000_000_000_000,
+            10_040_000_000_000_000_000,
+            4_000_000,
+            {1: 847_600_000_000_000_000, 5: 4_232_000_000_000_000_000},
+        ),
+        "curve_wsteth_reth_crypto": (
+            _W67_CURVE_WSTETH_RES,
+            _W67_CURVE_RETH_RES,
+            6_890_000,
+            _W67_CURVE_RETH_OUT,
+        ),
+    }
+    pools: dict[str, dict[str, Any]] = {}
+    for spec in CURVE_VENUES_CANONICAL_POOLS:
+        bal0, bal1, fee_raw, qmap = defaults[spec.pool_key]
+        quotes_dict: dict[str, dict[str, Any]] = {}
+        for size_eth in CURVE_VENUES_DEFAULT_LADDER:
+            in_wei = (
+                size_eth * 10**18
+                if spec.leg_role == CURVE_VENUES_ROLE_DIRECT
+                else compute_wsteth_input_wei(size_eth, _W67_STETH_RATE_WAD)
+            )
+            out_wei = qmap.get(size_eth)
+            if out_wei is None:
+                quotes_dict[str(size_eth)] = {
+                    "input_amount_wei": str(in_wei),
+                    "quotable": False,
+                    "reth_out_wei": None,
+                    "quote_unavailable_reason": CURVE_VENUES_QUOTE_REVERTED,
+                }
+            else:
+                quotes_dict[str(size_eth)] = {
+                    "input_amount_wei": str(in_wei),
+                    "quotable": True,
+                    "reth_out_wei": str(out_wei),
+                    "quote_unavailable_reason": None,
+                }
+        pools[spec.pool_key] = {
+            "address": spec.address,
+            "coin0_address": spec.expected_coins[0],
+            "coin1_address": spec.expected_coins[1],
+            "balance0_wei": str(bal0),
+            "balance1_wei": str(bal1),
+            "fee_raw": str(fee_raw),
+            "quotes_by_size_eth": quotes_dict,
+        }
+    snapshot = {
+        "chain_id": CURVE_VENUES_CHAIN_ID,
+        "block_number": _W67_FORK_BLOCK,
+        "block_hash": _W67_FORK_HASH,
+        "parent_hash": _W67_FORK_PARENT,
+        "block_timestamp": _W67_FORK_TS,
+        "base_fee_wei": str(_W67_FORK_BASE_FEE),
+        "reth_exchange_rate_wad": str(_W67_RETH_RATE_WAD),
+        "steth_per_token_wad": str(_W67_STETH_RATE_WAD),
+        "size_ladder_eth": list(CURVE_VENUES_DEFAULT_LADDER),
+        "pools": pools,
+    }
+    ref = build_reth_curve_venues_probe_report(snapshot=snapshot)
+    assert verify_reth_curve_venues_probe_report(ref) is True
+    return ref
+
+
+def _w67_make_drill_observations(
+    *,
+    exchange_gas_base: int = 192_000,
+    exchange_gas_step: int = 1_500,
+    burn_gas: int = 74_500,
+    drift_wei_by_size: dict[int, int] | None = None,
+    failed_sizes: dict[int, str] | None = None,
+) -> list[CurveSizeDrillObservation]:
+    out: list[CurveSizeDrillObservation] = []
+    for idx, size_eth in enumerate(DEFAULT_DRILL_SIZES_ETH):
+        dx = compute_curve_size_dx_wsteth_wei(size_eth, _W67_STETH_RATE_WAD)
+        if failed_sizes and size_eth in failed_sizes:
+            out.append(
+                CurveSizeDrillObservation(
+                    size_eth=size_eth,
+                    dx_wsteth_wei=dx,
+                    executed=False,
+                    get_dy_reth_wei=_W67_CURVE_RETH_OUT[size_eth],
+                    wsteth_approve_gas_used=46_200,
+                    revert_reason=failed_sizes[size_eth],
+                )
+            )
+            continue
+        get_dy = _W67_CURVE_RETH_OUT[size_eth]
+        drift = 0 if not drift_wei_by_size else drift_wei_by_size.get(size_eth, 0)
+        evm_out = get_dy + drift
+        eth_val = (evm_out * _W67_RETH_RATE_WAD) // 10**18
+        out.append(
+            CurveSizeDrillObservation(
+                size_eth=size_eth,
+                dx_wsteth_wei=dx,
+                executed=True,
+                get_dy_reth_wei=get_dy,
+                evm_actual_reth_out_wei=evm_out,
+                wsteth_approve_gas_used=46_200,
+                curve_exchange_gas_used=exchange_gas_base + idx * exchange_gas_step,
+                reth_burn_gas_used=burn_gas,
+                reth_get_eth_value_wei=eth_val,
+                evm_eth_redeemed_wei=eth_val,
+                caller_reth_residual_wei=0,
+            )
+        )
+    return out
+
+
+def _sample_wave67_curve_osaka_gas_drill_reports() -> dict[str, dict[str, Any]]:
+    if _W67_DRILL_CACHE:
+        return copy.deepcopy(_W67_DRILL_CACHE)
+    curve_ref = _w67_make_curve_venues_ref()
+    live_headroom = build_reth_curve_osaka_drill_report(
+        capture_mode=CURVE_OSAKA_CAPTURE_LIVE,
+        anvil_backend=CURVE_OSAKA_BACKEND_LOCAL,
+        hardfork=DEFAULT_HARDFORK,
+        chain_id=CURVE_VENUES_CHAIN_ID,
+        fork_block_number=_W67_FORK_BLOCK,
+        fork_block_hash=_W67_FORK_HASH,
+        fork_parent_hash=_W67_FORK_PARENT,
+        fork_block_timestamp=_W67_FORK_TS,
+        fork_base_fee_wei=_W67_FORK_BASE_FEE,
+        coin0_address=CURVE_WSTETH_ADDRESS,
+        coin1_address=CURVE_RETH_ADDRESS,
+        curve_wsteth_reserve_wei=_W67_CURVE_WSTETH_RES,
+        curve_reth_reserve_wei=_W67_CURVE_RETH_RES,
+        steth_per_token_wad=_W67_STETH_RATE_WAD,
+        reth_exchange_rate_wad=_W67_RETH_RATE_WAD,
+        donor_wsteth_balance_wei=_W67_DONOR_BAL,
+        observations=_w67_make_drill_observations(),
+        fork_url_redacted="https://ethereum-rpc.publicnode.com",
+        curve_venues_report=curve_ref,
+        curve_venues_file_sha256=sha256_hex(canonical_json(curve_ref)),
+    )
+    assert verify_reth_curve_osaka_drill_report(live_headroom) is True
+    assert live_headroom["summary"]["gas_calibration_verdict"] == CURVE_OSAKA_VERDICT_HEADROOM
+
+    offline_exact = build_reth_curve_osaka_drill_report(
+        capture_mode=CURVE_OSAKA_CAPTURE_OFFLINE,
+        anvil_backend=CURVE_OSAKA_BACKEND_OFFLINE,
+        hardfork=DEFAULT_HARDFORK,
+        chain_id=CURVE_VENUES_CHAIN_ID,
+        fork_block_number=_W67_FORK_BLOCK,
+        fork_block_hash=_W67_FORK_HASH,
+        fork_parent_hash=_W67_FORK_PARENT,
+        fork_block_timestamp=_W67_FORK_TS,
+        fork_base_fee_wei=_W67_FORK_BASE_FEE,
+        coin0_address=CURVE_WSTETH_ADDRESS,
+        coin1_address=CURVE_RETH_ADDRESS,
+        curve_wsteth_reserve_wei=_W67_CURVE_WSTETH_RES,
+        curve_reth_reserve_wei=_W67_CURVE_RETH_RES,
+        steth_per_token_wad=_W67_STETH_RATE_WAD,
+        reth_exchange_rate_wad=_W67_RETH_RATE_WAD,
+        donor_wsteth_balance_wei=_W67_DONOR_BAL,
+        observations=_w67_make_drill_observations(
+            exchange_gas_base=258_000,
+            exchange_gas_step=500,
+        ),
+        offline_fixture_file_sha256="aa" * 32,
+    )
+    assert verify_reth_curve_osaka_drill_report(offline_exact) is True
+    assert offline_exact["summary"]["gas_calibration_verdict"] == CURVE_OSAKA_VERDICT_EXACT
+
+    offline_raise = build_reth_curve_osaka_drill_report(
+        capture_mode=CURVE_OSAKA_CAPTURE_OFFLINE,
+        anvil_backend=CURVE_OSAKA_BACKEND_OFFLINE,
+        hardfork="prague",
+        chain_id=CURVE_VENUES_CHAIN_ID,
+        fork_block_number=_W67_FORK_BLOCK,
+        fork_block_hash=_W67_FORK_HASH,
+        fork_parent_hash=_W67_FORK_PARENT,
+        fork_block_timestamp=_W67_FORK_TS,
+        fork_base_fee_wei=_W67_FORK_BASE_FEE,
+        coin0_address=CURVE_WSTETH_ADDRESS,
+        coin1_address=CURVE_RETH_ADDRESS,
+        curve_wsteth_reserve_wei=_W67_CURVE_WSTETH_RES,
+        curve_reth_reserve_wei=_W67_CURVE_RETH_RES,
+        steth_per_token_wad=_W67_STETH_RATE_WAD,
+        reth_exchange_rate_wad=_W67_RETH_RATE_WAD,
+        donor_wsteth_balance_wei=_W67_DONOR_BAL,
+        observations=_w67_make_drill_observations(
+            exchange_gas_base=270_000,
+            exchange_gas_step=1_000,
+            drift_wei_by_size={28: 1},
+            failed_sizes={56: "curve_pool_slippage_revert"},
+        ),
+        offline_fixture_file_sha256="bb" * 32,
+    )
+    assert verify_reth_curve_osaka_drill_report(offline_raise) is True
+    assert offline_raise["summary"]["gas_calibration_verdict"] == CURVE_OSAKA_VERDICT_RAISE
+
+    _W67_DRILL_CACHE.update(
+        {
+            "live_osaka_headroom_with_probe": live_headroom,
+            "offline_exact_470k_no_probe": offline_exact,
+            "offline_raise_above_470k_partial_drift": offline_raise,
+        }
+    )
+    return copy.deepcopy(_W67_DRILL_CACHE)
+
+
+def _w67_make_executor_artifact(
+    *,
+    runtime_size: int = 22_147,
+    creation_size: int = 22_980,
+) -> dict[str, Any]:
+    return {
+        "bytecode": {"object": "0x" + ("61" * creation_size), "linkReferences": {}},
+        "deployedBytecode": {"object": "0x" + ("60" * runtime_size), "linkReferences": {}},
+        "methodIdentifiers": {
+            sig: sel[2:] for sel, sig in CURVE_ADAPTER_EXISTING_SELECTORS.items()
+        },
+    }
+
+
+def _sample_wave67_curve_adapter_eip170_audit_reports() -> dict[str, dict[str, Any]]:
+    if _W67_AUDIT_CACHE:
+        return copy.deepcopy(_W67_AUDIT_CACHE)
+    mon_samples = _sample_wave66_tri_deep_fluid_monitor_reports()
+    ready = build_reth_curve_adapter_eip170_audit_report(
+        _w67_make_executor_artifact(),
+        monitor_report=mon_samples["live_3block_monolithic_first"],
+        artifact_source="contracts/out/OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json",
+    )
+    assert verify_reth_curve_adapter_eip170_audit_report(ready) is True
+    assert (
+        ready["readiness_decision"]["contract_prototype_readiness"] == CURVE_ADAPTER_READINESS_READY
+    )
+
+    hold_absent = build_reth_curve_adapter_eip170_audit_report(
+        _w67_make_executor_artifact(),
+        monitor_report=None,
+    )
+    assert verify_reth_curve_adapter_eip170_audit_report(hold_absent) is True
+    assert (
+        hold_absent["readiness_decision"]["contract_prototype_readiness"]
+        == CURVE_ADAPTER_READINESS_HOLD
+    )
+    assert (
+        hold_absent["readiness_decision"]["readiness_reason"] == CURVE_ADAPTER_REASON_MONITOR_ABSENT
+    )
+
+    defer_comp = build_reth_curve_adapter_eip170_audit_report(
+        _w67_make_executor_artifact(),
+        monitor_report=mon_samples["mixed_4block_companion_tx3"],
+    )
+    assert verify_reth_curve_adapter_eip170_audit_report(defer_comp) is True
+    assert (
+        defer_comp["readiness_decision"]["contract_prototype_readiness"]
+        == CURVE_ADAPTER_READINESS_DEFER
+    )
+    assert defer_comp["readiness_decision"]["readiness_reason"] == CURVE_ADAPTER_REASON_COMPANION
+
+    defer_breached = build_reth_curve_adapter_eip170_audit_report(
+        _w67_make_executor_artifact(runtime_size=22_800, creation_size=23_500),
+        monitor_report=mon_samples["live_3block_monolithic_first"],
+    )
+    assert verify_reth_curve_adapter_eip170_audit_report(defer_breached) is True
+    assert (
+        defer_breached["readiness_decision"]["contract_prototype_readiness"]
+        == CURVE_ADAPTER_READINESS_DEFER
+    )
+    assert (
+        defer_breached["readiness_decision"]["readiness_reason"]
+        == CURVE_ADAPTER_REASON_EIP170_BREACHED
+    )
+
+    hold_incumbent = build_reth_curve_adapter_eip170_audit_report(
+        _w67_make_executor_artifact(),
+        monitor_report=mon_samples["offline_3block_hold_incumbent"],
+    )
+    assert verify_reth_curve_adapter_eip170_audit_report(hold_incumbent) is True
+    assert (
+        hold_incumbent["readiness_decision"]["readiness_reason"]
+        == CURVE_ADAPTER_REASON_KEEP_INCUMBENT
+    )
+
+    _W67_AUDIT_CACHE.update(
+        {
+            "ready_monolithic_with_monitor": ready,
+            "hold_monitor_absent": hold_absent,
+            "defer_companion_tx3_monitor": defer_comp,
+            "defer_eip170_margin_breached": defer_breached,
+            "hold_keep_incumbent_monitor": hold_incumbent,
+        }
+    )
+    return copy.deepcopy(_W67_AUDIT_CACHE)
+
+
+def test_opportunity_radar_wave67_40th_and_41st_50key_finale_e2e(tmp_path: Path) -> None:
+    """Wave 67 40th & 41st artifacts expand manifest 48->49->50 keys with 0 floats."""
+    monitor_samples = _sample_wave66_tri_deep_fluid_monitor_reports()
+    drill_samples = _sample_wave67_curve_osaka_gas_drill_reports()
+    audit_samples = _sample_wave67_curve_adapter_eip170_audit_reports()
+
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 41
+    assert "--reth-curve-osaka-gas-drill-json" in parser_flags
+    assert "--reth-curve-adapter-eip170-audit-json" in parser_flags
+
+    monitor_path = tmp_path / "monitor_39.json"
+    monitor_path.write_bytes(canonical_json(monitor_samples["live_3block_monolithic_first"]))
+    drill_path = tmp_path / "curve_osaka_drill_40.json"
+    drill_bytes = canonical_json(drill_samples["live_osaka_headroom_with_probe"])
+    drill_path.write_bytes(drill_bytes)
+    audit_path = tmp_path / "curve_adapter_eip170_41.json"
+    audit_bytes = canonical_json(audit_samples["ready_monolithic_with_monitor"])
+    audit_path.write_bytes(audit_bytes)
+
+    out_39 = tmp_path / "radar-w67-39-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_39),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-fluid-monitor-json",
+                str(monitor_path),
+            ]
+        )
+        == 0
+    )
+    manifest_39 = json.loads((out_39 / "evidence_manifest.json").read_bytes())
+
+    out_40 = tmp_path / "radar-w67-40"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_40),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-fluid-monitor-json",
+                str(monitor_path),
+                "--reth-curve-osaka-gas-drill-json",
+                str(drill_path),
+            ]
+        )
+        == 0
+    )
+    manifest_40 = json.loads((out_40 / "evidence_manifest.json").read_bytes())
+    assert len(manifest_40) == len(manifest_39) + 1
+    assert (
+        manifest_40["reth_curve_osaka_gas_drill_sha256"]
+        == drill_samples["live_osaka_headroom_with_probe"]["report_sha256"]
+    )
+
+    out_41 = tmp_path / "radar-w67-40-41-50key"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_41),
+                "--now-ms",
+                "1796400000000",
+                "--bench-iters",
+                "5",
+                "--reth-tri-deep-fluid-monitor-json",
+                str(monitor_path),
+                "--reth-curve-osaka-gas-drill-json",
+                str(drill_path),
+                "--reth-curve-adapter-eip170-audit-json",
+                str(audit_path),
+            ]
+        )
+        == 0
+    )
+    manifest_41 = json.loads((out_41 / "evidence_manifest.json").read_bytes())
+    report_41 = json.loads((out_41 / "radar_report.json").read_bytes())
+    assert len(manifest_41) == len(manifest_39) + 2
+    assert (
+        manifest_41["reth_curve_osaka_gas_drill_sha256"]
+        == drill_samples["live_osaka_headroom_with_probe"]["report_sha256"]
+    )
+    assert (
+        manifest_41["reth_curve_adapter_eip170_audit_sha256"]
+        == audit_samples["ready_monolithic_with_monitor"]["report_sha256"]
+    )
+
+    dsec = report_41["reth_curve_osaka_gas_drill"]
+    dsrc = drill_samples["live_osaka_headroom_with_probe"]
+    assert len(dsec) == 38
+    assert dsec["available"] is True
+    assert dsec["status"] == "verified"
+    assert dsec["schema"] == CURVE_OSAKA_DRILL_SCHEMA
+    assert dsec["report_sha256"] == dsrc["report_sha256"]
+    assert dsec["source_file_sha256"] == sha256_hex(drill_bytes)
+    assert dsec["capture_mode"] == CURVE_OSAKA_CAPTURE_LIVE
+    assert dsec["fork_block_number"] == _W67_FORK_BLOCK
+    assert dsec["fork_block_hash"] == _W67_FORK_HASH
+    assert dsec["hardfork"] == DEFAULT_HARDFORK
+    assert dsec["size_count"] == 6
+    assert dsec["executed_size_count"] == 6
+    assert dsec["failed_size_count"] == 0
+    assert dsec["all_sizes_executed"] is True
+    assert dsec["all_exact_0wei_parity"] is True
+    assert dsec["all_within_1bps_parity"] is True
+    assert dsec["all_burn_eth_parity_0wei"] is True
+    assert dsec["all_probe_get_dy_match_0wei"] is True
+    assert dsec["all_offline_lower_bound_conservative"] is True
+    assert dsec["max_abs_evm_vs_get_dy_drift_wei"] == "0"
+    assert dsec["max_evm_vs_get_dy_drift_bps"] == 0
+    assert dsec["conservative_baseline_gas"] == CURVE_OSAKA_BASELINE_GAS
+    assert dsec["recommended_calibrated_curve_tx_base_gas"] == 410_000
+    assert dsec["delta_vs_470k_gas"] == -60_000
+    assert dsec["gas_calibration_verdict"] == CURVE_OSAKA_VERDICT_HEADROOM
+    assert dsec["rpc_cost_usd_micros"] == 0
+    assert dsec["shadow_only"] is True
+    assert dsec["observation_only"] is True
+    assert dsec["local_fork_only"] is True
+    assert dsec["execution_eligible"] is False
+    assert dsec["release_permitted"] is False
+    assert dsec["promotion_evaluated"] is False
+    assert dsec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in dsec.values())
+
+    asec = report_41["reth_curve_adapter_eip170_audit"]
+    asrc = audit_samples["ready_monolithic_with_monitor"]
+    assert len(asec) == 40
+    assert asec["available"] is True
+    assert asec["status"] == "verified"
+    assert asec["schema"] == CURVE_ADAPTER_EIP170_AUDIT_SCHEMA
+    assert asec["report_sha256"] == asrc["report_sha256"]
+    assert asec["source_file_sha256"] == sha256_hex(audit_bytes)
+    assert asec["runtime_bytecode_bytes"] == 22_147
+    assert asec["eip170_limit_bytes"] == CURVE_ADAPTER_EIP170_LIMIT
+    assert asec["remaining_eip170_margin_bytes"] == 2_429
+    assert asec["within_eip170_limit"] is True
+    assert asec["creation_bytecode_bytes"] == 22_980
+    assert asec["eip3860_initcode_limit_bytes"] == CURVE_ADAPTER_EIP3860_LIMIT
+    assert asec["remaining_eip3860_margin_bytes"] == 26_172
+    assert asec["within_eip3860_limit"] is True
+    assert asec["estimated_curve_adapter_bytes"] == 1_200
+    assert asec["safe_margin_floor_bytes"] == 1_024
+    assert asec["projected_runtime_bytes"] == 23_347
+    assert asec["projected_remaining_margin_bytes"] == 1_229
+    assert asec["fits_within_eip170_safely"] is True
+    assert asec["selector_hex"] == CURVE_ADAPTER_SELECTOR_HEX
+    assert asec["packed_calldata_bytes"] == CURVE_ADAPTER_PACKED_BYTES
+    assert asec["calldata_bytes_saved_vs_standard_abi"] == CURVE_ADAPTER_BYTES_SAVED
+    assert asec["selector_non_collision_verified"] is True
+    assert asec["monitor_provided"] is True
+    assert asec["monitor_verified"] is True
+    assert (
+        asec["monitor_report_sha256"]
+        == monitor_samples["live_3block_monolithic_first"]["report_sha256"]
+    )
+    assert asec["contract_prototype_readiness"] == CURVE_ADAPTER_READINESS_READY
+    assert asec["readiness_reason"] == CURVE_ADAPTER_REASON_READY
+    assert asec["safety_invariants_all_passed"] is True
+    assert asec["contract_modified"] is False
+    assert asec["rpc_requests_used"] == 0
+    assert asec["rpc_cost_usd_micros"] == 0
+    assert asec["shadow_only"] is True
+    assert asec["observation_only"] is True
+    assert asec["execution_eligible"] is False
+    assert asec["release_permitted"] is False
+    assert asec["promotion_evaluated"] is False
+    assert asec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in asec.values())
+
+    for vname in ("offline_exact_470k_no_probe", "offline_raise_above_470k_partial_drift"):
+        vp = tmp_path / f"drill_{vname}.json"
+        vp.write_bytes(canonical_json(drill_samples[vname]))
+        vo = tmp_path / f"radar-w67-drill-{vname}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(vo),
+                    "--now-ms",
+                    "1796400000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-curve-osaka-gas-drill-json",
+                    str(vp),
+                ]
+            )
+            == 0
+        )
+        vs = json.loads((vo / "radar_report.json").read_bytes())["reth_curve_osaka_gas_drill"]
+        assert (
+            vs["gas_calibration_verdict"]
+            == drill_samples[vname]["summary"]["gas_calibration_verdict"]
+        )
+        assert all(type(v) is not float for v in vs.values())
+
+    for vname in (
+        "hold_monitor_absent",
+        "defer_companion_tx3_monitor",
+        "defer_eip170_margin_breached",
+        "hold_keep_incumbent_monitor",
+    ):
+        vp = tmp_path / f"audit_{vname}.json"
+        vp.write_bytes(canonical_json(audit_samples[vname]))
+        vo = tmp_path / f"radar-w67-audit-{vname}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(vo),
+                    "--now-ms",
+                    "1796400000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-curve-adapter-eip170-audit-json",
+                    str(vp),
+                ]
+            )
+            == 0
+        )
+        vs = json.loads((vo / "radar_report.json").read_bytes())["reth_curve_adapter_eip170_audit"]
+        assert (
+            vs["contract_prototype_readiness"]
+            == audit_samples[vname]["readiness_decision"]["contract_prototype_readiness"]
+        )
+        assert vs["contract_modified"] is False
+        assert all(type(v) is not float for v in vs.values())
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "local_fork_only_false",
+        "nonzero_rpc_cost",
+        "float_recommended_gas",
+        "resealed_executed_count_mismatch",
+        "resealed_verdict_tamper",
+        "resealed_recommended_gas_tamper",
+        "resealed_parity_flag_tamper",
+        "resealed_binding_tamper",
+        "resealed_baseline_gas_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave67_curve_osaka_gas_drill(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 40th artifact fails closed (exit 2)."""
+    doc = _sample_wave67_curve_osaka_gas_drill_reports()["live_osaka_headroom_with_probe"]
+    artifact_path = tmp_path / f"bad_w67_drill_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_drill.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-curve-osaka-gas-drill.v999"
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "local_fork_only_false":
+        doc["local_fork_only"] = False
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "float_recommended_gas":
+        doc["summary"]["recommended_calibrated_curve_tx_base_gas"] = 410_000.0
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_executed_count_mismatch":
+        doc["summary"]["executed_size_count"] = 5
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "resealed_verdict_tamper":
+        doc["summary"]["gas_calibration_verdict"] = CURVE_OSAKA_VERDICT_RAISE
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "resealed_recommended_gas_tamper":
+        doc["summary"]["recommended_calibrated_curve_tx_base_gas"] = 415_000
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "resealed_parity_flag_tamper":
+        doc["summary"]["all_exact_0wei_parity"] = False
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "resealed_binding_tamper":
+        doc["provenance"]["drill_binding_sha256"] = "d" * 64
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    elif tamper_case == "resealed_baseline_gas_tamper":
+        doc["parameters"]["conservative_curve_wsteth_tx_base_gas"] = 450_000
+        artifact_path.write_bytes(canonical_json(_w67_seal_drill(doc)))
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w67_drill_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796400000000",
+            "--bench-iters",
+            "5",
+            "--reth-curve-osaka-gas-drill-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "symlink_artifact",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "contract_modified_true",
+        "nonzero_rpc_requests",
+        "nonzero_rpc_cost",
+        "float_runtime_bytes",
+        "resealed_margin_mismatch",
+        "resealed_selector_tamper",
+        "resealed_packed_bytes_tamper",
+        "resealed_readiness_tamper",
+        "resealed_safety_invariant_false",
+        "resealed_monitor_flag_mismatch",
+        "resealed_binding_tamper",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave67_curve_adapter_eip170_audit(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    """Any tampered, symlinked, float-tainted, or unlocked 41st artifact fails closed (exit 2)."""
+    doc = _sample_wave67_curve_adapter_eip170_audit_reports()["ready_monolithic_with_monitor"]
+    artifact_path = tmp_path / f"bad_w67_audit_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "symlink_artifact":
+        real_path = tmp_path / "real_audit.json"
+        real_path.write_bytes(canonical_json(doc))
+        artifact_path.symlink_to(real_path)
+    elif tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "missing_report_sha256":
+        doc.pop("report_sha256")
+        artifact_path.write_bytes(canonical_json(doc))
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-curve-adapter-eip170-audit.v999"
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "shadow_false":
+        doc["shadow_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "observation_only_false":
+        doc["observation_only"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "contract_modified_true":
+        doc["contract_modified"] = True
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "nonzero_rpc_requests":
+        doc["rpc_requests_used"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "nonzero_rpc_cost":
+        doc["rpc_cost_usd_micros"] = 1
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "float_runtime_bytes":
+        doc["bytecode_measurement"]["runtime_bytecode_bytes"] = 22_147.0
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        artifact_path.write_bytes(json.dumps({**body, "report_sha256": "a" * 64}).encode("utf-8"))
+    elif tamper_case == "resealed_margin_mismatch":
+        doc["bytecode_measurement"]["remaining_eip170_margin_bytes"] = 2_430
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "resealed_selector_tamper":
+        doc["packed_calldata_codec"]["selector_hex"] = "0xdeadbeef"
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "resealed_packed_bytes_tamper":
+        doc["packed_calldata_codec"]["packed_calldata_bytes"] = 164
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "resealed_readiness_tamper":
+        doc["readiness_decision"]["contract_prototype_readiness"] = CURVE_ADAPTER_READINESS_HOLD
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "resealed_safety_invariant_false":
+        doc["safety_invariants"]["no_delegatecall"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "resealed_monitor_flag_mismatch":
+        doc["monitor_gate"]["monitor_verified"] = False
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    elif tamper_case == "resealed_binding_tamper":
+        doc["provenance"]["audit_binding_sha256"] = "e" * 64
+        artifact_path.write_bytes(canonical_json(seal_reth_curve_adapter_eip170_audit_report(doc)))
+    else:
+        raise AssertionError(f"unhandled tamper case: {tamper_case}")
+
+    out_dir = tmp_path / f"refused_w67_audit_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796400000000",
+            "--bench-iters",
+            "5",
+            "--reth-curve-adapter-eip170-audit-json",
             str(artifact_path),
         ]
     )

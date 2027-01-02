@@ -43,6 +43,8 @@ from .test_server_radar_api import (
     _valid_reth_burnable_collateral_regime_with_floor,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
+    _valid_reth_curve_adapter_eip170_audit,
+    _valid_reth_curve_osaka_gas_drill,
     _valid_reth_curve_venues_probe,
     _valid_reth_deposit_probe,
     _valid_reth_dual_deep_2tx_drill,
@@ -9795,6 +9797,461 @@ for (const bad of badBundles) {
                 "w66Insuff": w66_insuff_bundle,
                 "w66Legacy": w66_legacy_bundle,
                 "w66Unavail": w66_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave67_40th_and_41st_50key_finale_pure_dom_e2e_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Wave 67: 40th & 41st render pure-DOM cards/badges with 0 innerHTML & fail-closed wipe."""
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for console DOM E2E verification"
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full Wave 67 bundle (39th + 40th headroom/0-wei + 41st ready monolithic prototype).
+    w67_full_report = _v2_report()
+    w67_full_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="live_3block_monolithic_first"
+    )
+    w67_full_report["reth_curve_osaka_gas_drill"] = _valid_reth_curve_osaka_gas_drill(
+        variant="live_osaka_headroom_with_probe"
+    )
+    w67_full_report["reth_curve_adapter_eip170_audit"] = _valid_reth_curve_adapter_eip170_audit(
+        variant="ready_monolithic_with_monitor"
+    )
+    w67_full_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w67-full",
+        w67_full_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_monitor_sha256": w67_full_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+            "reth_curve_osaka_gas_drill_sha256": w67_full_report["reth_curve_osaka_gas_drill"][
+                "report_sha256"
+            ],
+            "reth_curve_adapter_eip170_audit_sha256": w67_full_report[
+                "reth_curve_adapter_eip170_audit"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w67_full_dir) as client:
+        w67_full_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Exact 470k drill (no probe) + Hold (monitor absent) audit bundle.
+    w67_exact_hold_report = _v2_report()
+    w67_exact_hold_report["reth_curve_osaka_gas_drill"] = _valid_reth_curve_osaka_gas_drill(
+        variant="offline_exact_470k_no_probe"
+    )
+    w67_exact_hold_report["reth_curve_adapter_eip170_audit"] = (
+        _valid_reth_curve_adapter_eip170_audit(variant="hold_monitor_absent")
+    )
+    w67_exact_hold_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w67-exact-hold",
+        w67_exact_hold_report,
+        manifest_overrides={
+            "reth_curve_osaka_gas_drill_sha256": w67_exact_hold_report[
+                "reth_curve_osaka_gas_drill"
+            ]["report_sha256"],
+            "reth_curve_adapter_eip170_audit_sha256": w67_exact_hold_report[
+                "reth_curve_adapter_eip170_audit"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w67_exact_hold_dir) as client:
+        w67_exact_hold_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Raise >470k partial drift drill + Defer companion-tx3 audit bundle.
+    w67_raise_defer_report = _v2_report()
+    w67_raise_defer_report["reth_curve_osaka_gas_drill"] = _valid_reth_curve_osaka_gas_drill(
+        variant="offline_raise_above_470k_partial_drift"
+    )
+    w67_raise_defer_report["reth_curve_adapter_eip170_audit"] = (
+        _valid_reth_curve_adapter_eip170_audit(variant="defer_companion_tx3_monitor")
+    )
+    w67_raise_defer_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w67-raise-defer",
+        w67_raise_defer_report,
+        manifest_overrides={
+            "reth_curve_osaka_gas_drill_sha256": w67_raise_defer_report[
+                "reth_curve_osaka_gas_drill"
+            ]["report_sha256"],
+            "reth_curve_adapter_eip170_audit_sha256": w67_raise_defer_report[
+                "reth_curve_adapter_eip170_audit"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w67_raise_defer_dir) as client:
+        w67_raise_defer_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. EIP-170 floor-breached audit bundle.
+    w67_breached_report = _v2_report()
+    w67_breached_report["reth_curve_adapter_eip170_audit"] = _valid_reth_curve_adapter_eip170_audit(
+        variant="defer_eip170_margin_breached"
+    )
+    w67_breached_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w67-breached",
+        w67_breached_report,
+        manifest_overrides={
+            "reth_curve_adapter_eip170_audit_sha256": w67_breached_report[
+                "reth_curve_adapter_eip170_audit"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w67_breached_dir) as client:
+        w67_breached_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Legacy 48-key Wave 66 bundle (39th present, 40th & 41st omitted).
+    w67_legacy_report = _v2_report()
+    w67_legacy_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="live_3block_monolithic_first"
+    )
+    w67_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w67-legacy48",
+        w67_legacy_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_monitor_sha256": w67_legacy_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w67_legacy_dir) as client:
+        w67_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 6. Explicit unavailable sentinels (`available: false`) for both 40th & 41st.
+    w67_unavail_report = _v2_report()
+    unavail_sentinel = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w67_unavail_report["reth_tri_deep_fluid_monitor"] = _valid_reth_tri_deep_fluid_monitor(
+        variant="live_3block_monolithic_first"
+    )
+    w67_unavail_report["reth_curve_osaka_gas_drill"] = dict(unavail_sentinel)
+    w67_unavail_report["reth_curve_adapter_eip170_audit"] = dict(unavail_sentinel)
+    w67_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w67-unavail",
+        w67_unavail_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_monitor_sha256": w67_unavail_report["reth_tri_deep_fluid_monitor"][
+                "report_sha256"
+            ],
+            "reth_curve_osaka_gas_drill_sha256": None,
+            "reth_curve_adapter_eip170_audit_sha256": None,
+        },
+    )
+    with _radar_client(tmp_path, w67_unavail_dir) as client:
+        w67_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = """
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {parseJsonExact} from './core.js';
+
+const {
+  w67Full,
+  w67ExactHold,
+  w67RaiseDefer,
+  w67Breached,
+  w67Legacy,
+  w67Unavail,
+} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+
+class FakeNode {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.className = '';
+  }
+  appendChild(child) {
+    this.children.push(...(child.tag === '#fragment' ? child.children : [child]));
+    return child;
+  }
+  append(...items) {
+    for (const item of items) this.appendChild(item);
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.append(...items);
+  }
+  renderText() {
+    if (this.children.length) return this.children.map(c => c.renderText()).join('\\n');
+    return this.textContent || this.innerHTML;
+  }
+}
+
+const ids = [
+  'radar-status',
+  'radar-stats',
+  'radar-capacity',
+  'radar-reth-status',
+  'radar-reth-stats',
+  'radar-reth-detail',
+  'radar-reth-gates',
+  'radar-catalyst-status',
+  'radar-catalysts',
+  'radar-portfolio',
+  'radar-engines',
+];
+const elements = Object.fromEntries(ids.map(id => [id, new FakeNode(id)]));
+globalThis.document = {
+  getElementById: id => elements[id],
+  createElement: tag => new FakeNode(tag),
+  createDocumentFragment: () => new FakeNode('#fragment'),
+};
+
+const {loadRadar} = await import('./radar.js');
+const text = name => elements[`radar-${name}`].renderText();
+const details = () =>
+  ['stats', 'capacity', 'reth-stats', 'reth-detail', 'reth-gates', 'portfolio', 'engines']
+    .map(text)
+    .join('\\n');
+
+let bundle = w67Full;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Full 50-key-era bundle renders cards, details & badges for BOTH 40th and 41st.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(stats, /Curve CryptoSwap \\+ rETH\\.burn Osaka Gas & 0-Wei Parity Drill/);
+assert.match(stats, /fork=26,762,000 \\(osaka, live_osaka_fork\\)/);
+assert.match(stats, /executed=6\\/6 \\(all=true\\)/);
+assert.match(stats, /0wei_parity=true/);
+assert.match(stats, /vs 470,000 -> rec=410,000 \\(-60,000\\)/);
+assert.match(stats, /conservative_470k_has_headroom \\(470K HAS HEADROOM\\)/);
+
+assert.match(stats, /Pre-Contract Curve Adapter EIP-170 Bytecode Audit/);
+assert.match(stats, /runtime=22,147\\/24,576 B \\(rem=\\+2,429 B\\)/);
+assert.match(
+  stats,
+  /budget=\\+1,200 B -> proj=23,347 B \\(proj_rem=\\+1,229 B vs floor=1,024 B, fits=true\\)/,
+);
+assert.match(stats, /codec=0xbb890557 \\(146 B, saved=210 B vs ABI, non_colliding=true\\)/);
+assert.match(stats, /ready_for_isolated_anvil_prototype \\(READY FOR ISOLATED ANVIL PROTOTYPE\\)/);
+assert.match(stats, /contract_modified=false/);
+
+assert.match(
+  detail,
+  /Curve CryptoSwap \\+ rETH\\.burn Osaka Gas Drill \\[shadow_only \\/ non-direct-gate\\]/,
+);
+assert.match(
+  detail,
+  /Pre-Contract Curve Adapter EIP-170 Audit \\[shadow_only \\/ non-direct-gate\\]/,
+);
+
+assert.match(gates, /<span class="badge[^"]*">470K HAS HEADROOM<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">FORK #26,762,000 \\(OSAKA\\)<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">0-WEI PARITY \\(6\\/6\\)<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">REC 410,000 \\(-60,000 vs 470K\\)<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">LOCAL-FORK ONLY<\\/span>/);
+
+assert.match(gates, /<span class="badge[^"]*">READY FOR ISOLATED ANVIL PROTOTYPE<\\/span>/);
+assert.match(
+  gates,
+  /<span class="badge[^"]*">EIP-170 22,147-&gt;23,347 B \\(REM \\+1,229 B vs 1,024 B\\)<\\/span>/,
+);
+assert.match(gates, /<span class="badge[^"]*">PACKED 146 B \\(0xbb890557\\)<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">CONTRACT_MODIFIED=FALSE<\\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 2. Exact 470k drill + Hold (monitor absent) audit render cleanly.
+bundle = w67ExactHold;
+await loadRadar();
+assert.match(text('reth-gates'), /<span class="badge[^"]*">470K CALIBRATED EXACT<\\/span>/);
+assert.match(text('reth-stats'), /probe_0wei=n\\/a/);
+assert.match(
+  text('reth-gates'),
+  /<span class="badge[^"]*">HOLD PENDING MULTIBLOCK EVIDENCE<\\/span>/,
+);
+assert.match(text('reth-stats'), /monitor=absent/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 3. Raise >470k partial drift + Defer companion-tx3 audit render cleanly.
+bundle = w67RaiseDefer;
+await loadRadar();
+assert.match(text('reth-gates'), /<span class="badge[^"]*">RAISE GAS ABOVE 470K<\\/span>/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">DRIFT 1 BPS \\(5\\/6\\)<\\/span>/);
+assert.match(
+  text('reth-gates'),
+  /<span class="badge[^"]*">REC 485,000 \\(\\+15,000 vs 470K\\)<\\/span>/,
+);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">DEFER TO COMPANION-TX3 DESIGN<\\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 4. EIP-170 floor-breached audit renders breached margin & DEFER badge cleanly.
+bundle = w67Breached;
+await loadRadar();
+assert.match(text('reth-gates'), /<span class="badge[^"]*">DEFER TO COMPANION-TX3 DESIGN<\\/span>/);
+assert.match(text('reth-stats'), /proj_rem=\\+576 B vs floor=1,024 B, fits=false/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 5. Legacy 48-key Wave 66 bundle omitting 40th & 41st renders 39th cleanly without 40th/41st.
+bundle = w67Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Multi-Block Rolling 4-Protocol Fluid\\+Curve Monitor/);
+assert.doesNotMatch(details(), /Curve CryptoSwap \\+ rETH\\.burn Osaka Gas/);
+assert.doesNotMatch(details(), /Pre-Contract Curve Adapter EIP-170 Audit/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 6. Explicit unavailable sentinels render clean Not loaded empty states.
+bundle = w67Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Curve CryptoSwap \\+ rETH\\.burn Osaka Gas Drill: Not loaded/);
+assert.match(text('reth-detail'), /Pre-Contract Curve Adapter EIP-170 Audit: Not loaded/);
+assert.match(
+  text('reth-gates'),
+  new RegExp(
+    'Curve CryptoSwap \\\\+ rETH\\\\.burn Osaka Gas Drill\\n' +
+      '<span class="badge[^"]*">Not loaded<\\/span>',
+  ),
+);
+assert.match(
+  text('reth-gates'),
+  new RegExp(
+    'Pre-Contract Curve Adapter EIP-170 Audit\\n' +
+      '<span class="badge[^"]*">Not loaded<\\/span>',
+  ),
+);
+assert.doesNotMatch(details(), /undefined/);
+
+// 7. Fail-closed JS tamper & HTTP 503 matrix wipes ALL stale DOM!
+const dKey = 'reth_curve_osaka_gas_drill';
+const aKey = 'reth_curve_adapter_eip170_audit';
+const badBundles = [
+  // 40th tampers
+  mutateAllThree(w67Full, dKey, d => { d.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w67Full, dKey, d => { d.status = 'ok'; }),
+  mutateAllThree(w67Full, dKey, d => { d.execution_eligible = true; }),
+  mutateAllThree(w67Full, dKey, d => { d.release_permitted = true; }),
+  mutateAllThree(w67Full, dKey, d => { d.promotion_evaluated = true; }),
+  mutateAllThree(w67Full, dKey, d => { d.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w67Full, dKey, d => { d.shadow_only = false; }),
+  mutateAllThree(w67Full, dKey, d => { d.observation_only = false; }),
+  mutateAllThree(w67Full, dKey, d => { d.local_fork_only = false; }),
+  mutateAllThree(w67Full, dKey, d => { d.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w67Full, dKey, d => { d.delta_vs_470k_gas = -60_000.5; }),
+  mutateAllThree(w67Full, dKey, d => { d.executed_size_count = 5; }),
+  mutateAllThree(w67Full, dKey, d => { d.all_sizes_executed = false; }),
+  mutateAllThree(w67Full, dKey, d => { d.all_exact_0wei_parity = false; }),
+  mutateAllThree(w67Full, dKey, d => {
+    d.max_curve_exchange_gas = d.median_curve_exchange_gas - 1;
+  }),
+  mutateAllThree(w67Full, dKey, d => { d.delta_vs_470k_gas = -61_000; }),
+  mutateAllThree(w67Full, dKey, d => {
+    d.gas_calibration_verdict = 'raise_gas_assumption_above_470k';
+  }),
+  mutateAllThree(w67Full, dKey, d => { d.extra_field = 1; }),
+  mutateOne(w67Full, 'summary', dKey, d => { d.fork_block_number = 26_762_001; }),
+  mutateAllThree(w67Unavail, dKey, d => { d.size_count = 6; }),
+  // 41st tampers
+  mutateAllThree(w67Full, aKey, a => { a.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w67Full, aKey, a => { a.status = 'ok'; }),
+  mutateAllThree(w67Full, aKey, a => { a.execution_eligible = true; }),
+  mutateAllThree(w67Full, aKey, a => { a.release_permitted = true; }),
+  mutateAllThree(w67Full, aKey, a => { a.promotion_evaluated = true; }),
+  mutateAllThree(w67Full, aKey, a => { a.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w67Full, aKey, a => { a.contract_modified = true; }),
+  mutateAllThree(w67Full, aKey, a => { a.rpc_requests_used = 1; }),
+  mutateAllThree(w67Full, aKey, a => { a.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w67Full, aKey, a => { a.projected_remaining_margin_bytes = 1229.5; }),
+  mutateAllThree(w67Full, aKey, a => { a.remaining_eip170_margin_bytes = 2430; }),
+  mutateAllThree(w67Full, aKey, a => { a.projected_runtime_bytes = 23348; }),
+  mutateAllThree(w67Full, aKey, a => { a.selector_hex = '0xdeadbeef'; }),
+  mutateAllThree(w67Full, aKey, a => { a.packed_calldata_bytes = 164; }),
+  mutateAllThree(w67Full, aKey, a => { a.selector_non_collision_verified = false; }),
+  mutateAllThree(w67Full, aKey, a => { a.eip7623_calldata_floor_gas += 10; }),
+  mutateAllThree(w67Full, aKey, a => { a.monitor_verified = false; }),
+  mutateAllThree(w67Full, aKey, a => { a.safety_invariants_all_passed = false; }),
+  mutateAllThree(w67Full, aKey, a => { a.readiness_reason = 'monitor_report_absent'; }),
+  mutateAllThree(w67Full, aKey, a => { a.extra_field = 1; }),
+  mutateOne(w67Full, 'engines', aKey, a => { a.runtime_bytecode_bytes = 22148; }),
+  mutateAllThree(w67Unavail, aKey, a => { a.packed_calldata_bytes = 146; }),
+  // HTTP 503 failure
+  {...w67Full, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w67Full;
+  await loadRadar();
+  assert.match(text('reth-gates'), /470K HAS HEADROOM/);
+  assert.match(text('reth-gates'), /READY FOR ISOLATED ANVIL PROTOTYPE/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /Curve CryptoSwap \\+ rETH\\.burn Osaka Gas/);
+  assert.doesNotMatch(details(), /470K HAS HEADROOM/);
+  assert.doesNotMatch(details(), /Pre-Contract Curve Adapter EIP-170 Audit/);
+  assert.doesNotMatch(details(), /READY FOR ISOLATED ANVIL PROTOTYPE/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w67Full": w67_full_bundle,
+                "w67ExactHold": w67_exact_hold_bundle,
+                "w67RaiseDefer": w67_raise_defer_bundle,
+                "w67Breached": w67_breached_bundle,
+                "w67Legacy": w67_legacy_bundle,
+                "w67Unavail": w67_unavail_bundle,
             }
         ),
         capture_output=True,

@@ -99,6 +99,18 @@ from oasis_agent.fastpath.reth_burnable_collateral_regime import (
 from oasis_agent.fastpath.reth_burnable_collateral_regime import (
     verify_burnable_collateral_regime_report,
 )
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    RETH_CURVE_ADAPTER_EIP170_AUDIT_SCHEMA as _CURVE_ADAPTER_EIP170_AUDIT_SCHEMA,
+)
+from oasis_agent.fastpath.reth_curve_adapter_spec import (
+    verify_reth_curve_adapter_eip170_audit_report,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    CURVE_OSAKA_DRILL_SCHEMA as _CURVE_OSAKA_DRILL_SCHEMA,
+)
+from oasis_agent.fastpath.reth_curve_osaka_drill import (
+    verify_reth_curve_osaka_drill_report,
+)
 from oasis_agent.fastpath.reth_curve_venues import (
     CURVE_VENUES_PROBE_SCHEMA as _CURVE_VENUES_PROBE_SCHEMA,
 )
@@ -12687,6 +12699,164 @@ def _ingest_reth_tri_deep_fluid_monitor(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_curve_osaka_gas_drill(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth curve osaka gas drill"
+    )
+    _require_nested_non_authority(doc, "reth curve osaka gas drill", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth curve osaka gas drill")
+    label = "reth_curve_osaka_gas_drill"
+    if doc.get("schema") != _CURVE_OSAKA_DRILL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CURVE_OSAKA_DRILL_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or doc.get("local_fork_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation/local-fork-only/USD-0")
+    if not verify_reth_curve_osaka_drill_report(doc):
+        raise ValueError(f"{label} failed fail-closed Curve Osaka gas drill verification")
+
+    prov = doc["provenance"]
+    params = doc["parameters"]
+    summary = doc["summary"]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _CURVE_OSAKA_DRILL_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "capture_mode": str(prov["capture_mode"]),
+        "fork_block_number": int(prov["fork_block_number"]),
+        "fork_block_hash": str(prov["fork_block_hash"]),
+        "hardfork": str(prov["hardfork"]),
+        "size_count": int(summary["total_size_count"]),
+        "executed_size_count": int(summary["executed_size_count"]),
+        "failed_size_count": int(summary["failed_size_count"]),
+        "all_sizes_executed": bool(summary["all_sizes_executed"]),
+        "all_exact_0wei_parity": bool(summary["all_exact_0wei_parity"]),
+        "all_within_1bps_parity": bool(summary["all_within_1bps_parity"]),
+        "all_burn_eth_parity_0wei": bool(summary["all_burn_eth_parity_0wei"]),
+        "all_probe_get_dy_match_0wei": (
+            None
+            if summary["all_probe_get_dy_match_0wei"] is None
+            else bool(summary["all_probe_get_dy_match_0wei"])
+        ),
+        "all_offline_lower_bound_conservative": (
+            None
+            if summary["all_offline_lower_bound_conservative"] is None
+            else bool(summary["all_offline_lower_bound_conservative"])
+        ),
+        "max_abs_evm_vs_get_dy_drift_wei": str(summary["max_abs_evm_vs_get_dy_drift_wei"]),
+        "max_evm_vs_get_dy_drift_bps": int(summary["max_evm_vs_get_dy_drift_bps"]),
+        "median_curve_exchange_gas": int(summary["median_curve_exchange_gas"]),
+        "max_curve_exchange_gas": int(summary["max_curve_exchange_gas"]),
+        "median_reth_burn_gas": int(summary["median_reth_burn_gas"]),
+        "ekubo_first_hop_overhead_gas": int(params["ekubo_first_hop_overhead_gas"]),
+        "median_calibrated_curve_tx_total_gas": int(
+            summary["median_calibrated_curve_tx_total_gas"]
+        ),
+        "max_calibrated_curve_tx_total_gas": int(summary["max_calibrated_curve_tx_total_gas"]),
+        "conservative_baseline_gas": int(params["conservative_curve_wsteth_tx_base_gas"]),
+        "recommended_calibrated_curve_tx_base_gas": int(
+            summary["recommended_calibrated_curve_tx_base_gas"]
+        ),
+        "gas_calibration_verdict": str(summary["gas_calibration_verdict"]),
+        "delta_vs_470k_gas": int(summary["recommended_gas_delta_vs_470k"]),
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "local_fork_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _ingest_reth_curve_adapter_eip170_audit(path: Path) -> dict[str, Any]:
+    doc, source_file_sha256 = _read_verified_reth_artifact_with_file_sha256(
+        path, hash_key="report_sha256", label="reth curve adapter eip170 audit"
+    )
+    _require_nested_non_authority(
+        doc, "reth curve adapter eip170 audit", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth curve adapter eip170 audit")
+    label = "reth_curve_adapter_eip170_audit"
+    if doc.get("schema") != _CURVE_ADAPTER_EIP170_AUDIT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CURVE_ADAPTER_EIP170_AUDIT_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or doc.get("contract_modified") is not False
+        or type(doc.get("rpc_requests_used")) is not int
+        or doc.get("rpc_requests_used") != 0
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(
+            f"{label} safety flags must lock shadow/observation-only/contract_modified=false/0-RPC"
+        )
+    if not verify_reth_curve_adapter_eip170_audit_report(doc):
+        raise ValueError(f"{label} failed fail-closed Curve EIP-170 audit verification")
+
+    bm = doc["bytecode_measurement"]
+    budget = doc["eip170_bytecode_budget"]
+    codec = doc["packed_calldata_codec"]
+    sv = codec["sample_vector"]
+    mg = doc["monitor_gate"]
+    rd = doc["readiness_decision"]
+    safety = doc["safety_invariants"]
+
+    return {
+        "available": True,
+        "status": "verified",
+        "schema": _CURVE_ADAPTER_EIP170_AUDIT_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "source_file_sha256": source_file_sha256,
+        "runtime_bytecode_bytes": int(bm["runtime_bytecode_bytes"]),
+        "eip170_limit_bytes": int(bm["eip170_limit_bytes"]),
+        "remaining_eip170_margin_bytes": int(bm["remaining_eip170_margin_bytes"]),
+        "within_eip170_limit": bool(bm["within_eip170_limit"]),
+        "creation_bytecode_bytes": int(bm["creation_bytecode_bytes"]),
+        "eip3860_initcode_limit_bytes": int(bm["eip3860_initcode_limit_bytes"]),
+        "remaining_eip3860_margin_bytes": int(bm["remaining_eip3860_margin_bytes"]),
+        "within_eip3860_limit": bool(bm["within_eip3860_limit"]),
+        "runtime_bytecode_keccak256": str(bm["runtime_bytecode_keccak256"]),
+        "estimated_curve_adapter_bytes": int(budget["estimated_curve_adapter_bytes"]),
+        "safe_margin_floor_bytes": int(budget["safe_margin_floor_bytes"]),
+        "projected_runtime_bytes": int(budget["projected_runtime_bytes"]),
+        "projected_remaining_margin_bytes": int(budget["projected_remaining_margin_bytes"]),
+        "fits_within_eip170_safely": bool(budget["fits_within_eip170_safely"]),
+        "selector_hex": str(codec["selector_hex"]),
+        "packed_calldata_bytes": int(codec["packed_calldata_bytes"]),
+        "calldata_bytes_saved_vs_standard_abi": int(codec["calldata_bytes_saved_vs_standard_abi"]),
+        "selector_non_collision_verified": bool(codec["selector_non_collision_verified"]),
+        "eip2028_calldata_gas": int(sv["eip2028_calldata_gas"]),
+        "eip7623_calldata_floor_gas": int(sv["eip7623_calldata_floor_gas"]),
+        "monitor_provided": bool(mg["monitor_provided"]),
+        "monitor_verified": bool(mg["monitor_verified"]),
+        "monitor_report_sha256": (
+            None if mg["monitor_report_sha256"] is None else str(mg["monitor_report_sha256"])
+        ),
+        "contract_prototype_readiness": str(rd["contract_prototype_readiness"]),
+        "readiness_reason": str(rd["readiness_reason"]),
+        "safety_invariants_all_passed": all(val is True for val in safety.values()),
+        "contract_modified": False,
+        "rpc_requests_used": 0,
+        "rpc_cost_usd_micros": 0,
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -12740,6 +12910,8 @@ def run_radar(
     reth_tri_deep_fluid_disjoint_json: Path | None = None,
     reth_tri_deep_3tx_shadow_bundle_json: Path | None = None,
     reth_tri_deep_fluid_monitor_json: Path | None = None,
+    reth_curve_osaka_gas_drill_json: Path | None = None,
+    reth_curve_adapter_eip170_audit_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -12941,6 +13113,16 @@ def run_radar(
         if reth_tri_deep_fluid_monitor_json is not None
         else None
     )
+    reth_curve_osaka_gas_drill_report = (
+        _ingest_reth_curve_osaka_gas_drill(reth_curve_osaka_gas_drill_json)
+        if reth_curve_osaka_gas_drill_json is not None
+        else None
+    )
+    reth_curve_adapter_eip170_audit_report = (
+        _ingest_reth_curve_adapter_eip170_audit(reth_curve_adapter_eip170_audit_json)
+        if reth_curve_adapter_eip170_audit_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -13063,6 +13245,10 @@ def run_radar(
         report["reth_tri_deep_3tx_shadow_bundle"] = reth_tri_deep_3tx_shadow_bundle_report
     if reth_tri_deep_fluid_monitor_report is not None:
         report["reth_tri_deep_fluid_monitor"] = reth_tri_deep_fluid_monitor_report
+    if reth_curve_osaka_gas_drill_report is not None:
+        report["reth_curve_osaka_gas_drill"] = reth_curve_osaka_gas_drill_report
+    if reth_curve_adapter_eip170_audit_report is not None:
+        report["reth_curve_adapter_eip170_audit"] = reth_curve_adapter_eip170_audit_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -13195,6 +13381,14 @@ def run_radar(
         ]
     if reth_tri_deep_fluid_monitor_report is not None:
         manifest["reth_tri_deep_fluid_monitor_sha256"] = reth_tri_deep_fluid_monitor_report[
+            "report_sha256"
+        ]
+    if reth_curve_osaka_gas_drill_report is not None:
+        manifest["reth_curve_osaka_gas_drill_sha256"] = reth_curve_osaka_gas_drill_report[
+            "report_sha256"
+        ]
+    if reth_curve_adapter_eip170_audit_report is not None:
+        manifest["reth_curve_adapter_eip170_audit_sha256"] = reth_curve_adapter_eip170_audit_report[
             "report_sha256"
         ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
@@ -13581,6 +13775,26 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-tri-deep-fluid-disjoint-monitor.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-curve-osaka-gas-drill-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed local-fork-only Curve CryptoSwap (wstETH->rETH) + rETH.burn "
+            "Osaka Anvil gas calibration & 0-wei EVM parity drill report JSON "
+            "(oasis.reth-curve-osaka-gas-drill.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-curve-adapter-eip170-audit-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed read-only pre-contract Curve second-leg adapter EIP-170/EIP-3860 "
+            "bytecode audit, 146 B packed codec & monitor-gated readiness report JSON "
+            "(oasis.reth-curve-adapter-eip170-audit.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -13638,6 +13852,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_tri_deep_fluid_disjoint_json=args.reth_tri_deep_fluid_disjoint_json,
             reth_tri_deep_3tx_shadow_bundle_json=args.reth_tri_deep_3tx_shadow_bundle_json,
             reth_tri_deep_fluid_monitor_json=args.reth_tri_deep_fluid_monitor_json,
+            reth_curve_osaka_gas_drill_json=args.reth_curve_osaka_gas_drill_json,
+            reth_curve_adapter_eip170_audit_json=args.reth_curve_adapter_eip170_audit_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
