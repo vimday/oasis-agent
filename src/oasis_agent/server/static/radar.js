@@ -2809,6 +2809,64 @@ const triDeep3TxShadowBundleSectionKeys = [
   "counts_toward_direct_5bps_gate",
 ];
 const triDeep3TxShadowBundleSectionKeySet = new Set(triDeep3TxShadowBundleSectionKeys);
+const triDeepFluidMonitorSchema = "oasis.reth-tri-deep-fluid-disjoint-monitor.v1";
+const triDeepFluidMonitorCaptureModes = new Set([
+  "offline_eval_reports",
+  "live_multi_block",
+  "mixed_offline_and_live",
+]);
+const triDeepFluidMonitorRecommendations = new Set([
+  "insufficient_samples_continue_shadow",
+  "prioritize_companion_tx3_fluid_curve_executor",
+  "prioritize_monolithic_curve_only_first",
+  "hold_dual_deep_2tx_incumbent",
+]);
+const triDeepFluidMonitorMinSamples = 1;
+const triDeepFluidMonitorMaxSamples = 64;
+const triDeepFluidMonitorEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "monitor_binding_sha256",
+  "source_file_sha256",
+  "monitor_capture_mode",
+  "total_monitor_rpc_requests_used",
+  "sample_count",
+  "same_block_sample_count",
+  "cross_block_sample_count",
+  "first_block_number",
+  "last_block_number",
+  "block_span",
+  "max_observed_block_drift",
+  "rolling_architecture_recommendation",
+  "monolithic_curve_only_same_block_count",
+  "monolithic_curve_only_same_block_rate_bps",
+  "companion_tx3_same_block_count",
+  "companion_tx3_same_block_rate_bps",
+  "ekubo_hit_tick_cap_same_block_count",
+  "ekubo_hit_tick_cap_same_block_rate_bps",
+  "samples_candidate_d_beats_c_count",
+  "samples_candidate_d_beats_c_rate_bps",
+  "ekubo_capacity_median_wsteth_wei",
+  "fluid_available_median_wsteth_wei",
+  "curve_reth_reserve_median_wei",
+  "candidate_c_gain_median_wei",
+  "candidate_d_gain_median_wei",
+  "candidate_d_vs_c_gain_median_wei",
+  "all_same_block_all_four",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "observation_only",
+];
+const triDeepFluidMonitorSectionKeys = [
+  "available",
+  ...triDeepFluidMonitorEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const triDeepFluidMonitorSectionKeySet = new Set(triDeepFluidMonitorSectionKeys);
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -3034,6 +3092,22 @@ function formatTriDeep3TxBribePolicyLabel(policy) {
   if (policy === "reverse_waterfall_final_tx") return "REVERSE-WATERFALL FINAL-TX3";
   if (policy === "proportional_net_profit") return "PROPORTIONAL NET-PROFIT";
   return policy;
+}
+
+function formatTriDeepFluidMonitorRecLabel(rec) {
+  if (rec === "insufficient_samples_continue_shadow") {
+    return "INSUFFICIENT SAMPLES (CONTINUE SHADOW)";
+  }
+  if (rec === "prioritize_companion_tx3_fluid_curve_executor") {
+    return "PRIORITIZE COMPANION-TX3 FLUID+CURVE";
+  }
+  if (rec === "prioritize_monolithic_curve_only_first") {
+    return "PRIORITIZE MONOLITHIC CURVE-ONLY FIRST";
+  }
+  if (rec === "hold_dual_deep_2tx_incumbent") {
+    return "HOLD DUAL-DEEP 2-TX INCUMBENT";
+  }
+  return rec;
 }
 
 function isCanonicalUtcStr(value) {
@@ -12474,6 +12548,214 @@ function isValidTriDeep3TxShadowBundle(section) {
   return true;
 }
 
+function isValidTriDeepFluidMonitor(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => triDeepFluidMonitorSectionKeySet.has(key)) &&
+      triDeepFluidMonitorEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, triDeepFluidMonitorSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== triDeepFluidMonitorSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.monitor_binding_sha256 !== "string" ||
+    !sha256Pattern.test(section.monitor_binding_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.monitor_capture_mode !== "string" ||
+    !triDeepFluidMonitorCaptureModes.has(section.monitor_capture_mode) ||
+    !isNonNegSafeInt(section.total_monitor_rpc_requests_used) ||
+    !isPosSafeInt(section.sample_count) ||
+    section.sample_count < triDeepFluidMonitorMinSamples ||
+    section.sample_count > triDeepFluidMonitorMaxSamples ||
+    !isNonNegSafeInt(section.same_block_sample_count) ||
+    !isNonNegSafeInt(section.cross_block_sample_count) ||
+    BigInt(section.same_block_sample_count) + BigInt(section.cross_block_sample_count) !==
+      BigInt(section.sample_count)
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.first_block_number) ||
+    !isPosSafeInt(section.last_block_number) ||
+    !isNonNegSafeInt(section.block_span) ||
+    BigInt(section.last_block_number) < BigInt(section.first_block_number) ||
+    BigInt(section.last_block_number) - BigInt(section.first_block_number) !==
+      BigInt(section.block_span) ||
+    !isNonNegSafeInt(section.max_observed_block_drift) ||
+    typeof section.all_same_block_all_four !== "boolean"
+  ) {
+    return false;
+  }
+  if (section.cross_block_sample_count === 0 && section.max_observed_block_drift !== 0) {
+    return false;
+  }
+  if (
+    section.all_same_block_all_four !==
+    (section.cross_block_sample_count === 0 && section.max_observed_block_drift === 0)
+  ) {
+    return false;
+  }
+  if (section.monitor_capture_mode === "offline_eval_reports") {
+    if (section.total_monitor_rpc_requests_used !== 0) return false;
+  } else if (section.monitor_capture_mode === "live_multi_block") {
+    if (
+      section.total_monitor_rpc_requests_used < 1 ||
+      section.cross_block_sample_count !== 0 ||
+      section.max_observed_block_drift !== 0 ||
+      section.all_same_block_all_four !== true ||
+      BigInt(section.block_span) < BigInt(section.sample_count - 1)
+    ) {
+      return false;
+    }
+  } else if (section.monitor_capture_mode === "mixed_offline_and_live") {
+    if (
+      section.total_monitor_rpc_requests_used < 1 ||
+      section.sample_count < 2 ||
+      section.same_block_sample_count < 1
+    ) {
+      return false;
+    }
+  }
+  if (
+    !isNonNegSafeInt(section.monolithic_curve_only_same_block_count) ||
+    !isNonNegSafeInt(section.monolithic_curve_only_same_block_rate_bps) ||
+    section.monolithic_curve_only_same_block_rate_bps > 10_000 ||
+    !isNonNegSafeInt(section.companion_tx3_same_block_count) ||
+    !isNonNegSafeInt(section.companion_tx3_same_block_rate_bps) ||
+    section.companion_tx3_same_block_rate_bps > 10_000 ||
+    !isNonNegSafeInt(section.ekubo_hit_tick_cap_same_block_count) ||
+    !isNonNegSafeInt(section.ekubo_hit_tick_cap_same_block_rate_bps) ||
+    section.ekubo_hit_tick_cap_same_block_rate_bps > 10_000 ||
+    !isNonNegSafeInt(section.samples_candidate_d_beats_c_count) ||
+    !isNonNegSafeInt(section.samples_candidate_d_beats_c_rate_bps) ||
+    section.samples_candidate_d_beats_c_rate_bps > 10_000
+  ) {
+    return false;
+  }
+  if (
+    BigInt(section.monolithic_curve_only_same_block_count) +
+      BigInt(section.companion_tx3_same_block_count) >
+      BigInt(section.same_block_sample_count) ||
+    section.ekubo_hit_tick_cap_same_block_count > section.same_block_sample_count ||
+    section.samples_candidate_d_beats_c_count > section.sample_count
+  ) {
+    return false;
+  }
+  const rateBps = (count, denom) =>
+    denom === 0 ? 0n : (BigInt(count) * 10_000n) / BigInt(denom);
+  if (
+    BigInt(section.monolithic_curve_only_same_block_rate_bps) !==
+      rateBps(section.monolithic_curve_only_same_block_count, section.same_block_sample_count) ||
+    BigInt(section.companion_tx3_same_block_rate_bps) !==
+      rateBps(section.companion_tx3_same_block_count, section.same_block_sample_count) ||
+    BigInt(section.ekubo_hit_tick_cap_same_block_rate_bps) !==
+      rateBps(section.ekubo_hit_tick_cap_same_block_count, section.same_block_sample_count) ||
+    BigInt(section.samples_candidate_d_beats_c_rate_bps) !==
+      rateBps(section.samples_candidate_d_beats_c_count, section.sample_count)
+  ) {
+    return false;
+  }
+  if (
+    typeof section.rolling_architecture_recommendation !== "string" ||
+    !triDeepFluidMonitorRecommendations.has(section.rolling_architecture_recommendation)
+  ) {
+    return false;
+  }
+  const rec = section.rolling_architecture_recommendation;
+  if (
+    section.same_block_sample_count === 0 &&
+    rec !== "insufficient_samples_continue_shadow"
+  ) {
+    return false;
+  }
+  if (
+    rec === "prioritize_companion_tx3_fluid_curve_executor" &&
+    section.companion_tx3_same_block_count === 0 &&
+    section.ekubo_hit_tick_cap_same_block_count === 0
+  ) {
+    return false;
+  }
+  if (
+    rec === "prioritize_monolithic_curve_only_first" &&
+    section.monolithic_curve_only_same_block_count + section.companion_tx3_same_block_count === 0
+  ) {
+    return false;
+  }
+  if (
+    (section.companion_tx3_same_block_rate_bps === 10_000 ||
+      section.ekubo_hit_tick_cap_same_block_rate_bps === 10_000) &&
+    rec !== "insufficient_samples_continue_shadow" &&
+    rec !== "prioritize_companion_tx3_fluid_curve_executor"
+  ) {
+    return false;
+  }
+  if (
+    section.monolithic_curve_only_same_block_rate_bps +
+      section.companion_tx3_same_block_rate_bps >=
+      10_000 &&
+    rec === "hold_dual_deep_2tx_incumbent"
+  ) {
+    return false;
+  }
+  if (
+    !isUintStr(section.ekubo_capacity_median_wsteth_wei) ||
+    !isUintStr(section.fluid_available_median_wsteth_wei) ||
+    !isUintStr(section.curve_reth_reserve_median_wei) ||
+    !isSignedIntStr(section.candidate_c_gain_median_wei) ||
+    !isSignedIntStr(section.candidate_d_gain_median_wei) ||
+    !isSignedIntStr(section.candidate_d_vs_c_gain_median_wei)
+  ) {
+    return false;
+  }
+  const ekMed = BigInt(section.ekubo_capacity_median_wsteth_wei);
+  const flMed = BigInt(section.fluid_available_median_wsteth_wei);
+  const cvMed = BigInt(section.curve_reth_reserve_median_wei);
+  const cMed = BigInt(section.candidate_c_gain_median_wei);
+  const dMed = BigInt(section.candidate_d_gain_median_wei);
+  const dVsCMed = BigInt(section.candidate_d_vs_c_gain_median_wei);
+  const absC = cMed < 0n ? -cMed : cMed;
+  const absD = dMed < 0n ? -dMed : dMed;
+  const absDVsC = dVsCMed < 0n ? -dVsCMed : dVsCMed;
+  if (
+    ekMed > liveDepositRegimeUint256Max ||
+    flMed > liveDepositRegimeUint256Max ||
+    cvMed > liveDepositRegimeUint256Max ||
+    absC > liveDepositRegimeUint256Max ||
+    absD > liveDepositRegimeUint256Max ||
+    absDVsC > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  const neededForPosMedian = BigInt(section.sample_count) / 2n + 1n;
+  if ((dVsCMed > 0n) !== (BigInt(section.samples_candidate_d_beats_c_count) >= neededForPosMedian)) {
+    return false;
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -12511,6 +12793,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_fluid_wsteth_probe", isValidFluidWstethProbe],
     ["reth_tri_deep_fluid_disjoint", isValidTriDeepFluidDisjoint],
     ["reth_tri_deep_3tx_shadow_bundle", isValidTriDeep3TxShadowBundle],
+    ["reth_tri_deep_fluid_monitor", isValidTriDeepFluidMonitor],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -12988,6 +13271,7 @@ function renderRethBurn(rethBurn) {
   const fwp = rethBurn.reth_fluid_wsteth_probe ?? null;
   const tdfd = rethBurn.reth_tri_deep_fluid_disjoint ?? null;
   const td3b = rethBurn.reth_tri_deep_3tx_shadow_bundle ?? null;
+  const tdfm = rethBurn.reth_tri_deep_fluid_monitor ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -13023,7 +13307,8 @@ function renderRethBurn(rethBurn) {
     tdce?.available ||
     fwp?.available ||
     tdfd?.available ||
-    td3b?.available
+    td3b?.available ||
+    tdfm?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -13910,6 +14195,24 @@ function renderRethBurn(rethBurn) {
       {
         label: "3-Tx Non-Splitting PBS Shadow Bundle Spec (Reverse-Waterfall Tx3 Lift / Fluid Gain)",
         value: `bribe_policy=${td3b.bribe_policy} (${td3bBribeLabel}) · tx3_share=${fmtInt(td3b.final_tx3_bribe_share_bps)} bps (${formatBpsPct(td3b.final_tx3_bribe_share_bps)}) · lift=+${fmtInt(td3b.bribe_concentration_lift_bps)} bps · fluid_gain_vs_shared=${td3bFluidGainText} · gas=${fmtInt(td3b.total_gas_used)} · unsigned_only=${td3b.unsigned_only} · raw_signed=${td3b.raw_signed_tx_present} · broadcast=${td3b.broadcast_attempted} · 0 RPC · USD 0`,
+      },
+    );
+  }
+  if (tdfm?.available) {
+    const tdfmRecLabel = formatTriDeepFluidMonitorRecLabel(
+      tdfm.rolling_architecture_recommendation,
+    );
+    const tdfmCohortText = tdfm.all_same_block_all_four
+      ? `same_block=${fmtInt(tdfm.same_block_sample_count)}/${fmtInt(tdfm.sample_count)} (all_same_block=true, drift=0)`
+      : `same_block=${fmtInt(tdfm.same_block_sample_count)}/${fmtInt(tdfm.sample_count)} (cross_block=${fmtInt(tdfm.cross_block_sample_count)}, max_drift=${fmtInt(tdfm.max_observed_block_drift)})`;
+    statsCards.push(
+      {
+        label: "Multi-Block Rolling 4-Protocol Fluid+Curve Monitor (Span / Cohort / EIP-170 Regime)",
+        value: `blocks=${fmtInt(tdfm.first_block_number)}..${fmtInt(tdfm.last_block_number)} (span=${fmtInt(tdfm.block_span)}) · ${tdfmCohortText} · rec=${tdfm.rolling_architecture_recommendation} (${tdfmRecLabel}) · mono=${fmtInt(tdfm.monolithic_curve_only_same_block_count)}/${fmtInt(tdfm.same_block_sample_count)} (${formatBpsPct2(tdfm.monolithic_curve_only_same_block_rate_bps)}) · companion_tx3=${fmtInt(tdfm.companion_tx3_same_block_count)}/${fmtInt(tdfm.same_block_sample_count)} (${formatBpsPct2(tdfm.companion_tx3_same_block_rate_bps)}) · tick_cap=${fmtInt(tdfm.ekubo_hit_tick_cap_same_block_count)}/${fmtInt(tdfm.same_block_sample_count)} (${formatBpsPct2(tdfm.ekubo_hit_tick_cap_same_block_rate_bps)}) · D>C=${fmtInt(tdfm.samples_candidate_d_beats_c_count)}/${fmtInt(tdfm.sample_count)} (${formatBpsPct2(tdfm.samples_candidate_d_beats_c_rate_bps)})`,
+      },
+      {
+        label: "Multi-Block Rolling 4-Protocol Fluid+Curve Monitor (Median Depths & Cand C / D Gains)",
+        value: `med_ekubo=${formatWeiToEth2Grouped(tdfm.ekubo_capacity_median_wsteth_wei)} wstETH · med_fluid=${formatWeiToEth2Grouped(tdfm.fluid_available_median_wsteth_wei)} wstETH · med_curve=${formatWeiToEth2Grouped(tdfm.curve_reth_reserve_median_wei)} rETH · med_C=${formatSignedWeiToEth6(tdfm.candidate_c_gain_median_wei)} ETH · med_D=${formatSignedWeiToEth6(tdfm.candidate_d_gain_median_wei)} ETH · med_D_vs_C=${formatSignedWeiToEth6(tdfm.candidate_d_vs_c_gain_median_wei)} ETH · reqs=${fmtInt(tdfm.total_monitor_rpc_requests_used)} (${tdfm.monitor_capture_mode}) · USD 0 · observation_only=${tdfm.observation_only}`,
       },
     );
   }
@@ -16113,6 +16416,57 @@ function renderRethBurn(rethBurn) {
       detailLines.push("3-Tx Non-Splitting PBS Shadow Bundle Spec: Not loaded");
       tableRows.push([
         esc("3-Tx Non-Splitting PBS Shadow Bundle Spec"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (tdfm?.available) {
+      const tdfmRecLabel = formatTriDeepFluidMonitorRecLabel(
+        tdfm.rolling_architecture_recommendation,
+      );
+      const tdfmSpanBadge = `SPAN ${fmtInt(tdfm.first_block_number)}..${fmtInt(tdfm.last_block_number)} (${fmtInt(tdfm.same_block_sample_count)}/${fmtInt(tdfm.sample_count)} SAME-BLOCK)`;
+      const tdfmRatesBadge = `MONO ${formatBpsPct2(tdfm.monolithic_curve_only_same_block_rate_bps)} / COMP ${formatBpsPct2(tdfm.companion_tx3_same_block_rate_bps)}`;
+      const tdfmDriftBadge = tdfm.all_same_block_all_four
+        ? "ALL SAME-BLOCK 4/4 (DRIFT 0)"
+        : `CROSS-BLOCK ${fmtInt(tdfm.cross_block_sample_count)} (DRIFT +${fmtInt(tdfm.max_observed_block_drift)})`;
+      const tdfmText = [
+        `blocks=${fmtInt(tdfm.first_block_number)}..${fmtInt(tdfm.last_block_number)} (span=${fmtInt(tdfm.block_span)})`,
+        `cohort=${fmtInt(tdfm.same_block_sample_count)}/${fmtInt(tdfm.sample_count)} same-block (${fmtInt(tdfm.cross_block_sample_count)} cross-block, max_drift=${fmtInt(tdfm.max_observed_block_drift)}, all_same_block=${tdfm.all_same_block_all_four})`,
+        `rec=${tdfm.rolling_architecture_recommendation} (${tdfmRecLabel})`,
+        `mono=${fmtInt(tdfm.monolithic_curve_only_same_block_count)}/${fmtInt(tdfm.same_block_sample_count)} (${fmtInt(tdfm.monolithic_curve_only_same_block_rate_bps)} bps / ${formatBpsPct2(tdfm.monolithic_curve_only_same_block_rate_bps)})`,
+        `companion_tx3=${fmtInt(tdfm.companion_tx3_same_block_count)}/${fmtInt(tdfm.same_block_sample_count)} (${fmtInt(tdfm.companion_tx3_same_block_rate_bps)} bps / ${formatBpsPct2(tdfm.companion_tx3_same_block_rate_bps)})`,
+        `tick_cap=${fmtInt(tdfm.ekubo_hit_tick_cap_same_block_count)}/${fmtInt(tdfm.same_block_sample_count)} (${fmtInt(tdfm.ekubo_hit_tick_cap_same_block_rate_bps)} bps)`,
+        `D>C=${fmtInt(tdfm.samples_candidate_d_beats_c_count)}/${fmtInt(tdfm.sample_count)} (${fmtInt(tdfm.samples_candidate_d_beats_c_rate_bps)} bps)`,
+        `med_ekubo=${formatWeiToEth2Grouped(tdfm.ekubo_capacity_median_wsteth_wei)} wstETH`,
+        `med_fluid=${formatWeiToEth2Grouped(tdfm.fluid_available_median_wsteth_wei)} wstETH`,
+        `med_curve=${formatWeiToEth2Grouped(tdfm.curve_reth_reserve_median_wei)} rETH`,
+        `med_C=${formatSignedWeiToEth6(tdfm.candidate_c_gain_median_wei)} ETH`,
+        `med_D=${formatSignedWeiToEth6(tdfm.candidate_d_gain_median_wei)} ETH`,
+        `med_D_vs_C=${formatSignedWeiToEth6(tdfm.candidate_d_vs_c_gain_median_wei)} ETH`,
+        `reqs=${fmtInt(tdfm.total_monitor_rpc_requests_used)} (${tdfm.monitor_capture_mode})`,
+        "USD 0",
+        `observation_only=${tdfm.observation_only}`,
+      ].join(" · ");
+      detailLines.push(
+        `Multi-Block Rolling 4-Protocol Fluid+Curve Monitor [${shadowNonDirectBadge}] · ${tdfmText} · sha256=${short(tdfm.report_sha256, 12)} · binding=${short(tdfm.monitor_binding_sha256, 12)} · file=${short(tdfm.source_file_sha256, 12)}`,
+      );
+      tableRows.push([
+        esc("Multi-Block Rolling 4-Protocol Fluid+Curve Monitor (Depth & EIP-170 Regime)"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(tdfmRecLabel),
+          badgeHtml(tdfmSpanBadge),
+          badgeHtml(tdfmRatesBadge),
+          badgeHtml(tdfmDriftBadge),
+          badgeHtml("USD 0"),
+        ].join(" "),
+        `${esc(tdfmText)} · ${digestHtml(tdfm.report_sha256)} · binding ${digestHtml(tdfm.monitor_binding_sha256)} · file ${digestHtml(tdfm.source_file_sha256)}`,
+      ]);
+    } else if (tdfm !== null) {
+      detailLines.push("Multi-Block Rolling 4-Protocol Fluid+Curve Monitor: Not loaded");
+      tableRows.push([
+        esc("Multi-Block Rolling 4-Protocol Fluid+Curve Monitor"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);
