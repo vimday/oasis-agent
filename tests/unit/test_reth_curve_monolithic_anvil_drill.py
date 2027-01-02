@@ -4,6 +4,7 @@ import ast
 import copy
 import json
 import os
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -2025,6 +2026,10 @@ def test_anvil_backend_resolution_commands_and_stop_anvil_in_finally(
         hardfork="osaka",
     )
     assert docker_name is not None
+    assert re.fullmatch(
+        r"oasis-(?:inv-bench|drill|pbs-drill|(?:atomic-)?reth-fork)-[0-9a-f]{12}",
+        docker_name,
+    )
     assert commands._permitted("docker", tuple(docker_cmd[1:])) is True
 
     # Verify stop_anvil runs in finally even when Anvil exits early!

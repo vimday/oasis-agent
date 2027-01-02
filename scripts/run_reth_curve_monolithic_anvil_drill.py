@@ -467,7 +467,7 @@ def build_osaka_anvil_command(
             "--silent",
         ]
         return cmd, None
-    name = container_name or f"oasis-mono-drill-{secrets.token_hex(6)}"
+    name = container_name or f"oasis-atomic-reth-fork-{secrets.token_hex(6)}"
     cmd = commands.docker_anvil(
         name=name,
         image=docker_image,
