@@ -1,5 +1,6 @@
 """Offline unit and loopback Anvil tests for dual-executor PBS bundle simulation & fork drill."""
 
+import copy
 import json
 import os
 import shutil
@@ -53,9 +54,11 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_MAX_BRIBE_WEI,
     DEFAULT_PBS_BUILDER_CATALOG,
     DEFAULT_PBS_BUILDERS_BY_NAME,
+    DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS,
     DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+    DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE,
     FORBIDDEN_SUBMISSION_METHODS,
     INVENTORY_BURN_PACKED2_CALLDATA_BYTES,
     INVENTORY_BURN_PACKED2_SELECTOR,
@@ -71,9 +74,15 @@ from oasis_agent.fastpath.pbs_bundle import (
     INVENTORY_PACKED_2D_SIGNATURE,
     INVENTORY_PACKED_MAX_UINT64,
     INVENTORY_PACKED_MAX_UINT96,
+    REFUND_ALIGNMENT_FINAL_TX,
+    REFUND_ALIGNMENT_SOLVENT_SPLIT,
+    REFUND_ALIGNMENT_ZERO_BRIBE,
+    SEQUENTIAL_2TX_NONCE_OFFSETS,
+    SEQUENTIAL_2TX_TX_ORDER,
     SPLIT_EXECUTOR_MODE,
     SPLIT_UNIV4_UNIV3_EXECUTOR_MODE,
     TRI_SPLIT_EXECUTOR_MODE,
+    UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA,
     WSTETH_TWO_HOP_EXECUTOR_MODE,
     WSTETH_TWO_HOP_FUNCTION_SELECTOR,
     WSTETH_TWO_HOP_FUNCTION_SIGNATURE,
@@ -87,12 +96,14 @@ from oasis_agent.fastpath.pbs_bundle import (
     PbsBuilderEndpoint,
     PbsBundleEnvelope,
     PbsBundlePolicy,
+    UnsignedSequential2TxPbsBundleSpec,
     WstethTwoHopBurnIntent,
     build_atomic_ekubo_packed_bundle_envelope,
     build_atomic_wsteth_two_hop_packed_bundle_envelope,
     build_eth_call_bundle_payload,
     build_inventory_packed_bundle_envelope,
     build_mev_sim_bundle_payload,
+    build_unsigned_sequential_2tx_pbs_bundle_spec,
     build_wsteth_two_hop_bundle_envelope,
     encode_atomic_ekubo_burn_packed_calldata,
     encode_atomic_wsteth_two_hop_packed_calldata,
@@ -108,6 +119,7 @@ from oasis_agent.fastpath.pbs_bundle import (
     summarize_simulation_payload_redacted,
     validate_builder_rpc_url,
     validate_pbs_bundle_envelope,
+    verify_unsigned_sequential_2tx_pbs_bundle_spec,
 )
 from oasis_agent.fastpath.reth_wsteth_hop import ERC20_TRANSFER_TOPIC0
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -296,12 +308,15 @@ def test_builder_catalog_and_endpoint_validation() -> None:
         "titan",
         "beaverbuild",
         "flashbots",
+        "buildernet",
     )
     assert DEFAULT_PBS_BUILDERS_BY_NAME["titan"].rpc_url == "https://rpc.titanbuilder.xyz"
     assert DEFAULT_PBS_BUILDERS_BY_NAME["beaverbuild"].rpc_url == "https://rpc.beaverbuild.org"
     assert DEFAULT_PBS_BUILDERS_BY_NAME["flashbots"].rpc_url == "https://relay.flashbots.net"
+    assert DEFAULT_PBS_BUILDERS_BY_NAME["buildernet"].rpc_url == "https://rpc.buildernet.org"
     assert DEFAULT_PBS_BUILDERS_BY_NAME["titan"].protocol == "eth_callBundle"
     assert DEFAULT_PBS_BUILDERS_BY_NAME["flashbots"].protocol == "mev_simBundle"
+    assert DEFAULT_PBS_BUILDERS_BY_NAME["buildernet"].protocol == "mev_simBundle"
     assert frozenset({"eth_callBundle", "mev_simBundle"}) == ALLOWED_SIMULATION_METHODS
     assert "eth_sendBundle" in FORBIDDEN_SUBMISSION_METHODS
     assert "mev_sendBundle" in FORBIDDEN_SUBMISSION_METHODS
@@ -720,9 +735,9 @@ def test_probe_builder_endpoints_reserves_budget_and_stops_on_429_or_error(tmp_p
         transport_fn=fake_chain_id_transport,
         clock_ms=lambda: 1_760_000_000_000,
     )
-    assert len(results) == 3
+    assert len(results) == 4
     assert all(r.ok is True and r.chain_id == 1 and type(r.rtt_us) is int for r in results)
-    assert len(calls) == 3
+    assert len(calls) == 4
 
     # Verify original SQLite ledger recorded exactly 1 request per builder and blocks exhaustion.
     policies = tuple(
@@ -730,7 +745,12 @@ def test_probe_builder_endpoints_reserves_budget_and_stops_on_429_or_error(tmp_p
         for ep in sorted(DEFAULT_PBS_BUILDER_CATALOG, key=lambda item: item.name)
     )
     with RpcBudget(budget_db, policies, read_only=True) as budget:
-        assert budget.counts() == {"pbs_beaverbuild": 1, "pbs_flashbots": 1, "pbs_titan": 1}
+        assert budget.counts() == {
+            "pbs_beaverbuild": 1,
+            "pbs_buildernet": 1,
+            "pbs_flashbots": 1,
+            "pbs_titan": 1,
+        }
 
     with pytest.raises(ValueError, match="exhausted"):
         probe_builder_endpoints(
@@ -765,7 +785,12 @@ def test_probe_builder_endpoints_reserves_budget_and_stops_on_429_or_error(tmp_p
     assert res_429[0].http_status == 429
     assert res_429[0].error == "http_429_rate_limited"
     with RpcBudget(budget_429, policies, read_only=True) as budget:
-        assert budget.counts() == {"pbs_beaverbuild": 0, "pbs_flashbots": 0, "pbs_titan": 1}
+        assert budget.counts() == {
+            "pbs_beaverbuild": 0,
+            "pbs_buildernet": 0,
+            "pbs_flashbots": 0,
+            "pbs_titan": 1,
+        }
 
     # Transport OSError also consumes budget before I/O and halts run without retrying.
     budget_err = tmp_path / "pbs_err.sqlite3"
@@ -785,7 +810,12 @@ def test_probe_builder_endpoints_reserves_budget_and_stops_on_429_or_error(tmp_p
     assert res_err[0].ok is False
     assert res_err[0].error == "probe_failed:OSError"
     with RpcBudget(budget_err, policies, read_only=True) as budget:
-        assert budget.counts() == {"pbs_beaverbuild": 0, "pbs_flashbots": 0, "pbs_titan": 1}
+        assert budget.counts() == {
+            "pbs_beaverbuild": 0,
+            "pbs_buildernet": 0,
+            "pbs_flashbots": 0,
+            "pbs_titan": 1,
+        }
 
 
 def test_drill_cli_parser_helpers_and_report_redaction(tmp_path: Path) -> None:
@@ -1169,6 +1199,7 @@ def test_atomic_executor_mode_validation_and_reconciliation() -> None:
                 "atomic_split_univ4_univ3",
                 "atomic_tri_split",
                 "atomic_wsteth_two_hop",
+                "dual_deep_sequential_2tx",
             }
         )
         == ALLOWED_EXECUTOR_MODES
@@ -1182,6 +1213,7 @@ def test_atomic_executor_mode_validation_and_reconciliation() -> None:
                 "atomic_split_univ4_univ3",
                 "atomic_tri_split",
                 "atomic_wsteth_two_hop",
+                "dual_deep_sequential_2tx",
             }
         )
         == ATOMIC_EXECUTOR_MODES
@@ -2926,6 +2958,7 @@ def test_atomic_tri_split_executor_mode_constants_and_envelope_validation() -> N
         "atomic_split_univ4_univ3",
         "atomic_tri_split",
         "atomic_wsteth_two_hop",
+        "dual_deep_sequential_2tx",
     } == ALLOWED_EXECUTOR_MODES
     assert "inventory" not in ATOMIC_EXECUTOR_MODES
 
@@ -3974,8 +4007,8 @@ def test_atomic_v4v3_split_executor_mode_constants_and_envelope_validation() -> 
     assert SPLIT_UNIV4_UNIV3_EXECUTOR_MODE == "atomic_split_univ4_univ3"
     assert SPLIT_UNIV4_UNIV3_EXECUTOR_MODE in ALLOWED_EXECUTOR_MODES
     assert SPLIT_UNIV4_UNIV3_EXECUTOR_MODE in ATOMIC_EXECUTOR_MODES
-    assert len(ALLOWED_EXECUTOR_MODES) == 7
-    assert len(ATOMIC_EXECUTOR_MODES) == 6
+    assert len(ALLOWED_EXECUTOR_MODES) == 8
+    assert len(ATOMIC_EXECUTOR_MODES) == 7
 
     policy = PbsBundlePolicy()
     env = _v4v3_split_envelope()
@@ -4706,8 +4739,8 @@ def test_atomic_wsteth_two_hop_mode_constants_intent_bounds_and_calldata_abi_par
     assert WSTETH_TWO_HOP_EXECUTOR_MODE == "atomic_wsteth_two_hop"
     assert WSTETH_TWO_HOP_EXECUTOR_MODE in ALLOWED_EXECUTOR_MODES
     assert WSTETH_TWO_HOP_EXECUTOR_MODE in ATOMIC_EXECUTOR_MODES
-    assert len(ALLOWED_EXECUTOR_MODES) == 7
-    assert len(ATOMIC_EXECUTOR_MODES) == 6
+    assert len(ALLOWED_EXECUTOR_MODES) == 8
+    assert len(ATOMIC_EXECUTOR_MODES) == 7
     assert WSTETH_TWO_HOP_MAX_INT128 == (1 << 127) - 1
 
     expected_sig = (
@@ -7208,3 +7241,381 @@ def test_packed_1d_2d_selectors_calldata_layouts_rejections_and_dynamic_abi_pari
                 th_w3,
             )
             assert _encode_calldata(fn_th_1d).lower() == "0x" + th_cd_1d.hex()
+
+
+# ---------------------------------------------------------------------------
+# Wave 61: Non-Splitting 2-tx Sequential PBS Bundle Spec (BuilderNet/Titan/Beaver)
+# ---------------------------------------------------------------------------
+
+
+def _reseal_unsigned_seq_2tx_spec(spec_dict: dict[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in spec_dict.items() if k != "spec_sha256"}
+    return {**body, "spec_sha256": sha256_hex(canonical_json(body))}
+
+
+def test_unsigned_sequential_2tx_pbs_bundle_spec_construction_refund_alignment_and_isolation() -> (
+    None
+):
+    """Non-splitting 2-tx spec enforces BuilderNet/Titan/Beaver invariants & signed isolation."""
+    assert DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE == "dual_deep_sequential_2tx"
+    assert DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE in ALLOWED_EXECUTOR_MODES
+    assert DUAL_DEEP_SEQUENTIAL_2TX_EXECUTOR_MODE in ATOMIC_EXECUTOR_MODES
+    assert frozenset({"eth_callBundle", "mev_simBundle"}) == ALLOWED_SIMULATION_METHODS
+    assert {"eth_sendBundle", "mev_sendBundle"}.issubset(FORBIDDEN_SUBMISSION_METHODS)
+    assert DEFAULT_PBS_BUILDERS_BY_NAME["buildernet"] == PbsBuilderEndpoint(
+        name="buildernet",
+        rpc_url="https://rpc.buildernet.org",
+        protocol="mev_simBundle",
+    )
+
+    sha1 = "a" * 64
+    sha2 = "b" * 64
+    state_blk = 26_759_050
+    ts = 1_767_500_000
+
+    # 1. Full final-tx bribe back-loading (Titan refundIndex / Beaverbuild default final-tx).
+    spec_final = build_unsigned_sequential_2tx_pbs_bundle_spec(
+        state_block_number=state_blk,
+        timestamp=ts,
+        tx1_calldata_sha256=sha1,
+        tx2_calldata_sha256=sha2,
+        tx1_bribe_wei=0,
+        tx2_bribe_wei=12_500_000_000_000_000,
+    )
+    assert isinstance(spec_final, UnsignedSequential2TxPbsBundleSpec)
+    assert not isinstance(spec_final, PbsBundleEnvelope)
+    d_final = spec_final.to_dict()
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(d_final) is True
+
+    # Deterministic bit-exact self-hash.
+    spec_final_2 = build_unsigned_sequential_2tx_pbs_bundle_spec(
+        state_block_number=state_blk,
+        timestamp=ts,
+        tx1_calldata_sha256=sha1,
+        tx2_calldata_sha256=sha2,
+        tx1_bribe_wei=0,
+        tx2_bribe_wei=12_500_000_000_000_000,
+    )
+    assert spec_final.spec_sha256 == spec_final_2.spec_sha256
+    assert canonical_json(d_final) == canonical_json(spec_final_2.to_dict())
+
+    assert d_final["schema"] == UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA
+    assert d_final["executor_mode"] == "dual_deep_sequential_2tx"
+    assert d_final["tx_count"] == 2
+    assert (
+        d_final["tx_order"] == list(SEQUENTIAL_2TX_TX_ORDER) == ["ekubo_direct", "wsteth_two_hop"]
+    )
+    assert d_final["nonce_offsets"] == list(SEQUENTIAL_2TX_NONCE_OFFSETS) == [0, 1]
+    assert d_final["reverting_tx_hashes"] == []
+    assert d_final["dropping_tx_hashes"] == []
+    assert d_final["can_revert_flags"] == [False, False]
+    assert d_final["allow_partial_inclusion"] is False
+    assert d_final["strict_sequential_nonce_order"] is True
+    assert d_final["shadow_only"] is True
+    assert d_final["unsigned_only"] is True
+    assert d_final["raw_signed_tx_present"] is False
+    assert d_final["broadcast_attempted"] is False
+    assert d_final["execution_eligible"] is False
+    assert d_final["release_permitted"] is False
+    assert d_final["promotion_evaluated"] is False
+    assert d_final["counts_toward_direct_5bps_gate"] is False
+    assert d_final["combined_bribe_wei"] == 12_500_000_000_000_000
+    assert d_final["final_tx_bribe_share_bps"] == 10_000
+    assert d_final["bribe_concentrated_on_final_tx"] is True
+    assert d_final["builder_refund_alignment_note"] == REFUND_ALIGNMENT_FINAL_TX
+
+    eth_prev = d_final["eth_call_bundle_preview"]
+    assert eth_prev == {
+        "method": "eth_callBundle",
+        "tx_placeholders": [f"unsigned_tx0:{sha1}", f"unsigned_tx1:{sha2}"],
+        "blockNumber": hex(state_blk + 1),
+        "stateBlockNumber": hex(state_blk),
+        "timestamp": ts,
+        "revertingTxHashes": [],
+        "droppingTxHashes": [],
+    }
+    mev_prev = d_final["mev_sim_bundle_preview"]
+    assert mev_prev == {
+        "method": "mev_simBundle",
+        "version": "v0.1",
+        "inclusion": {"block": hex(state_blk + 1), "maxBlock": hex(state_blk + 1)},
+        "body": [
+            {"tx_placeholder": f"unsigned_tx0:{sha1}", "canRevert": False},
+            {"tx_placeholder": f"unsigned_tx1:{sha2}", "canRevert": False},
+        ],
+        "privacy": {
+            "hints": [],
+            "builders": list(DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS),
+        },
+    }
+    assert mev_prev["privacy"]["builders"] == ["buildernet", "titan", "beaverbuild", "flashbots"]
+
+    # 2. Solvent split bribe telemetry.
+    spec_split = build_unsigned_sequential_2tx_pbs_bundle_spec(
+        state_block_number=state_blk,
+        timestamp=ts,
+        tx1_calldata_sha256=sha1,
+        tx2_calldata_sha256=sha2,
+        tx1_bribe_wei=3_000,
+        tx2_bribe_wei=7_000,
+    )
+    assert spec_split.combined_bribe_wei == 10_000
+    assert spec_split.final_tx_bribe_share_bps == 7_000
+    assert spec_split.bribe_concentrated_on_final_tx is False
+    assert spec_split.builder_refund_alignment_note == REFUND_ALIGNMENT_SOLVENT_SPLIT
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(spec_split.to_dict()) is True
+
+    # 3. Zero-bribe telemetry.
+    spec_zero = build_unsigned_sequential_2tx_pbs_bundle_spec(
+        state_block_number=state_blk,
+        timestamp=ts,
+        tx1_calldata_sha256=sha1,
+        tx2_calldata_sha256=sha2,
+        tx1_bribe_wei=0,
+        tx2_bribe_wei=0,
+    )
+    assert spec_zero.combined_bribe_wei == 0
+    assert spec_zero.final_tx_bribe_share_bps == 0
+    assert spec_zero.bribe_concentrated_on_final_tx is False
+    assert spec_zero.builder_refund_alignment_note == REFUND_ALIGNMENT_ZERO_BRIBE
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(spec_zero.to_dict()) is True
+
+    # 4. Signed PbsBundleEnvelope validators & payload builders NEVER accept unsigned specs.
+    policy = PbsBundlePolicy()
+    with pytest.raises(TypeError, match="PbsBundleEnvelope"):
+        validate_pbs_bundle_envelope(spec_final, 200_000_000, policy)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="PbsBundleEnvelope"):
+        build_eth_call_bundle_payload(spec_final)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="PbsBundleEnvelope"):
+        build_mev_sim_bundle_payload(spec_final)  # type: ignore[arg-type]
+    sim_dummy = BundleSimulationResult(
+        status=1,
+        reverting=False,
+        coinbase_diff_wei=0,
+        gas_used=500_000,
+        eth_received_wei=10**15,
+        bribe_wei=0,
+        tx_gas_fee_wei=10**14,
+    )
+    with pytest.raises(TypeError, match="PbsBundleEnvelope"):
+        reconcile_bundle_simulation(spec_final, sim_dummy)  # type: ignore[arg-type]
+
+    # 5. Constructor & dataclass fail-closed rejections.
+    with pytest.raises(ValueError, match="target_block_number"):
+        build_unsigned_sequential_2tx_pbs_bundle_spec(
+            state_block_number=state_blk,
+            target_block_number=state_blk + 2,
+            timestamp=ts,
+            tx1_calldata_sha256=sha1,
+            tx2_calldata_sha256=sha2,
+            tx1_bribe_wei=0,
+            tx2_bribe_wei=100,
+        )
+    with pytest.raises(ValueError, match="reverting_tx_hashes"):
+        UnsignedSequential2TxPbsBundleSpec(
+            state_block_number=state_blk,
+            target_block_number=state_blk + 1,
+            timestamp=ts,
+            tx1_calldata_sha256=sha1,
+            tx2_calldata_sha256=sha2,
+            tx1_bribe_wei=0,
+            tx2_bribe_wei=100,
+            combined_bribe_wei=100,
+            final_tx_bribe_share_bps=10_000,
+            bribe_concentrated_on_final_tx=True,
+            builder_refund_alignment_note=REFUND_ALIGNMENT_FINAL_TX,
+            reverting_tx_hashes=("0x" + "11" * 32,),
+        )
+    with pytest.raises(ValueError, match="dropping_tx_hashes"):
+        UnsignedSequential2TxPbsBundleSpec(
+            state_block_number=state_blk,
+            target_block_number=state_blk + 1,
+            timestamp=ts,
+            tx1_calldata_sha256=sha1,
+            tx2_calldata_sha256=sha2,
+            tx1_bribe_wei=0,
+            tx2_bribe_wei=100,
+            combined_bribe_wei=100,
+            final_tx_bribe_share_bps=10_000,
+            bribe_concentrated_on_final_tx=True,
+            builder_refund_alignment_note=REFUND_ALIGNMENT_FINAL_TX,
+            dropping_tx_hashes=("0x" + "22" * 32,),
+        )
+    with pytest.raises(ValueError, match="can_revert_flags"):
+        UnsignedSequential2TxPbsBundleSpec(
+            state_block_number=state_blk,
+            target_block_number=state_blk + 1,
+            timestamp=ts,
+            tx1_calldata_sha256=sha1,
+            tx2_calldata_sha256=sha2,
+            tx1_bribe_wei=0,
+            tx2_bribe_wei=100,
+            combined_bribe_wei=100,
+            final_tx_bribe_share_bps=10_000,
+            bribe_concentrated_on_final_tx=True,
+            builder_refund_alignment_note=REFUND_ALIGNMENT_FINAL_TX,
+            can_revert_flags=(False, True),
+        )
+    with pytest.raises(ValueError, match="allow_partial_inclusion"):
+        UnsignedSequential2TxPbsBundleSpec(
+            state_block_number=state_blk,
+            target_block_number=state_blk + 1,
+            timestamp=ts,
+            tx1_calldata_sha256=sha1,
+            tx2_calldata_sha256=sha2,
+            tx1_bribe_wei=0,
+            tx2_bribe_wei=100,
+            combined_bribe_wei=100,
+            final_tx_bribe_share_bps=10_000,
+            bribe_concentrated_on_final_tx=True,
+            builder_refund_alignment_note=REFUND_ALIGNMENT_FINAL_TX,
+            allow_partial_inclusion=True,
+        )
+    with pytest.raises(TypeError, match="strict int"):
+        build_unsigned_sequential_2tx_pbs_bundle_spec(
+            state_block_number=state_blk,
+            timestamp=ts,
+            tx1_calldata_sha256=sha1,
+            tx2_calldata_sha256=sha2,
+            tx1_bribe_wei=False,
+            tx2_bribe_wei=100,
+        )
+
+
+def test_verify_unsigned_sequential_2tx_pbs_bundle_spec_tamper_matrix() -> None:
+    """Fail-closed tamper matrix rejects raw and resealed non-splitting or safety violations."""
+    base = build_unsigned_sequential_2tx_pbs_bundle_spec(
+        state_block_number=26_759_050,
+        timestamp=1_767_500_000,
+        tx1_calldata_sha256="c" * 64,
+        tx2_calldata_sha256="d" * 64,
+        tx1_bribe_wei=0,
+        tx2_bribe_wei=5_000_000_000_000_000,
+    ).to_dict()
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(base) is True
+
+    # Non-mapping & raw digest mismatch.
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(None) is False
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec([]) is False
+    bad_digest = copy.deepcopy(base)
+    bad_digest["spec_sha256"] = "0" * 64
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(bad_digest) is False
+
+    def _mut(fn: Any) -> dict[str, Any]:
+        doc = copy.deepcopy(base)
+        fn(doc)
+        return _reseal_unsigned_seq_2tx_spec(doc)
+
+    tamper_cases: list[tuple[str, dict[str, Any]]] = [
+        ("extra_key", _mut(lambda d: d.update({"extra": 1}))),
+        ("missing_key", _mut(lambda d: d.pop("dropping_tx_hashes"))),
+        ("float_value", _mut(lambda d: d.update({"tx1_bribe_wei": 0.0}))),
+        ("bad_schema", _mut(lambda d: d.update({"schema": "oasis.pbs.v99"}))),
+        ("bad_chain_id", _mut(lambda d: d.update({"chain_id": 8453}))),
+        ("bad_executor_mode", _mut(lambda d: d.update({"executor_mode": "atomic_ekubo"}))),
+        ("bad_tx_count", _mut(lambda d: d.update({"tx_count": 1}))),
+        (
+            "swapped_tx_order",
+            _mut(lambda d: d.update({"tx_order": ["wsteth_two_hop", "ekubo_direct"]})),
+        ),
+        ("bool_nonce_offsets", _mut(lambda d: d.update({"nonce_offsets": [False, True]}))),
+        ("non_contiguous_nonce", _mut(lambda d: d.update({"nonce_offsets": [0, 2]}))),
+        (
+            "target_block_gap",
+            _mut(lambda d: d.update({"target_block_number": d["state_block_number"] + 2})),
+        ),
+        (
+            "non_empty_reverting_hashes",
+            _mut(lambda d: d.update({"reverting_tx_hashes": ["0x" + "11" * 32]})),
+        ),
+        (
+            "non_empty_dropping_hashes",
+            _mut(lambda d: d.update({"dropping_tx_hashes": ["0x" + "22" * 32]})),
+        ),
+        ("can_revert_tx0_true", _mut(lambda d: d.update({"can_revert_flags": [True, False]}))),
+        ("can_revert_tx1_true", _mut(lambda d: d.update({"can_revert_flags": [False, True]}))),
+        ("allow_partial_true", _mut(lambda d: d.update({"allow_partial_inclusion": True}))),
+        ("strict_order_false", _mut(lambda d: d.update({"strict_sequential_nonce_order": False}))),
+        ("shadow_only_false", _mut(lambda d: d.update({"shadow_only": False}))),
+        ("unsigned_only_false", _mut(lambda d: d.update({"unsigned_only": False}))),
+        ("raw_signed_present", _mut(lambda d: d.update({"raw_signed_tx_present": True}))),
+        ("broadcast_attempted", _mut(lambda d: d.update({"broadcast_attempted": True}))),
+        ("execution_eligible", _mut(lambda d: d.update({"execution_eligible": True}))),
+        ("release_permitted", _mut(lambda d: d.update({"release_permitted": True}))),
+        ("promotion_evaluated", _mut(lambda d: d.update({"promotion_evaluated": True}))),
+        ("direct_5bps_gate", _mut(lambda d: d.update({"counts_toward_direct_5bps_gate": True}))),
+        ("combined_bribe_mismatch", _mut(lambda d: d.update({"combined_bribe_wei": 1}))),
+        ("share_bps_mismatch", _mut(lambda d: d.update({"final_tx_bribe_share_bps": 9_999}))),
+        (
+            "concentrated_flag_flip",
+            _mut(lambda d: d.update({"bribe_concentrated_on_final_tx": False})),
+        ),
+        (
+            "refund_note_tampered",
+            _mut(lambda d: d.update({"builder_refund_alignment_note": "custom"})),
+        ),
+        (
+            "eth_call_send_bundle_method",
+            _mut(lambda d: d["eth_call_bundle_preview"].update({"method": "eth_sendBundle"})),
+        ),
+        (
+            "eth_call_non_empty_reverting",
+            _mut(
+                lambda d: d["eth_call_bundle_preview"].update(
+                    {"revertingTxHashes": ["0x" + "aa" * 32]}
+                )
+            ),
+        ),
+        (
+            "eth_call_non_empty_dropping",
+            _mut(
+                lambda d: d["eth_call_bundle_preview"].update(
+                    {"droppingTxHashes": ["0x" + "bb" * 32]}
+                )
+            ),
+        ),
+        (
+            "eth_call_tx_placeholder_mismatch",
+            _mut(
+                lambda d: d["eth_call_bundle_preview"].update(
+                    {"tx_placeholders": ["unsigned_tx0:" + "e" * 64, "unsigned_tx1:" + "d" * 64]}
+                )
+            ),
+        ),
+        (
+            "eth_call_raw_txs_injected",
+            _mut(lambda d: d["eth_call_bundle_preview"].update({"txs": ["0xdeadbeef"]})),
+        ),
+        (
+            "mev_sim_send_bundle_method",
+            _mut(lambda d: d["mev_sim_bundle_preview"].update({"method": "mev_sendBundle"})),
+        ),
+        (
+            "mev_sim_can_revert_tx0_true",
+            _mut(lambda d: d["mev_sim_bundle_preview"]["body"][0].update({"canRevert": True})),
+        ),
+        (
+            "mev_sim_can_revert_tx1_true",
+            _mut(lambda d: d["mev_sim_bundle_preview"]["body"][1].update({"canRevert": True})),
+        ),
+        (
+            "mev_sim_max_block_drift",
+            _mut(
+                lambda d: d["mev_sim_bundle_preview"]["inclusion"].update(
+                    {"maxBlock": hex(d["target_block_number"] + 1)}
+                )
+            ),
+        ),
+        (
+            "mev_sim_non_empty_hints",
+            _mut(lambda d: d["mev_sim_bundle_preview"]["privacy"].update({"hints": ["calldata"]})),
+        ),
+        (
+            "mev_sim_builders_mismatch",
+            _mut(lambda d: d["mev_sim_bundle_preview"]["privacy"].update({"builders": ["titan"]})),
+        ),
+    ]
+    for label, mutated in tamper_cases:
+        assert verify_unsigned_sequential_2tx_pbs_bundle_spec(mutated) is False, (
+            f"tamper case {label!r} unexpectedly passed verification"
+        )

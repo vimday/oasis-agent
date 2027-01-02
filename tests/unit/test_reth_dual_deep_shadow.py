@@ -49,7 +49,13 @@ from oasis_agent.fastpath.ekubo_math import (
 from oasis_agent.fastpath.pbs_bundle import (
     ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
     ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+    DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS,
     DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
+    REFUND_ALIGNMENT_FINAL_TX,
+    REFUND_ALIGNMENT_SOLVENT_SPLIT,
+    UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA,
+    build_unsigned_sequential_2tx_pbs_bundle_spec,
+    verify_unsigned_sequential_2tx_pbs_bundle_spec,
 )
 from oasis_agent.fastpath.reth_dual_deep_shadow import (
     BRIBE_POLICY_NONE,
@@ -2560,4 +2566,290 @@ def test_min_dual_leg_floor_tamper_matrix(rust_bridge: FastpathBridge) -> None:
     for name, mutated in tamper_cases:
         assert verify_dual_deep_2tx_shadow_bundle_report(mutated) is False, (
             f"min_dual_leg_reth_wei tamper case {name!r} unexpectedly passed verification"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Wave 61: Opt-In Non-Splitting 2-tx PBS Bundle Spec Wiring & Tamper Matrix
+# ---------------------------------------------------------------------------
+
+
+def _reseal_pbs_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in spec.items() if k != "spec_sha256"}
+    return {**body, "spec_sha256": sha256_hex(canonical_json(body))}
+
+
+def test_include_pbs_bundle_spec_opt_in_backward_compat_and_single_tx_omission(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Default False is bit-exact compatible; True attaches verified 2-tx spec & omits on 1-tx."""
+    probe = _make_cl_probe()
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    drill = _make_osaka_whale_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    # 1. Default omitted vs explicit include_pbs_bundle_spec=False: 100% bit-exact identical.
+    b_omitted = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=72 * WAD,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    b_false = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=72 * WAD,
+        include_pbs_bundle_spec=False,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert "pbs_bundle_spec" not in b_omitted["shadow_bundle"]
+    assert "pbs_bundle_spec" not in b_false["shadow_bundle"]
+    assert canonical_json(b_omitted) == canonical_json(b_false)
+    assert b_omitted["report_sha256"] == b_false["report_sha256"]
+    assert render_dual_deep_2tx_shadow_bundle_markdown(
+        b_omitted
+    ) == render_dual_deep_2tx_shadow_bundle_markdown(b_false)
+
+    # 2. Opt-in True on dual_deep_sequential_2tx attaches verified non-splitting spec.
+    b_spec = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=72 * WAD,
+        include_pbs_bundle_spec=True,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert b_spec["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_spec) is True
+    sb = b_spec["shadow_bundle"]
+    assert "pbs_bundle_spec" in sb
+    spec = sb["pbs_bundle_spec"]
+    assert verify_unsigned_sequential_2tx_pbs_bundle_spec(spec) is True
+    assert spec["schema"] == UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA
+    assert spec["state_block_number"] == b_spec["block_binding"]["block_number"]
+    assert spec["target_block_number"] == b_spec["block_binding"]["block_number"] + 1
+    assert spec["timestamp"] == b_spec["block_binding"]["reference_timestamp"]
+    assert spec["tx1_calldata_sha256"] == sb["transactions"][0]["calldata_sha256"]
+    assert spec["tx2_calldata_sha256"] == sb["transactions"][1]["calldata_sha256"]
+    assert spec["tx1_bribe_wei"] == sb["transactions"][0]["bribe_wei"]
+    assert spec["tx2_bribe_wei"] == sb["transactions"][1]["bribe_wei"]
+    assert spec["combined_bribe_wei"] == sb["total_bribe_wei"]
+    assert spec["reverting_tx_hashes"] == []
+    assert spec["dropping_tx_hashes"] == []
+    assert spec["can_revert_flags"] == [False, False]
+    assert spec["eth_call_bundle_preview"]["revertingTxHashes"] == []
+    assert spec["eth_call_bundle_preview"]["droppingTxHashes"] == []
+    assert spec["mev_sim_bundle_preview"]["privacy"]["builders"] == list(
+        DEFAULT_SEQUENTIAL_2TX_PBS_BUILDERS
+    )
+    if sb["bribe_allocation_policy"] == BRIBE_POLICY_TX2_FULL:
+        assert spec["bribe_concentrated_on_final_tx"] is True
+        assert spec["final_tx_bribe_share_bps"] == 10_000
+        assert spec["builder_refund_alignment_note"] == REFUND_ALIGNMENT_FINAL_TX
+    else:
+        assert sb["bribe_allocation_policy"] == BRIBE_POLICY_TX2_SOLVENT_SPLIT
+        assert spec["bribe_concentrated_on_final_tx"] is False
+        assert spec["builder_refund_alignment_note"] == REFUND_ALIGNMENT_SOLVENT_SPLIT
+
+    md_spec = render_dual_deep_2tx_shadow_bundle_markdown(b_spec)
+    assert "PBS Bundle Spec (Non-Splitting)" in md_spec
+    assert UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA in md_spec
+
+    # 3. Also test explicit tx2_backloaded_full (low bribe_share_bps=1000) vs solvent split (9999).
+    b_full = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=72 * WAD,
+        bribe_share_bps=1_000,
+        include_pbs_bundle_spec=True,
+    )
+    assert b_full["shadow_bundle"]["bribe_allocation_policy"] == BRIBE_POLICY_TX2_FULL
+    assert b_full["shadow_bundle"]["pbs_bundle_spec"]["bribe_concentrated_on_final_tx"] is True
+    assert b_full["shadow_bundle"]["pbs_bundle_spec"]["final_tx_bribe_share_bps"] == 10_000
+    assert (
+        b_full["shadow_bundle"]["pbs_bundle_spec"]["builder_refund_alignment_note"]
+        == REFUND_ALIGNMENT_FINAL_TX
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_full) is True
+
+    b_split = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=72 * WAD,
+        bribe_share_bps=9_999,
+        include_pbs_bundle_spec=True,
+    )
+    assert b_split["shadow_bundle"]["bribe_allocation_policy"] == BRIBE_POLICY_TX2_SOLVENT_SPLIT
+    assert b_split["shadow_bundle"]["pbs_bundle_spec"]["bribe_concentrated_on_final_tx"] is False
+    assert (
+        b_split["shadow_bundle"]["pbs_bundle_spec"]["builder_refund_alignment_note"]
+        == REFUND_ALIGNMENT_SOLVENT_SPLIT
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_split) is True
+
+    # 4. Single-tx winner & none_profitable cleanly omit pbs_bundle_spec even when opt-in True.
+    b_ek_only = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=5 * WAD,
+        base_fee_wei=20 * GWEI,
+        include_pbs_bundle_spec=True,
+    )
+    assert b_ek_only["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert "pbs_bundle_spec" not in b_ek_only["shadow_bundle"]
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_ek_only) is True
+
+    b_none = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=24 * WAD,
+        base_fee_wei=50_000 * GWEI,
+        include_pbs_bundle_spec=True,
+    )
+    assert b_none["plan"]["selected_plan"] == WINNER_NONE_PROFITABLE
+    assert "pbs_bundle_spec" not in b_none["shadow_bundle"]
+    assert verify_dual_deep_2tx_shadow_bundle_report(b_none) is True
+
+    # 5. Non-bool include_pbs_bundle_spec raises TypeError.
+    for bad_flag in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="include_pbs_bundle_spec"):
+            build_dual_deep_2tx_shadow_bundle(
+                cl_probe=probe,
+                wsteth_pools=pools,
+                bridge=rust_bridge,
+                surge_deposit_eth_wei=72 * WAD,
+                include_pbs_bundle_spec=bad_flag,  # type: ignore[arg-type]
+            )
+
+
+def test_include_pbs_bundle_spec_shadow_bundle_tamper_matrix(rust_bridge: FastpathBridge) -> None:
+    """Fail-closed verifier rejects every tampered/mismatched pbs_bundle_spec even if resealed."""
+    probe = _make_cl_probe()
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    drill = _make_osaka_whale_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    clean = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=72 * WAD,
+        bribe_share_bps=1_000,
+        include_pbs_bundle_spec=True,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean) is True
+
+    clean_1tx = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        bridge=rust_bridge,
+        surge_deposit_eth_wei=5 * WAD,
+        base_fee_wei=20 * GWEI,
+        include_pbs_bundle_spec=False,
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(clean_1tx) is True
+
+    blk = clean["block_binding"]
+    tx0 = clean["shadow_bundle"]["transactions"][0]
+    tx1 = clean["shadow_bundle"]["transactions"][1]
+
+    def _mutate_spec(fn: Any, *, reseal_spec: bool = True) -> dict[str, Any]:
+        doc = copy.deepcopy(clean)
+        spec = doc["shadow_bundle"]["pbs_bundle_spec"]
+        fn(spec)
+        if reseal_spec:
+            doc["shadow_bundle"]["pbs_bundle_spec"] = _reseal_pbs_spec(spec)
+        return _reseal_report(doc)
+
+    tamper_cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "bad_spec_sha256_outer_resealed",
+            _mutate_spec(lambda s: s.update({"spec_sha256": "0" * 64}), reseal_spec=False),
+        ),
+        (
+            "tampered_reverting_tx_hashes",
+            _mutate_spec(
+                lambda s: s["eth_call_bundle_preview"].update(
+                    {"revertingTxHashes": ["0x" + "aa" * 32]}
+                )
+            ),
+        ),
+        (
+            "tampered_dropping_tx_hashes",
+            _mutate_spec(
+                lambda s: s["eth_call_bundle_preview"].update(
+                    {"droppingTxHashes": ["0x" + "bb" * 32]}
+                )
+            ),
+        ),
+        (
+            "tampered_can_revert_true",
+            _mutate_spec(
+                lambda s: s["mev_sim_bundle_preview"]["body"][1].update({"canRevert": True})
+            ),
+        ),
+        (
+            "tampered_send_bundle_method",
+            _mutate_spec(
+                lambda s: s["mev_sim_bundle_preview"].update({"method": "mev_sendBundle"})
+            ),
+        ),
+    ]
+
+    # Validly self-sealed specs that disagree with outer shadow_bundle fields.
+    def _swap_valid_spec(**overrides: Any) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "state_block_number": blk["block_number"],
+            "timestamp": blk["reference_timestamp"],
+            "tx1_calldata_sha256": tx0["calldata_sha256"],
+            "tx2_calldata_sha256": tx1["calldata_sha256"],
+            "tx1_bribe_wei": tx0["bribe_wei"],
+            "tx2_bribe_wei": tx1["bribe_wei"],
+            **overrides,
+        }
+        doc = copy.deepcopy(clean)
+        doc["shadow_bundle"]["pbs_bundle_spec"] = build_unsigned_sequential_2tx_pbs_bundle_spec(
+            **params
+        ).to_dict()
+        return _reseal_report(doc)
+
+    tamper_cases.extend(
+        [
+            ("mismatched_tx1_calldata_sha256", _swap_valid_spec(tx1_calldata_sha256="f" * 64)),
+            ("mismatched_tx2_calldata_sha256", _swap_valid_spec(tx2_calldata_sha256="e" * 64)),
+            (
+                "mismatched_bribe_wei",
+                _swap_valid_spec(tx1_bribe_wei=1, tx2_bribe_wei=max(0, tx1["bribe_wei"] - 1)),
+            ),
+            (
+                "mismatched_state_block_number",
+                _swap_valid_spec(state_block_number=blk["block_number"] + 1),
+            ),
+            (
+                "mismatched_timestamp",
+                _swap_valid_spec(timestamp=blk["reference_timestamp"] + 12),
+            ),
+        ]
+    )
+
+    # Injecting a valid pbs_bundle_spec onto a 1-tx shadow bundle must fail closed.
+    inj_1tx = copy.deepcopy(clean_1tx)
+    inj_1tx["shadow_bundle"]["pbs_bundle_spec"] = copy.deepcopy(
+        clean["shadow_bundle"]["pbs_bundle_spec"]
+    )
+    tamper_cases.append(("pbs_spec_injected_on_1tx_plan", _reseal_report(inj_1tx)))
+
+    for name, mutated in tamper_cases:
+        assert verify_dual_deep_2tx_shadow_bundle_report(mutated) is False, (
+            f"pbs_bundle_spec tamper case {name!r} unexpectedly passed verification"
         )

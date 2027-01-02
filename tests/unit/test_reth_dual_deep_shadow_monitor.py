@@ -2272,6 +2272,12 @@ def test_live_osaka_verify_latest_cli_validation_and_backend_resolution(
         "surge_deposits_eth": "72",
         "base_fees_gwei": "0.05,0.1,0.3,0.6,2.0",
         "startup_timeout_s": 240,
+        "min_dual_leg_reth_wei": 0,
+        "sizing_grid_steps": 40,
+        "bribe_share_bps": 9_000,
+        "slippage_bps": 0,
+        "ekubo_per_crossed_tick_gas": 0,
+        "wsteth_per_crossed_tick_gas": 0,
     }
 
 

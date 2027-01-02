@@ -11754,7 +11754,7 @@ def _ingest_reth_live_deposit_regime(path: Path) -> dict[str, Any]:
     summary = doc["summary"]
     tel = doc["telemetry"]
 
-    return {
+    section: dict[str, Any] = {
         "available": True,
         "schema": _LIVE_DEPOSIT_REGIME_SCHEMA,
         "report_sha256": str(doc["report_sha256"]),
@@ -11833,6 +11833,9 @@ def _ingest_reth_live_deposit_regime(path: Path) -> dict[str, Any]:
         "promotion_evaluated": False,
         "counts_toward_direct_5bps_gate": False,
     }
+    if "min_dual_leg_reth_wei" in params:
+        section["min_dual_leg_reth_wei"] = str(params["min_dual_leg_reth_wei"])
+    return section
 
 
 def _ingest_reth_burnable_collateral_regime(path: Path) -> dict[str, Any]:
@@ -11866,7 +11869,7 @@ def _ingest_reth_burnable_collateral_regime(path: Path) -> dict[str, Any]:
     summary = doc["summary"]
     tel = doc["telemetry"]
 
-    return {
+    section: dict[str, Any] = {
         "available": True,
         "schema": _BURNABLE_COLLATERAL_REGIME_SCHEMA,
         "report_sha256": str(doc["report_sha256"]),
@@ -11985,6 +11988,9 @@ def _ingest_reth_burnable_collateral_regime(path: Path) -> dict[str, Any]:
         "promotion_evaluated": False,
         "counts_toward_direct_5bps_gate": False,
     }
+    if "min_dual_leg_reth_wei" in params:
+        section["min_dual_leg_reth_wei"] = str(params["min_dual_leg_reth_wei"])
+    return section
 
 
 def run_radar(

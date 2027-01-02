@@ -40,6 +40,7 @@ from .test_server_radar_api import (
     _valid_penta_rust_parity,
     _valid_reth_beacon_countdown,
     _valid_reth_burnable_collateral_regime,
+    _valid_reth_burnable_collateral_regime_with_floor,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
     _valid_reth_deposit_probe,
@@ -52,6 +53,7 @@ from .test_server_radar_api import (
     _valid_reth_inflow_backtest,
     _valid_reth_inflow_taxonomy,
     _valid_reth_live_deposit_regime,
+    _valid_reth_live_deposit_regime_with_floor,
     _valid_reth_minipool_oracle,
     _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
@@ -7582,6 +7584,323 @@ for (const bad of badJointBundles) {
                 "jointAudit1Wei": joint_audit_1wei,
                 "jointAuditRealSurge": joint_audit_real_surge,
                 "w60Legacy": w60_legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave61_30th_and_31st_min_dual_leg_floor_badges_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 61 pure-DOM min_leg badges/text on 30th & 31st with 0 innerHTML & fail-closed wipe."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Both 30th & 31st WITH 0.1 rETH min_dual_leg_reth_wei floor (100000000000000000).
+    w61_floor_01_report = _v2_report()
+    w61_floor_01_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime_with_floor(
+        variant="dual_2tx_live_calibrated", min_dual_leg_reth_wei=100_000_000_000_000_000
+    )
+    w61_floor_01_report["reth_burnable_collateral_regime"] = (
+        _valid_reth_burnable_collateral_regime_with_floor(
+            variant="dual_2tx_excess_unlocked", min_dual_leg_reth_wei=100_000_000_000_000_000
+        )
+    )
+    w61_floor_01_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w61-floor-01",
+        w61_floor_01_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w61_floor_01_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+            "reth_burnable_collateral_regime_sha256": w61_floor_01_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w61_floor_01_dir) as client:
+        w61_floor_01_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Both 30th & 31st WITH sub-10**12 wei floor (730,182,629,195 wei -> exact wei unit).
+    w61_submicro_report = _v2_report()
+    w61_submicro_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime_with_floor(
+        variant="dual_2tx_live_calibrated", min_dual_leg_reth_wei=730_182_629_195
+    )
+    w61_submicro_report["reth_burnable_collateral_regime"] = (
+        _valid_reth_burnable_collateral_regime_with_floor(
+            variant="dual_2tx_excess_unlocked", min_dual_leg_reth_wei=730_182_629_195
+        )
+    )
+    w61_submicro_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w61-submicro",
+        w61_submicro_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w61_submicro_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+            "reth_burnable_collateral_regime_sha256": w61_submicro_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w61_submicro_dir) as client:
+        w61_submicro_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. 31st naive_dual_2tx phantom trap with 0.1 rETH floor (for naive semantic tamper check).
+    w61_naive_dual_report = _v2_report()
+    w61_naive_dual_report["reth_burnable_collateral_regime"] = (
+        _valid_reth_burnable_collateral_regime_with_floor(
+            variant="naive_dual_2tx_phantom_trap", min_dual_leg_reth_wei=100_000_000_000_000_000
+        )
+    )
+    w61_naive_dual_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w61-naive-dual",
+        w61_naive_dual_report,
+        manifest_overrides={
+            "reth_burnable_collateral_regime_sha256": w61_naive_dual_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w61_naive_dual_dir) as client:
+        w61_naive_dual_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy Wave 58/59 bundle WITHOUT min_dual_leg_reth_wei (zero regression, no min_leg text).
+    w61_legacy_report = _v2_report()
+    w61_legacy_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="dual_2tx_live_calibrated"
+    )
+    w61_legacy_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="dual_2tx_excess_unlocked"
+    )
+    w61_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w61-legacy",
+        w61_legacy_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w61_legacy_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+            "reth_burnable_collateral_regime_sha256": w61_legacy_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w61_legacy_dir) as client:
+        w61_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Unavailable sentinel bundle (available: false) for both 30th & 31st.
+    w61_unavail_report = _v2_report()
+    w61_unavail_report["reth_live_deposit_regime"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w61_unavail_report["reth_burnable_collateral_regime"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w61_unavail_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w61-unavail", w61_unavail_report)
+    with _radar_client(tmp_path, w61_unavail_dir) as client:
+        w61_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {
+  w61Floor01,
+  w61SubMicro,
+  w61NaiveDual,
+  w61Legacy,
+  w61Unavail,
+} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w61Floor01['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w61Floor01;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const countMatches = (str, re) => (str.match(re) ?? []).length;
+
+// 1. Valid 0.1 rETH floor renders pure-DOM stats, detail, and badges on BOTH 30th & 31st panels.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.equal(countMatches(stats, /min_leg=0\.100000 rETH/g), 2);
+assert.equal(countMatches(detail, /min_leg=0\.100000 rETH/g), 2);
+assert.match(
+  detail,
+  /Live DepositPool Exact-Size Regime Frontier & Tick-Gas:.*min_leg=0\.100000 rETH/,
+);
+assert.match(
+  detail,
+  /Saturn-1 Burnable Collateral Frontier & Tick-Gas:.*min_leg=0\.100000 rETH/,
+);
+// Badge cell + detail cell on BOTH 30th & 31st Frontier rows (2 badges + 2 detail cells = 4).
+assert.equal(countMatches(gates, /min_leg=0\.100000 rETH/g), 4);
+assert.equal(countMatches(gates, /<span class="badge[^"]*">min_leg=0\.100000 rETH<\/span>/g), 2);
+
+// 2. Sub-10**12 wei floor (730,182,629,195 wei) renders exact wei (never misleading 0.000000 rETH).
+bundle = w61SubMicro;
+await loadRadar();
+assert.equal(countMatches(text('reth-stats'), /min_leg=730,182,629,195 wei/g), 2);
+assert.equal(countMatches(text('reth-detail'), /min_leg=730,182,629,195 wei/g), 2);
+assert.equal(countMatches(text('reth-gates'), /min_leg=730,182,629,195 wei/g), 4);
+assert.equal(
+  countMatches(text('reth-gates'), /<span class="badge[^"]*">min_leg=730,182,629,195 wei<\/span>/g),
+  2,
+);
+assert.doesNotMatch(details(), /min_leg=0\.000000 rETH/);
+
+// 3. Legacy Wave 58/59 bundle omitting min_dual_leg_reth_wei renders zero min_leg badges/text.
+bundle = w61Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Live DepositPool Regime \(Block \/ Balance \/ Actionability\)/);
+assert.match(
+  text('reth-stats'),
+  /Burnable Collateral Regime \(RocketStorage \/ 0-Wei Conservation \/ Queue-Lock\)/,
+);
+assert.doesNotMatch(details(), /min_leg=/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 4. Fail-closed tamper & 503 wipe matrix across BOTH 30th and 31st sections!
+const maxFloorPlus1 = (100n * 10n ** 18n + 1n).toString();
+const buildBadCasesForSection = (srcBundle, sectionKey) => [
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = '0'; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = '-1'; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = '0100000000000000000'; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = 1000; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = true; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = 0.1; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = null; }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.min_dual_leg_reth_wei = maxFloorPlus1; }),
+  mutateAllThree(srcBundle, sectionKey, m => {
+    const tooHigh = (BigInt(m.max_burnable_reth_wei) / 2n + 1n).toString();
+    m.min_dual_leg_reth_wei = tooHigh;
+  }),
+  mutateAllThree(srcBundle, sectionKey, m => { m.extra_key = '1'; }),
+  mutateAllThree(w61Unavail, sectionKey, m => {
+    m.min_dual_leg_reth_wei = '100000000000000000';
+  }),
+  mutateOne(srcBundle, 'summary', sectionKey, m => {
+    m.min_dual_leg_reth_wei = '200000000000000000';
+  }),
+];
+
+const badBundles = [
+  ...buildBadCasesForSection(w61Floor01, 'reth_live_deposit_regime'),
+  ...buildBadCasesForSection(w61Floor01, 'reth_burnable_collateral_regime'),
+  mutateAllThree(w61NaiveDual, 'reth_burnable_collateral_regime', m => {
+    const naiveMaxBurn =
+      (BigInt(m.deposit_pool_balance_wei) * 1_000_000_000_000_000_000n) /
+      BigInt(m.exchange_rate_wad);
+    m.min_dual_leg_reth_wei = (naiveMaxBurn / 2n + 1n).toString();
+  }),
+  {...w61Floor01, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w61Floor01;
+  await loadRadar();
+  assert.match(text('reth-gates'), /min_leg=0\.100000 rETH/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /min_leg=/);
+  assert.doesNotMatch(details(), /Live DepositPool (?:Exact-Size )?Regime/);
+  assert.doesNotMatch(details(), /(?:Saturn-1 )?Burnable Collateral Regime/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w61Floor01": w61_floor_01_bundle,
+                "w61SubMicro": w61_submicro_bundle,
+                "w61NaiveDual": w61_naive_dual_bundle,
+                "w61Legacy": w61_legacy_bundle,
+                "w61Unavail": w61_unavail_bundle,
             }
         ),
         capture_output=True,

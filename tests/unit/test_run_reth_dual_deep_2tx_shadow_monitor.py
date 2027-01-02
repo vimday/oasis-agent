@@ -12,7 +12,12 @@ from typing import Any
 
 import pytest
 
-from oasis_agent.fastpath.pbs_bundle import ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+from oasis_agent.fastpath.pbs_bundle import (
+    ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+    UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA,
+    verify_unsigned_sequential_2tx_pbs_bundle_spec,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow import verify_dual_deep_2tx_shadow_bundle_report
 from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     PARITY_SCOPE_DUAL_2TX,
     PARITY_SCOPE_SELECTED_ROUTE,
@@ -612,7 +617,8 @@ def test_cli_min_dual_leg_reth_wei_live_capture_osaka_forward_and_validation(
     assert sample["wsteth_reth_wei"] >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
     assert "Min Dual-Leg Floor" in out_md.read_text(encoding="utf-8")
 
-    # 2. _default_live_osaka_drill_runner forwards positive min_dual_leg_reth_wei and omits 0.
+    # 2. _default_live_osaka_drill_runner ALWAYS forwards min_dual_leg_reth_wei (including 0!)
+    #    plus split_grid_steps, bribe_share_bps, slippage_bps, and crossed-tick gas params.
     captured_kwargs: list[dict[str, Any]] = []
 
     def _fake_drill(**kwargs: Any) -> dict[str, Any]:
@@ -636,8 +642,19 @@ def test_cli_min_dual_leg_reth_wei_live_capture_osaka_forward_and_validation(
         output_json=tmp_path / "d0.json",
         output_md=tmp_path / "d0.md",
         min_dual_leg_reth_wei=0,
+        split_grid_steps=40,
+        bribe_share_bps=8_500,
+        slippage_bps=15,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
     )
-    assert "min_dual_leg_reth_wei" not in captured_kwargs[0]
+    assert captured_kwargs[0]["min_dual_leg_reth_wei"] == 0
+    assert captured_kwargs[0]["sizing_grid_steps"] == 40
+    assert captured_kwargs[0]["bribe_share_bps"] == 8_500
+    assert captured_kwargs[0]["slippage_bps"] == 15
+    assert captured_kwargs[0]["ekubo_per_crossed_tick_gas"] == 3_305
+    assert captured_kwargs[0]["wsteth_per_crossed_tick_gas"] == 3_305
+
     monitor_cli._default_live_osaka_drill_runner(
         fork_block_number=head,
         rpc_url="https://ethereum-rpc.publicnode.com",
@@ -649,8 +666,18 @@ def test_cli_min_dual_leg_reth_wei_live_capture_osaka_forward_and_validation(
         output_json=tmp_path / "d1.json",
         output_md=tmp_path / "d1.md",
         min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        split_grid_steps=64,
+        bribe_share_bps=9_000,
+        slippage_bps=25,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=2_900,
     )
     assert captured_kwargs[1]["min_dual_leg_reth_wei"] == RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    assert captured_kwargs[1]["sizing_grid_steps"] == 64
+    assert captured_kwargs[1]["bribe_share_bps"] == 9_000
+    assert captured_kwargs[1]["slippage_bps"] == 25
+    assert captured_kwargs[1]["ekubo_per_crossed_tick_gas"] == 3_305
+    assert captured_kwargs[1]["wsteth_per_crossed_tick_gas"] == 2_900
 
     # 3. Invalid CLI & crafted Namespace --min-dual-leg-reth-wei refused BEFORE RPC I/O.
     for bad_cli in ("-1", str(MAX_MIN_DUAL_LEG_RETH_WEI + 1), "1.5"):
@@ -694,4 +721,314 @@ def test_cli_min_dual_leg_reth_wei_live_capture_osaka_forward_and_validation(
         ns.min_dual_leg_reth_wei = bad_ns
         with pytest.raises(ValueError, match="--min-dual-leg-reth-wei"):
             monitor_cli.execute_cli(ns, http_post=_counting_http)
+    assert rpc_calls == 0
+
+
+def test_wave61_custom_runner_parity_forwarding_crossover_and_include_pbs_bundle_spec(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Custom runners receive all 6 parity kwargs (incl. 0 floor) + --include-pbs-bundle-spec."""
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    # 1. Explicit-signature custom runner receives min_dual_leg=0, tick-gas, grid, bribe, slippage.
+    received_explicit: list[dict[str, Any]] = []
+    head_16 = BASE_BLOCK + 1400
+    ev_explicit = tmp_path / "ev_explicit"
+
+    def _explicit_parity_runner(
+        *,
+        fork_block_number: int,
+        rpc_url: str,
+        surges_eth_wei: tuple[int, ...],
+        anvil_mode: str,
+        docker_image: str,
+        base_fees_gwei: str,
+        timeout_s: int,
+        output_json: Path,
+        output_md: Path,
+        min_dual_leg_reth_wei: int,
+        split_grid_steps: int,
+        bribe_share_bps: int,
+        slippage_bps: int,
+        ekubo_per_crossed_tick_gas: int,
+        wsteth_per_crossed_tick_gas: int,
+    ) -> Mapping[str, Any]:
+        received_explicit.append(
+            {
+                "fork_block_number": fork_block_number,
+                "surges_eth_wei": surges_eth_wei,
+                "min_dual_leg_reth_wei": min_dual_leg_reth_wei,
+                "split_grid_steps": split_grid_steps,
+                "bribe_share_bps": bribe_share_bps,
+                "slippage_bps": slippage_bps,
+                "ekubo_per_crossed_tick_gas": ekubo_per_crossed_tick_gas,
+                "wsteth_per_crossed_tick_gas": wsteth_per_crossed_tick_gas,
+            }
+        )
+        bundle_path = ev_explicit / f"shadow_bundle_block_{fork_block_number}.json"
+        bundle = strict_json_loads(bundle_path.read_bytes())
+        assert isinstance(bundle, Mapping)
+        plan = bundle["plan"]
+        bf = int(bundle["block_binding"]["effective_base_fee_wei"])
+        selected = str(plan["selected_plan"])
+        if selected == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+            comb_gas = int(bundle["shadow_bundle"]["total_estimated_gas"])
+            tx1_g = int(bundle["shadow_bundle"]["transactions"][0]["estimated_gas"])
+            tx2_g = comb_gas - tx1_g
+            dual_gross = int(plan["dual_2tx_net_profit_wei"]) + comb_gas * bf
+            ek_gross = max(1, dual_gross // 2)
+            drill = _make_adaptive_osaka_drill(
+                fork_block_number=fork_block_number,
+                fork_block_hash=str(bundle["block_binding"]["block_hash"]),
+                exchange_rate_wad=int(bundle["block_binding"]["exchange_rate_wad"]),
+                surges_wei=surges_eth_wei,
+                ek_gross_by_surge=[ek_gross],
+                ws_gross_by_surge=[ek_gross // 2],
+                dual_gross_by_surge=[dual_gross],
+                tx1_gas=tx1_g,
+                tx2_gas=tx2_g,
+            )
+        else:
+            ek_gas = int(bundle["shadow_bundle"]["total_estimated_gas"])
+            ek_gross = int(plan["selected_net_profit_wei"]) + ek_gas * bf
+            drill = _make_adaptive_osaka_drill(
+                fork_block_number=fork_block_number,
+                fork_block_hash=str(bundle["block_binding"]["block_hash"]),
+                exchange_rate_wad=int(bundle["block_binding"]["exchange_rate_wad"]),
+                surges_wei=surges_eth_wei,
+                ek_gross_by_surge=[ek_gross],
+                ws_gross_by_surge=[None],
+                dual_gross_by_surge=[None],
+                ek_gas=ek_gas,
+            )
+        output_json.write_bytes(canonical_json(drill) + b"\n")
+        output_md.write_text("# Parity Drill\n", encoding="utf-8")
+        return drill
+
+    rc_exp = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--parity-scope",
+            PARITY_SCOPE_SELECTED_ROUTE,
+            "--surge-eth",
+            "24",
+            "--min-dual-leg-reth-wei",
+            "0",
+            "--split-grid-steps",
+            "48",
+            "--bribe-share-bps",
+            "8500",
+            "--slippage-bps",
+            "20",
+            "--ekubo-per-crossed-tick-gas",
+            "3305",
+            "--wsteth-per-crossed-tick-gas",
+            "3305",
+            "--include-pbs-bundle-spec",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "led_exp.sqlite3"),
+            "--evidence-dir",
+            str(ev_explicit),
+            "--max-requests",
+            "16",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(tmp_path / "mon_exp.json"),
+        ],
+        http_post=_MultiBlockMainnetRpc(
+            head_sequence=[head_16], base_fee_by_block={head_16: 100_000_000}
+        ).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(),
+        osaka_drill_runner=_explicit_parity_runner,
+    )
+    assert rc_exp == 0
+    capsys.readouterr()
+    assert received_explicit == [
+        {
+            "fork_block_number": head_16,
+            "surges_eth_wei": (24 * WAD,),
+            "min_dual_leg_reth_wei": 0,
+            "split_grid_steps": 48,
+            "bribe_share_bps": 8_500,
+            "slippage_bps": 20,
+            "ekubo_per_crossed_tick_gas": 3_305,
+            "wsteth_per_crossed_tick_gas": 3_305,
+        }
+    ]
+    # At 24 ETH on the synthetic deep Ekubo book, 1-tx wins so pbs_bundle_spec is cleanly omitted
+    # even when --include-pbs-bundle-spec is passed.
+    persisted_24 = strict_json_loads(
+        (ev_explicit / f"shadow_bundle_block_{head_16}.json").read_bytes()
+    )
+    assert isinstance(persisted_24, Mapping)
+    assert verify_dual_deep_2tx_shadow_bundle_report(persisted_24) is True
+    assert persisted_24["plan"]["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert "pbs_bundle_spec" not in persisted_24["shadow_bundle"]
+
+    # 2. **kwargs custom runner receives ALL 6 parity kwargs at 72 ETH (dual_deep_sequential_2tx)
+    #    with 0.1 rETH floor AND --include-pbs-bundle-spec attaches verified non-splitting spec!
+    received_varkw: list[dict[str, Any]] = []
+    head_72 = BASE_BLOCK + 1420
+    ev_varkw = tmp_path / "ev_varkw"
+
+    def _varkw_runner(**kwargs: Any) -> Mapping[str, Any]:
+        received_varkw.append(dict(kwargs))
+        blk_num = int(kwargs["fork_block_number"])
+        bundle = strict_json_loads((ev_varkw / f"shadow_bundle_block_{blk_num}.json").read_bytes())
+        assert isinstance(bundle, Mapping)
+        assert bundle["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+        pbs_spec = bundle["shadow_bundle"]["pbs_bundle_spec"]
+        assert pbs_spec["schema"] == UNSIGNED_SEQUENTIAL_2TX_PBS_SPEC_SCHEMA
+        assert verify_unsigned_sequential_2tx_pbs_bundle_spec(pbs_spec) is True
+        assert pbs_spec["reverting_tx_hashes"] == []
+        assert pbs_spec["dropping_tx_hashes"] == []
+        assert pbs_spec["can_revert_flags"] == [False, False]
+        bf = int(bundle["block_binding"]["effective_base_fee_wei"])
+        comb_gas = int(bundle["shadow_bundle"]["total_estimated_gas"])
+        tx1_g = int(bundle["shadow_bundle"]["transactions"][0]["estimated_gas"])
+        tx2_g = comb_gas - tx1_g
+        dual_gross = int(bundle["plan"]["dual_2tx_net_profit_wei"]) + comb_gas * bf
+        drill = _make_adaptive_osaka_drill(
+            fork_block_number=blk_num,
+            fork_block_hash=str(bundle["block_binding"]["block_hash"]),
+            exchange_rate_wad=int(bundle["block_binding"]["exchange_rate_wad"]),
+            surges_wei=tuple(kwargs["surges_eth_wei"]),
+            ek_gross_by_surge=[max(1, dual_gross // 2)],
+            ws_gross_by_surge=[max(1, dual_gross // 3)],
+            dual_gross_by_surge=[dual_gross],
+            tx1_gas=tx1_g,
+            tx2_gas=tx2_g,
+        )
+        kwargs["output_json"].write_bytes(canonical_json(drill) + b"\n")
+        kwargs["output_md"].write_text("# VarKw Drill\n", encoding="utf-8")
+        return drill
+
+    rc_vk = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--parity-scope",
+            PARITY_SCOPE_SELECTED_ROUTE,
+            "--surge-eth",
+            "72",
+            "--min-dual-leg-reth-wei",
+            str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI),
+            "--split-grid-steps",
+            "50",
+            "--bribe-share-bps",
+            "9000",
+            "--slippage-bps",
+            "10",
+            "--ekubo-per-crossed-tick-gas",
+            "3305",
+            "--wsteth-per-crossed-tick-gas",
+            "3305",
+            "--include-pbs-bundle-spec",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "led_vk.sqlite3"),
+            "--evidence-dir",
+            str(ev_varkw),
+            "--max-requests",
+            "16",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(tmp_path / "mon_vk.json"),
+        ],
+        http_post=_MultiBlockMainnetRpc(
+            head_sequence=[head_72], base_fee_by_block={head_72: 100_000_000}
+        ).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(),
+        osaka_drill_runner=_varkw_runner,
+    )
+    assert rc_vk == 0
+    capsys.readouterr()
+    assert received_varkw[0]["min_dual_leg_reth_wei"] == RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    assert received_varkw[0]["split_grid_steps"] == 50
+    assert received_varkw[0]["bribe_share_bps"] == 9_000
+    assert received_varkw[0]["slippage_bps"] == 10
+    assert received_varkw[0]["ekubo_per_crossed_tick_gas"] == 3_305
+    assert received_varkw[0]["wsteth_per_crossed_tick_gas"] == 3_305
+
+    # 3. Default (no --include-pbs-bundle-spec) at 72 ETH omits pbs_bundle_spec cleanly.
+    head_72_def = BASE_BLOCK + 1440
+    ev_def = tmp_path / "ev_def"
+    rc_def = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--surge-eth",
+            "72",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "led_def.sqlite3"),
+            "--evidence-dir",
+            str(ev_def),
+            "--max-requests",
+            "16",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(tmp_path / "mon_def.json"),
+        ],
+        http_post=_MultiBlockMainnetRpc(
+            head_sequence=[head_72_def], base_fee_by_block={head_72_def: 100_000_000}
+        ).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert rc_def == 0
+    capsys.readouterr()
+    persisted_def = strict_json_loads(
+        (ev_def / f"shadow_bundle_block_{head_72_def}.json").read_bytes()
+    )
+    assert isinstance(persisted_def, Mapping)
+    assert persisted_def["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert "pbs_bundle_spec" not in persisted_def["shadow_bundle"]
+
+    # 4. Crafted non-bool include_pbs_bundle_spec fails closed BEFORE any RPC I/O.
+    rpc_calls = 0
+
+    def _forbid_http(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal rpc_calls
+        rpc_calls += 1
+        raise AssertionError("RPC must not be called on invalid include_pbs_bundle_spec")
+
+    parser = monitor_cli.build_arg_parser()
+    ns = parser.parse_args(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "led_bad_pbs.sqlite3"),
+            "--evidence-dir",
+            str(tmp_path / "ev_bad_pbs"),
+            "--output-json",
+            str(tmp_path / "out_bad_pbs.json"),
+        ]
+    )
+    ns.include_pbs_bundle_spec = "yes"
+    with pytest.raises(TypeError, match="--include-pbs-bundle-spec"):
+        monitor_cli.execute_cli(ns, http_post=_forbid_http)
     assert rpc_calls == 0

@@ -90,6 +90,11 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    MAX_MIN_DUAL_LEG_RETH_WEI,
+    analyze_dual_deep_whale_splits,
+    verify_dual_deep_whale_report,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as DUAL_DEEP_WHALE_SCHEMA,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
@@ -103,10 +108,6 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     WINNER_NONE_PROFITABLE as DUAL_DEEP_SHADOW_PLAN_NONE,
-)
-from oasis_agent.fastpath.reth_dual_deep_whale import (
-    analyze_dual_deep_whale_splits,
-    verify_dual_deep_whale_report,
 )
 from oasis_agent.fastpath.reth_live_deposit_regime import (
     ACTIONABILITY_PROFITABLE_DUAL_DEEP_2TX as LIVE_DEPOSIT_REGIME_ACT_DUAL_2TX,
@@ -12911,6 +12912,262 @@ def test_opportunity_radar_refuses_tampered_wave59_burnable_collateral_regime(
             "--bench-iters",
             "5",
             "--reth-burnable-collateral-regime-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def test_wave61_30th_and_31st_optional_min_dual_leg_reth_wei_ingestion_and_byte_parity(
+    tmp_path: Path,
+) -> None:
+    """Wave 61 ingests optional min_dual_leg_reth_wei on 30th & 31st while keeping legacy exact."""
+    split_probe_30 = _make_w58_regime_cl_probe(ekubo_liquidity=6_000 * LIVE_DEPOSIT_REGIME_WAD)
+    pools_30 = _make_w58_regime_wsteth_pools(multi_v4=True)
+    drill_30 = _make_w58_regime_osaka_drill()
+
+    split_probe_31 = _make_w59_burnable_cl_probe(ekubo_liquidity=6_000 * LIVE_DEPOSIT_REGIME_WAD)
+    pools_31 = _make_w59_burnable_wsteth_pools(multi_v4=True)
+    drill_31 = _make_w59_burnable_osaka_drill()
+    dual_snap_31 = _make_w59_burnable_snapshot(
+        resolved_dp=_W59_BURNABLE_SATURN1_DP,
+        reth_eth_wei=2 * LIVE_DEPOSIT_REGIME_WAD,
+        dp_balance_wei=70 * LIVE_DEPOSIT_REGIME_WAD,
+        dp_excess_wei=70 * LIVE_DEPOSIT_REGIME_WAD,
+        dp_node_balance_wei=0,
+        legacy_excess_wei=None,
+    )
+
+    floor_01_reth = 100_000_000_000_000_000  # 0.1 rETH
+    floor_sub_micro = 500
+
+    # 1. Legacy (floor == 0 / omitted): key completely absent and radar_report.json is byte-stable.
+    legacy_30 = analyze_live_deposit_regime(
+        split_probe_30,
+        pools_30,
+        live_deposit_pool_wei=72 * LIVE_DEPOSIT_REGIME_WAD,
+        osaka_whale_drill=drill_30,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=LIVE_DEPOSIT_REGIME_CAPTURE_LIVE,
+        capture_requests_used=4,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        deposit_pool_source_override=LIVE_DEPOSIT_REGIME_DP_SRC_LIVE,
+        perf_counter_ns=_w58_fixed_perf_counter(125),
+    )
+    legacy_31 = analyze_burnable_collateral_regime(
+        split_probe_31,
+        pools_31,
+        collateral_snapshot=dual_snap_31,
+        osaka_whale_drill=drill_31,
+        ekubo_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=BURNABLE_COLLATERAL_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        perf_counter_ns=_w59_fixed_perf_counter(118),
+    )
+    assert "min_dual_leg_reth_wei" not in legacy_30["parameters"]
+    assert "min_dual_leg_reth_wei" not in legacy_31["parameters"]
+
+    leg_30_path = tmp_path / "w61_legacy_30.json"
+    leg_31_path = tmp_path / "w61_legacy_31.json"
+    leg_30_path.write_bytes(canonical_json(legacy_30))
+    leg_31_path.write_bytes(canonical_json(legacy_31))
+
+    out_legacy_a = tmp_path / "radar-w61-legacy-a"
+    out_legacy_b = tmp_path / "radar-w61-legacy-b"
+    for out_dir in (out_legacy_a, out_legacy_b):
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_dir),
+                    "--now-ms",
+                    "1796100000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-live-deposit-regime-json",
+                    str(leg_30_path),
+                    "--reth-burnable-collateral-regime-json",
+                    str(leg_31_path),
+                ]
+            )
+            == 0
+        )
+    raw_a = (out_legacy_a / "radar_report.json").read_bytes()
+    raw_b = (out_legacy_b / "radar_report.json").read_bytes()
+    legacy_report = json.loads(raw_a)
+    legacy_report_b = json.loads(raw_b)
+    assert canonical_json(legacy_report["reth_live_deposit_regime"]) == canonical_json(
+        legacy_report_b["reth_live_deposit_regime"]
+    )
+    assert canonical_json(legacy_report["reth_burnable_collateral_regime"]) == canonical_json(
+        legacy_report_b["reth_burnable_collateral_regime"]
+    )
+    assert "min_dual_leg_reth_wei" not in legacy_report["reth_live_deposit_regime"]
+    assert "min_dual_leg_reth_wei" not in legacy_report["reth_burnable_collateral_regime"]
+    assert len(legacy_report["reth_live_deposit_regime"]) == 55
+    assert len(legacy_report["reth_burnable_collateral_regime"]) == 75
+
+    # 2. Valid 0.1 rETH floor on BOTH 30th and 31st emits exact string key with zero floats.
+    floored_30 = analyze_live_deposit_regime(
+        split_probe_30,
+        pools_30,
+        live_deposit_pool_wei=72 * LIVE_DEPOSIT_REGIME_WAD,
+        osaka_whale_drill=drill_30,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=floor_01_reth,
+        allow_python_fallback=True,
+        capture_mode=LIVE_DEPOSIT_REGIME_CAPTURE_LIVE,
+        capture_requests_used=4,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        deposit_pool_source_override=LIVE_DEPOSIT_REGIME_DP_SRC_LIVE,
+        perf_counter_ns=_w58_fixed_perf_counter(125),
+    )
+    floored_31 = analyze_burnable_collateral_regime(
+        split_probe_31,
+        pools_31,
+        collateral_snapshot=dual_snap_31,
+        osaka_whale_drill=drill_31,
+        ekubo_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=floor_01_reth,
+        allow_python_fallback=True,
+        capture_mode=BURNABLE_COLLATERAL_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        perf_counter_ns=_w59_fixed_perf_counter(118),
+    )
+    assert verify_live_deposit_regime_report(floored_30) is True
+    assert verify_burnable_collateral_regime_report(floored_31) is True
+    assert floored_30["parameters"]["min_dual_leg_reth_wei"] == str(floor_01_reth)
+    assert floored_31["parameters"]["min_dual_leg_reth_wei"] == str(floor_01_reth)
+
+    f30_path = tmp_path / "w61_floor_01_30.json"
+    f31_path = tmp_path / "w61_floor_01_31.json"
+    f30_path.write_bytes(canonical_json(floored_30))
+    f31_path.write_bytes(canonical_json(floored_31))
+
+    out_floor = tmp_path / "radar-w61-floor-01"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_floor),
+                "--now-ms",
+                "1796100000000",
+                "--bench-iters",
+                "5",
+                "--reth-live-deposit-regime-json",
+                str(f30_path),
+                "--reth-burnable-collateral-regime-json",
+                str(f31_path),
+            ]
+        )
+        == 0
+    )
+    floor_report = json.loads((out_floor / "radar_report.json").read_bytes())
+    sec_30 = floor_report["reth_live_deposit_regime"]
+    sec_31 = floor_report["reth_burnable_collateral_regime"]
+    assert len(sec_30) == 56
+    assert len(sec_31) == 76
+    assert sec_30["min_dual_leg_reth_wei"] == "100000000000000000"
+    assert sec_31["min_dual_leg_reth_wei"] == "100000000000000000"
+    for sec in (sec_30, sec_31):
+        assert sec["execution_eligible"] is False
+        assert sec["release_permitted"] is False
+        assert sec["promotion_evaluated"] is False
+        assert sec["counts_toward_direct_5bps_gate"] is False
+        assert all(type(v) is not float for v in sec.values())
+
+    # 3. Sub-10**12 wei floor (500 wei) ingests cleanly on both 30th & 31st.
+    sub_30 = analyze_live_deposit_regime(
+        split_probe_30,
+        pools_30,
+        live_deposit_pool_wei=72 * LIVE_DEPOSIT_REGIME_WAD,
+        osaka_whale_drill=drill_30,
+        ekubo_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W58_REGIME_CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=floor_sub_micro,
+        allow_python_fallback=True,
+        perf_counter_ns=_w58_fixed_perf_counter(101),
+    )
+    sub_31 = analyze_burnable_collateral_regime(
+        split_probe_31,
+        pools_31,
+        collateral_snapshot=dual_snap_31,
+        osaka_whale_drill=drill_31,
+        ekubo_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        min_dual_leg_reth_wei=floor_sub_micro,
+        allow_python_fallback=True,
+        perf_counter_ns=_w59_fixed_perf_counter(102),
+    )
+    s30_path = tmp_path / "w61_floor_500_30.json"
+    s31_path = tmp_path / "w61_floor_500_31.json"
+    s30_path.write_bytes(canonical_json(sub_30))
+    s31_path.write_bytes(canonical_json(sub_31))
+    assert radar_mod._ingest_reth_live_deposit_regime(s30_path)["min_dual_leg_reth_wei"] == "500"
+    assert (
+        radar_mod._ingest_reth_burnable_collateral_regime(s31_path)["min_dual_leg_reth_wei"]
+        == "500"
+    )
+
+
+@pytest.mark.parametrize("section_kind", ["30th_live_deposit", "31st_burnable_collateral"])
+@pytest.mark.parametrize(
+    "bad_floor",
+    [
+        "0",
+        "-1",
+        "0100000000000000000",
+        100_000_000_000_000_000,
+        str(MAX_MIN_DUAL_LEG_RETH_WEI + 1),
+        str(50 * LIVE_DEPOSIT_REGIME_WAD),  # resealed floor > max_burn/2 conflicts with dual_2tx
+    ],
+)
+def test_wave61_opportunity_radar_refuses_tampered_min_dual_leg_reth_wei(
+    tmp_path: Path,
+    section_kind: str,
+    bad_floor: Any,
+) -> None:
+    """Tampered min_dual_leg_reth_wei in 30th or 31st upstream artifacts fails closed (exit 2)."""
+    if section_kind == "30th_live_deposit":
+        src = copy.deepcopy(
+            _sample_wave58_live_deposit_regime_reports()["dual_2tx_live_calibrated"]
+        )
+        cli_flag = "--reth-live-deposit-regime-json"
+    else:
+        src = copy.deepcopy(
+            _sample_wave59_burnable_collateral_regime_reports()["dual_2tx_excess_unlocked"]
+        )
+        cli_flag = "--reth-burnable-collateral-regime-json"
+
+    body = {k: v for k, v in src.items() if k != "report_sha256"}
+    body["parameters"]["min_dual_leg_reth_wei"] = bad_floor
+    artifact_path = tmp_path / f"bad_w61_{section_kind}.json"
+    artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w61_{section_kind}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1796100000000",
+            "--bench-iters",
+            "5",
+            cli_flag,
             str(artifact_path),
         ]
     )

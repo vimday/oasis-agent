@@ -35,6 +35,7 @@ Hard safety invariants:
 """
 
 import argparse
+import inspect
 import os
 import re
 import secrets
@@ -174,8 +175,8 @@ class _HeadRpcSizeError(ValueError):
     """Raised when an ``eth_blockNumber`` reply exceeds the bounded byte limit."""
 
 
-class LiveOsakaDrillRunner(Protocol):
-    """Injectable runner executing an unmodified-bytecode Osaka Anvil 2-tx drill."""
+class _LegacyLiveOsakaDrillRunner(Protocol):
+    """Legacy 9-argument injectable runner signature for Osaka Anvil 2-tx drills."""
 
     def __call__(
         self,
@@ -190,6 +191,59 @@ class LiveOsakaDrillRunner(Protocol):
         output_json: Path,
         output_md: Path,
     ) -> Mapping[str, Any]: ...
+
+
+class _ParityLiveOsakaDrillRunner(Protocol):
+    """Extended injectable runner receiving shadow-bundle parity & tick-gas configuration."""
+
+    def __call__(
+        self,
+        *,
+        fork_block_number: int,
+        rpc_url: str,
+        surges_eth_wei: tuple[int, ...],
+        anvil_mode: str,
+        docker_image: str,
+        base_fees_gwei: str,
+        timeout_s: int,
+        output_json: Path,
+        output_md: Path,
+        min_dual_leg_reth_wei: int = ...,
+        split_grid_steps: int = ...,
+        bribe_share_bps: int = ...,
+        slippage_bps: int = ...,
+        ekubo_per_crossed_tick_gas: int = ...,
+        wsteth_per_crossed_tick_gas: int = ...,
+    ) -> Mapping[str, Any]: ...
+
+
+LiveOsakaDrillRunner = (
+    _LegacyLiveOsakaDrillRunner | _ParityLiveOsakaDrillRunner | Callable[..., Mapping[str, Any]]
+)
+
+
+def _invoke_custom_live_osaka_drill_runner(
+    runner: LiveOsakaDrillRunner,
+    *,
+    base_kwargs: Mapping[str, Any],
+    optional_kwargs: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Invoke a custom ``LiveOsakaDrillRunner`` forwarding every parity kwarg it accepts."""
+    sig = inspect.signature(runner)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    call_kwargs: dict[str, Any] = dict(base_kwargs)
+    if accepts_var_kw:
+        call_kwargs.update(optional_kwargs)
+    else:
+        for key, value in optional_kwargs.items():
+            param = params.get(key)
+            if param is not None and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                call_kwargs[key] = value
+    return runner(**call_kwargs)
 
 
 def _format_wei_as_decimal_eth(wei: int) -> str:
@@ -247,15 +301,17 @@ def _default_live_osaka_drill_runner(
     output_json: Path,
     output_md: Path,
     min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+    split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
+    bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
+    slippage_bps: int = DEFAULT_SLIPPAGE_BPS,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
 ) -> Mapping[str, Any]:
     """Execute unmodified-bytecode Osaka Anvil 2-tx drill via ``run_dual_deep_2tx_osaka_drill``."""
     if not surges_eth_wei:
         raise ValueError("surges_eth_wei must be non-empty")
     surge_deposits_eth = ",".join(_format_wei_as_decimal_eth(wei) for wei in surges_eth_wei)
     anvil_backend = resolve_live_osaka_anvil_backend(anvil_mode)
-    extra_kwargs: dict[str, Any] = {}
-    if min_dual_leg_reth_wei > 0:
-        extra_kwargs["min_dual_leg_reth_wei"] = min_dual_leg_reth_wei
     try:
         return run_dual_deep_2tx_osaka_drill(
             out_path=output_json,
@@ -268,7 +324,12 @@ def _default_live_osaka_drill_runner(
             surge_deposits_eth=surge_deposits_eth,
             base_fees_gwei=base_fees_gwei,
             startup_timeout_s=timeout_s,
-            **extra_kwargs,
+            min_dual_leg_reth_wei=min_dual_leg_reth_wei,
+            sizing_grid_steps=split_grid_steps,
+            bribe_share_bps=bribe_share_bps,
+            slippage_bps=slippage_bps,
+            ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
         )
     except (ContractLogicError, Web3Exception) as exc:
         raise RuntimeError(
@@ -932,6 +993,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=EXTERNAL_SINGLE_TX_INCUMBENT,
         help=f"External single-tx incumbent route name (default: {EXTERNAL_SINGLE_TX_INCUMBENT}).",
     )
+    parser.add_argument(
+        "--include-pbs-bundle-spec",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: attach verified unsigned non-splitting 2-tx sequential PBS bundle spec "
+            "(BuilderNet v1.3+ / Titan / Beaverbuild) inside live dual_deep_sequential_2tx "
+            "shadow bundles (default: False for Wave 53-60 bit-exact backward compatibility)."
+        ),
+    )
     # Outputs (symlink-safe exclusive atomic writes)
     parser.add_argument(
         "--output-json",
@@ -1047,6 +1118,7 @@ def _capture_and_build_live_bundle(
         capture_mode=CAPTURE_MODE_LIVE_MULTICALL3,
         capture_requests_used=capture_requests_used,
         capture_rpc_url_redacted=capture_rpc_url_redacted,
+        include_pbs_bundle_spec=bool(getattr(args, "include_pbs_bundle_spec", False)),
         perf_counter_ns=perf_counter_ns,
     )
     if not verify_dual_deep_2tx_shadow_bundle_report(bundle):
@@ -1102,6 +1174,11 @@ def _run_and_verify_live_osaka_drill(
     osaka_drill_runner: LiveOsakaDrillRunner | None,
     parity_scope: str = DEFAULT_PARITY_SCOPE,
     min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+    split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
+    bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
+    slippage_bps: int = DEFAULT_SLIPPAGE_BPS,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
 ) -> tuple[Mapping[str, Any], str, Path]:
     """Run, exclusively store, and fail-closed verify live Osaka Anvil drill on head block."""
     if latest_live_block in seen_drill_blocks:
@@ -1131,18 +1208,34 @@ def _run_and_verify_live_osaka_drill(
             output_json=live_drill_json_path,
             output_md=live_drill_md_path,
             min_dual_leg_reth_wei=min_dual_leg_reth_wei,
+            split_grid_steps=split_grid_steps,
+            bribe_share_bps=bribe_share_bps,
+            slippage_bps=slippage_bps,
+            ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
         )
     else:
-        live_drill_raw = osaka_drill_runner(
-            fork_block_number=latest_live_block,
-            rpc_url=rpc_url,
-            surges_eth_wei=(surge_deposit_eth_wei,),
-            anvil_mode=anvil_mode,
-            docker_image=docker_image,
-            base_fees_gwei=base_fees_gwei,
-            timeout_s=timeout_s,
-            output_json=live_drill_json_path,
-            output_md=live_drill_md_path,
+        live_drill_raw = _invoke_custom_live_osaka_drill_runner(
+            osaka_drill_runner,
+            base_kwargs={
+                "fork_block_number": latest_live_block,
+                "rpc_url": rpc_url,
+                "surges_eth_wei": (surge_deposit_eth_wei,),
+                "anvil_mode": anvil_mode,
+                "docker_image": docker_image,
+                "base_fees_gwei": base_fees_gwei,
+                "timeout_s": timeout_s,
+                "output_json": live_drill_json_path,
+                "output_md": live_drill_md_path,
+            },
+            optional_kwargs={
+                "min_dual_leg_reth_wei": min_dual_leg_reth_wei,
+                "split_grid_steps": split_grid_steps,
+                "bribe_share_bps": bribe_share_bps,
+                "slippage_bps": slippage_bps,
+                "ekubo_per_crossed_tick_gas": ekubo_per_crossed_tick_gas,
+                "wsteth_per_crossed_tick_gas": wsteth_per_crossed_tick_gas,
+            },
         )
     if not isinstance(live_drill_raw, Mapping):
         raise RuntimeError(
@@ -1297,6 +1390,12 @@ def _execute_cli_with_metadata(
         raise ValueError(
             f"--min-dual-leg-reth-wei must be an integer in "
             f"0..{MAX_MIN_DUAL_LEG_RETH_WEI}, got {min_dual_leg_reth_wei!r}"
+        )
+    include_pbs_bundle_spec = getattr(args, "include_pbs_bundle_spec", False)
+    if type(include_pbs_bundle_spec) is not bool:
+        raise TypeError(
+            f"--include-pbs-bundle-spec must be a strict bool, "
+            f"got {type(include_pbs_bundle_spec).__name__}"
         )
 
     surge_deposit_eth_wei = parse_decimal_scaled_int(
@@ -1676,6 +1775,11 @@ def _execute_cli_with_metadata(
                     osaka_drill_runner=osaka_drill_runner,
                     parity_scope=parity_scope,
                     min_dual_leg_reth_wei=min_dual_leg_reth_wei,
+                    split_grid_steps=args.split_grid_steps,
+                    bribe_share_bps=args.bribe_share_bps,
+                    slippage_bps=args.slippage_bps,
+                    ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+                    wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
                 )
             )
             seen_drill_blocks.add(latest_live_block)
