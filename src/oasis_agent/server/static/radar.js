@@ -2716,6 +2716,99 @@ const fluidWstethProbeSectionKeys = [
   "counts_toward_direct_5bps_gate",
 ];
 const fluidWstethProbeSectionKeySet = new Set(fluidWstethProbeSectionKeys);
+const triDeepFluidDisjointSchema = "oasis.reth-tri-deep-fluid-disjoint.v1";
+const triDeepFluidDisjointCaptureModes = new Set(["offline_four_artifacts", "live_same_block"]);
+const triDeepFluidDisjointEip170MaxBytes = 24_576;
+const triDeepFluidDisjointVerdicts = new Set([
+  "keep_dual_deep_2tx_only",
+  "monolithic_curve_only_without_fluid",
+  "evaluate_companion_tx3_fluid_curve_executor",
+  "evaluate_monolithic_if_margin_expanded",
+]);
+const triDeepFluidDisjointEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "eval_binding_sha256",
+  "source_file_sha256",
+  "capture_mode",
+  "rpc_requests_used",
+  "cl_probe_block_number",
+  "same_block_all_four",
+  "max_block_drift",
+  "candidate_d_disjoint_pools_verified",
+  "candidate_d_unique_pool_count",
+  "candidate_d_shared_pool_count",
+  "total_cells",
+  "incumbent_win_count",
+  "candidate_b_win_count",
+  "candidate_c_win_count",
+  "candidate_d_win_count",
+  "none_profitable_count",
+  "cells_candidate_d_beats_incumbent",
+  "cells_candidate_d_beats_candidate_c",
+  "max_candidate_d_gain_vs_incumbent_wei",
+  "max_candidate_d_gain_vs_incumbent_bps",
+  "max_candidate_d_gain_vs_candidate_c_wei",
+  "max_shared_first_hop_slippage_wei",
+  "eip170_architecture_verdict",
+  "monolithic_post_margin_bytes",
+  "companion_post_margin_bytes",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "observation_only",
+];
+const triDeepFluidDisjointSectionKeys = [
+  "available",
+  ...triDeepFluidDisjointEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const triDeepFluidDisjointSectionKeySet = new Set(triDeepFluidDisjointSectionKeys);
+const triDeep3TxShadowBundleSchema = "oasis.reth-tri-deep-3tx-shadow-bundle.v1";
+const triDeep3TxArchModes = new Set(["tri_deep_fluid_disjoint_3tx", "tri_deep_shared_ekubo_3tx"]);
+const triDeep3TxBribePolicies = new Set(["proportional_net_profit", "reverse_waterfall_final_tx"]);
+const triDeep3TxMaxBuilders = 4;
+const triDeep3TxShadowBundleEmptyNonAuthFields = [
+  "status",
+  "schema",
+  "report_sha256",
+  "spec_sha256",
+  "source_file_sha256",
+  "architecture_mode",
+  "bribe_policy",
+  "builder_count",
+  "tx_count",
+  "all_legs_pool_disjoint",
+  "unique_pool_count",
+  "pool_overlap_count",
+  "self_bid_collisions_admitted",
+  "sequential_depletion_accounted",
+  "combined_net_before_bribe_wei",
+  "total_policy_bribe_wei",
+  "combined_net_profit_after_bribe_wei",
+  "final_tx3_bribe_share_bps",
+  "bribe_concentration_lift_bps",
+  "fluid_disjoint_net_gain_vs_shared_wei",
+  "total_gas_used",
+  "rpc_cost_usd_micros",
+  "shadow_only",
+  "observation_only",
+  "unsigned_only",
+  "raw_signed_tx_present",
+  "broadcast_attempted",
+];
+const triDeep3TxShadowBundleSectionKeys = [
+  "available",
+  ...triDeep3TxShadowBundleEmptyNonAuthFields,
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+];
+const triDeep3TxShadowBundleSectionKeySet = new Set(triDeep3TxShadowBundleSectionKeys);
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -2915,6 +3008,32 @@ function formatFluidFirstHopVerdictLabel(verdict) {
     return "EVALUATE FLUID 1ST-HOP IMMEDIATELY";
   }
   return verdict;
+}
+
+function formatTriDeepFluidDisjointVerdictLabel(verdict) {
+  if (verdict === "keep_dual_deep_2tx_only") return "KEEP DUAL-DEEP 2-TX ONLY";
+  if (verdict === "monolithic_curve_only_without_fluid") {
+    return "MONOLITHIC CURVE-ONLY (NO FLUID)";
+  }
+  if (verdict === "evaluate_companion_tx3_fluid_curve_executor") {
+    return "EVALUATE COMPANION-TX3 FLUID+CURVE";
+  }
+  if (verdict === "evaluate_monolithic_if_margin_expanded") {
+    return "EVALUATE MONOLITHIC (MARGIN EXPANDED)";
+  }
+  return verdict;
+}
+
+function formatTriDeep3TxArchModeLabel(mode) {
+  if (mode === "tri_deep_fluid_disjoint_3tx") return "5-POOL FLUID DISJOINT 3-TX";
+  if (mode === "tri_deep_shared_ekubo_3tx") return "4-POOL SHARED EKUBO 3-TX";
+  return mode;
+}
+
+function formatTriDeep3TxBribePolicyLabel(policy) {
+  if (policy === "reverse_waterfall_final_tx") return "REVERSE-WATERFALL FINAL-TX3";
+  if (policy === "proportional_net_profit") return "PROPORTIONAL NET-PROFIT";
+  return policy;
 }
 
 function isCanonicalUtcStr(value) {
@@ -12055,6 +12174,306 @@ function isValidFluidWstethProbe(section) {
   return true;
 }
 
+function isValidTriDeepFluidDisjoint(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => triDeepFluidDisjointSectionKeySet.has(key)) &&
+      triDeepFluidDisjointEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, triDeepFluidDisjointSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== triDeepFluidDisjointSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.eval_binding_sha256 !== "string" ||
+    !sha256Pattern.test(section.eval_binding_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.capture_mode !== "string" ||
+    !triDeepFluidDisjointCaptureModes.has(section.capture_mode) ||
+    !isNonNegSafeInt(section.rpc_requests_used) ||
+    !isPosSafeInt(section.cl_probe_block_number) ||
+    typeof section.same_block_all_four !== "boolean" ||
+    !isNonNegSafeInt(section.max_block_drift)
+  ) {
+    return false;
+  }
+  if (section.capture_mode === "offline_four_artifacts") {
+    if (section.rpc_requests_used !== 0) return false;
+  } else {
+    if (
+      section.rpc_requests_used < 1 ||
+      section.same_block_all_four !== true ||
+      section.max_block_drift !== 0
+    ) {
+      return false;
+    }
+  }
+  if (section.same_block_all_four !== (section.max_block_drift === 0)) return false;
+  if (
+    section.candidate_d_disjoint_pools_verified !== true ||
+    section.candidate_d_unique_pool_count !== 5 ||
+    section.candidate_d_shared_pool_count !== 0
+  ) {
+    return false;
+  }
+  if (
+    !isPosSafeInt(section.total_cells) ||
+    !isNonNegSafeInt(section.incumbent_win_count) ||
+    !isNonNegSafeInt(section.candidate_b_win_count) ||
+    !isNonNegSafeInt(section.candidate_c_win_count) ||
+    !isNonNegSafeInt(section.candidate_d_win_count) ||
+    !isNonNegSafeInt(section.none_profitable_count) ||
+    !isNonNegSafeInt(section.cells_candidate_d_beats_incumbent) ||
+    !isNonNegSafeInt(section.cells_candidate_d_beats_candidate_c)
+  ) {
+    return false;
+  }
+  const winSum =
+    BigInt(section.incumbent_win_count) +
+    BigInt(section.candidate_b_win_count) +
+    BigInt(section.candidate_c_win_count) +
+    BigInt(section.candidate_d_win_count) +
+    BigInt(section.none_profitable_count);
+  if (winSum !== BigInt(section.total_cells)) return false;
+  if (
+    BigInt(section.cells_candidate_d_beats_incumbent) >
+      BigInt(section.candidate_b_win_count) +
+        BigInt(section.candidate_c_win_count) +
+        BigInt(section.candidate_d_win_count) ||
+    BigInt(section.cells_candidate_d_beats_candidate_c) >
+      BigInt(section.incumbent_win_count) +
+        BigInt(section.candidate_b_win_count) +
+        BigInt(section.candidate_d_win_count)
+  ) {
+    return false;
+  }
+  if (
+    !isSignedIntStr(section.max_candidate_d_gain_vs_incumbent_wei) ||
+    !isSignedIntStr(section.max_candidate_d_gain_vs_candidate_c_wei) ||
+    !isSignedIntStr(section.max_shared_first_hop_slippage_wei)
+  ) {
+    return false;
+  }
+  const maxDInc = BigInt(section.max_candidate_d_gain_vs_incumbent_wei);
+  const absMaxDInc = maxDInc < 0n ? -maxDInc : maxDInc;
+  const maxDC = BigInt(section.max_candidate_d_gain_vs_candidate_c_wei);
+  const absMaxDC = maxDC < 0n ? -maxDC : maxDC;
+  const maxSlip = BigInt(section.max_shared_first_hop_slippage_wei);
+  const absMaxSlip = maxSlip < 0n ? -maxSlip : maxSlip;
+  if (
+    absMaxDInc > liveDepositRegimeUint256Max ||
+    absMaxDC > liveDepositRegimeUint256Max ||
+    absMaxSlip > liveDepositRegimeUint256Max
+  ) {
+    return false;
+  }
+  if ((maxDInc > 0n) !== (section.cells_candidate_d_beats_incumbent > 0)) return false;
+  if ((maxDC > 0n) !== (section.cells_candidate_d_beats_candidate_c > 0)) return false;
+  if (section.candidate_d_win_count > 0 && (maxDInc < 0n || maxDC < 0n)) return false;
+
+  if (section.max_candidate_d_gain_vs_incumbent_bps !== null) {
+    if (
+      !Number.isSafeInteger(section.max_candidate_d_gain_vs_incumbent_bps) ||
+      section.max_candidate_d_gain_vs_incumbent_bps < -10_000
+    ) {
+      return false;
+    }
+    if (
+      section.max_candidate_d_gain_vs_incumbent_bps > 0 &&
+      section.cells_candidate_d_beats_incumbent === 0
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    typeof section.eip170_architecture_verdict !== "string" ||
+    !triDeepFluidDisjointVerdicts.has(section.eip170_architecture_verdict) ||
+    !Number.isSafeInteger(section.monolithic_post_margin_bytes) ||
+    section.monolithic_post_margin_bytes < -2 * triDeepFluidDisjointEip170MaxBytes ||
+    section.monolithic_post_margin_bytes > triDeepFluidDisjointEip170MaxBytes - 2 ||
+    !Number.isSafeInteger(section.companion_post_margin_bytes) ||
+    section.companion_post_margin_bytes < 1 - triDeepFluidDisjointEip170MaxBytes ||
+    section.companion_post_margin_bytes > triDeepFluidDisjointEip170MaxBytes - 1
+  ) {
+    return false;
+  }
+  if (
+    section.monolithic_post_margin_bytes < 0 &&
+    section.eip170_architecture_verdict === "evaluate_monolithic_if_margin_expanded"
+  ) {
+    return false;
+  }
+  if (
+    section.companion_post_margin_bytes < 0 &&
+    section.eip170_architecture_verdict === "evaluate_companion_tx3_fluid_curve_executor"
+  ) {
+    return false;
+  }
+  if (
+    section.eip170_architecture_verdict === "evaluate_monolithic_if_margin_expanded" &&
+    (section.cells_candidate_d_beats_candidate_c === 0 ||
+      section.cells_candidate_d_beats_incumbent === 0)
+  ) {
+    return false;
+  }
+  if (
+    section.none_profitable_count === section.total_cells &&
+    section.eip170_architecture_verdict !== "keep_dual_deep_2tx_only"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidTriDeep3TxShadowBundle(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (
+    section.execution_eligible !== false ||
+    section.release_permitted !== false ||
+    section.promotion_evaluated !== false ||
+    section.counts_toward_direct_5bps_gate !== false
+  ) {
+    return false;
+  }
+  if (!section.available) {
+    return (
+      Object.keys(section).every(key => triDeep3TxShadowBundleSectionKeySet.has(key)) &&
+      triDeep3TxShadowBundleEmptyNonAuthFields.every(
+        key => section[key] === null || section[key] === undefined,
+      )
+    );
+  }
+  if (!hasExactKeys(section, triDeep3TxShadowBundleSectionKeys)) return false;
+  if (
+    section.status !== "verified" ||
+    section.schema !== triDeep3TxShadowBundleSchema ||
+    typeof section.report_sha256 !== "string" ||
+    !sha256Pattern.test(section.report_sha256) ||
+    typeof section.spec_sha256 !== "string" ||
+    !sha256Pattern.test(section.spec_sha256) ||
+    typeof section.source_file_sha256 !== "string" ||
+    !sha256Pattern.test(section.source_file_sha256) ||
+    section.shadow_only !== true ||
+    section.observation_only !== true ||
+    section.unsigned_only !== true ||
+    section.raw_signed_tx_present !== false ||
+    section.broadcast_attempted !== false ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+  if (
+    typeof section.architecture_mode !== "string" ||
+    !triDeep3TxArchModes.has(section.architecture_mode) ||
+    typeof section.bribe_policy !== "string" ||
+    !triDeep3TxBribePolicies.has(section.bribe_policy) ||
+    !isPosSafeInt(section.builder_count) ||
+    section.builder_count > triDeep3TxMaxBuilders ||
+    section.tx_count !== 3 ||
+    typeof section.all_legs_pool_disjoint !== "boolean" ||
+    !isNonNegSafeInt(section.unique_pool_count) ||
+    !isNonNegSafeInt(section.pool_overlap_count) ||
+    section.self_bid_collisions_admitted !== 0 ||
+    section.sequential_depletion_accounted !== true
+  ) {
+    return false;
+  }
+  if (section.architecture_mode === "tri_deep_fluid_disjoint_3tx") {
+    if (
+      section.all_legs_pool_disjoint !== true ||
+      section.unique_pool_count !== 5 ||
+      section.pool_overlap_count !== 0 ||
+      !isSignedIntStr(section.fluid_disjoint_net_gain_vs_shared_wei)
+    ) {
+      return false;
+    }
+    const fg = BigInt(section.fluid_disjoint_net_gain_vs_shared_wei);
+    const absFg = fg < 0n ? -fg : fg;
+    if (absFg > liveDepositRegimeUint256Max) return false;
+  } else {
+    if (
+      section.all_legs_pool_disjoint !== false ||
+      section.unique_pool_count !== 4 ||
+      section.pool_overlap_count !== 1 ||
+      section.fluid_disjoint_net_gain_vs_shared_wei !== null
+    ) {
+      return false;
+    }
+  }
+  if (
+    !isUintStr(section.combined_net_before_bribe_wei) ||
+    !isUintStr(section.total_policy_bribe_wei) ||
+    !isUintStr(section.combined_net_profit_after_bribe_wei)
+  ) {
+    return false;
+  }
+  const netPre = BigInt(section.combined_net_before_bribe_wei);
+  const bribeWei = BigInt(section.total_policy_bribe_wei);
+  const netPost = BigInt(section.combined_net_profit_after_bribe_wei);
+  if (
+    netPre > liveDepositRegimeUint256Max ||
+    bribeWei > liveDepositRegimeUint256Max ||
+    netPost > liveDepositRegimeUint256Max ||
+    netPre !== bribeWei + netPost
+  ) {
+    return false;
+  }
+  if (
+    !isNonNegSafeInt(section.final_tx3_bribe_share_bps) ||
+    section.final_tx3_bribe_share_bps > 10_000 ||
+    !isNonNegSafeInt(section.bribe_concentration_lift_bps) ||
+    section.bribe_concentration_lift_bps > 10_000
+  ) {
+    return false;
+  }
+  if (
+    bribeWei === 0n &&
+    (section.final_tx3_bribe_share_bps !== 0 || section.bribe_concentration_lift_bps !== 0)
+  ) {
+    return false;
+  }
+  if (
+    section.bribe_policy === "reverse_waterfall_final_tx" &&
+    section.final_tx3_bribe_share_bps < section.bribe_concentration_lift_bps
+  ) {
+    return false;
+  }
+  if (
+    section.bribe_policy === "proportional_net_profit" &&
+    section.final_tx3_bribe_share_bps + section.bribe_concentration_lift_bps > 10_000
+  ) {
+    return false;
+  }
+  if (!isPosSafeInt(section.total_gas_used) || section.total_gas_used < 3) {
+    return false;
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -12090,6 +12509,8 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_dual_deep_crossover_sweep", isValidDualDeepCrossoverSweep],
     ["reth_tri_deep_curve_eval", isValidTriDeepCurveEval],
     ["reth_fluid_wsteth_probe", isValidFluidWstethProbe],
+    ["reth_tri_deep_fluid_disjoint", isValidTriDeepFluidDisjoint],
+    ["reth_tri_deep_3tx_shadow_bundle", isValidTriDeep3TxShadowBundle],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -12565,6 +12986,8 @@ function renderRethBurn(rethBurn) {
   const ddcs = rethBurn.reth_dual_deep_crossover_sweep ?? null;
   const tdce = rethBurn.reth_tri_deep_curve_eval ?? null;
   const fwp = rethBurn.reth_fluid_wsteth_probe ?? null;
+  const tdfd = rethBurn.reth_tri_deep_fluid_disjoint ?? null;
+  const td3b = rethBurn.reth_tri_deep_3tx_shadow_bundle ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -12598,7 +13021,9 @@ function renderRethBurn(rethBurn) {
     cvp?.available ||
     ddcs?.available ||
     tdce?.available ||
-    fwp?.available
+    fwp?.available ||
+    tdfd?.available ||
+    td3b?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -13449,6 +13874,42 @@ function renderRethBurn(rethBurn) {
       {
         label: "Fluid DEX Pool #1 wstETH/ETH Probe (Impact / Fee / Provenance)",
         value: `max_impact=${formatSignedMillibps(fwp.max_size_fluid_price_impact_vs_1eth_millibps)} · fee=${formatFeePipsToBps2(fwp.fee_pips)} (${fmtInt(fwp.fee_pips)} pips) · quotable=${fmtInt(fwp.fluid_quotable_count)}/${fmtInt(fwp.ladder_count)} · ekubo_baseline=${fwp.ekubo_baseline_available} · blk ${fmtInt(fwp.block_number)} · reqs=${fmtInt(fwp.el_requests_used)} (${fwp.capture_mode}) · USD 0 · observation_only=${fwp.observation_only}`,
+      },
+    );
+  }
+  if (tdfd?.available) {
+    const tdfdVerdictLabel = formatTriDeepFluidDisjointVerdictLabel(
+      tdfd.eip170_architecture_verdict,
+    );
+    const tdfdBlockText = tdfd.same_block_all_four
+      ? `same_block_all_four=true (blk ${fmtInt(tdfd.cl_probe_block_number)}, drift=0)`
+      : `same_block_all_four=false (CL blk ${fmtInt(tdfd.cl_probe_block_number)}, max_drift=${fmtInt(tdfd.max_block_drift)})`;
+    statsCards.push(
+      {
+        label: "Tri-Deep 4-Strategy Fluid+Curve Disjoint Eval (5-Pool / D vs C / EIP-170 Verdict)",
+        value: `5-pool disjoint=${tdfd.candidate_d_disjoint_pools_verified} (${fmtInt(tdfd.candidate_d_unique_pool_count)} unique, ${fmtInt(tdfd.candidate_d_shared_pool_count)} shared) · verdict=${tdfd.eip170_architecture_verdict} (${tdfdVerdictLabel}) · D_vs_inc=${formatSignedWeiToEth6(tdfd.max_candidate_d_gain_vs_incumbent_wei)} ETH (${formatSignedBps(tdfd.max_candidate_d_gain_vs_incumbent_bps)}) · D_vs_C=${formatSignedWeiToEth6(tdfd.max_candidate_d_gain_vs_candidate_c_wei)} ETH · beats inc=${fmtInt(tdfd.cells_candidate_d_beats_incumbent)}/${fmtInt(tdfd.total_cells)} C=${fmtInt(tdfd.cells_candidate_d_beats_candidate_c)}/${fmtInt(tdfd.total_cells)} · wins A=${fmtInt(tdfd.incumbent_win_count)} B=${fmtInt(tdfd.candidate_b_win_count)} C=${fmtInt(tdfd.candidate_c_win_count)} D=${fmtInt(tdfd.candidate_d_win_count)} none=${fmtInt(tdfd.none_profitable_count)}`,
+      },
+      {
+        label: "Tri-Deep 4-Strategy Fluid+Curve Disjoint Eval (Monolithic vs Companion-Tx3 / Same-Block)",
+        value: `Monolithic margin=${fmtInt(tdfd.monolithic_post_margin_bytes)} B · Companion-Tx3 margin=${fmtInt(tdfd.companion_post_margin_bytes)} B · shared_1st_hop_slip=${formatSignedWeiToEth6(tdfd.max_shared_first_hop_slippage_wei)} ETH · ${tdfdBlockText} · reqs=${fmtInt(tdfd.rpc_requests_used)} (${tdfd.capture_mode}) · USD 0 · observation_only=${tdfd.observation_only}`,
+      },
+    );
+  }
+  if (td3b?.available) {
+    const td3bArchLabel = formatTriDeep3TxArchModeLabel(td3b.architecture_mode);
+    const td3bBribeLabel = formatTriDeep3TxBribePolicyLabel(td3b.bribe_policy);
+    const td3bFluidGainText =
+      td3b.fluid_disjoint_net_gain_vs_shared_wei === null
+        ? "n/a (shared_ekubo)"
+        : `${formatSignedWeiToEth6(td3b.fluid_disjoint_net_gain_vs_shared_wei)} ETH`;
+    statsCards.push(
+      {
+        label: "3-Tx Non-Splitting PBS Shadow Bundle Spec (5-Pool Disjoint / Builders / Conservation)",
+        value: `mode=${td3b.architecture_mode} (${td3bArchLabel}) · tx=${fmtInt(td3b.tx_count)} · builders=${fmtInt(td3b.builder_count)}/${fmtInt(triDeep3TxMaxBuilders)} · pools=${fmtInt(td3b.unique_pool_count)} unique / ${fmtInt(td3b.pool_overlap_count)} overlap (disjoint=${td3b.all_legs_pool_disjoint}, collisions=${fmtInt(td3b.self_bid_collisions_admitted)}, seq_depletion=${td3b.sequential_depletion_accounted}) · net_pre=${formatWeiToEth6(td3b.combined_net_before_bribe_wei)} ETH · bribe=${formatWeiToEth6(td3b.total_policy_bribe_wei)} ETH · net_post=${formatWeiToEth6(td3b.combined_net_profit_after_bribe_wei)} ETH`,
+      },
+      {
+        label: "3-Tx Non-Splitting PBS Shadow Bundle Spec (Reverse-Waterfall Tx3 Lift / Fluid Gain)",
+        value: `bribe_policy=${td3b.bribe_policy} (${td3bBribeLabel}) · tx3_share=${fmtInt(td3b.final_tx3_bribe_share_bps)} bps (${formatBpsPct(td3b.final_tx3_bribe_share_bps)}) · lift=+${fmtInt(td3b.bribe_concentration_lift_bps)} bps · fluid_gain_vs_shared=${td3bFluidGainText} · gas=${fmtInt(td3b.total_gas_used)} · unsigned_only=${td3b.unsigned_only} · raw_signed=${td3b.raw_signed_tx_present} · broadcast=${td3b.broadcast_attempted} · 0 RPC · USD 0`,
       },
     );
   }
@@ -15556,6 +16017,102 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Fluid DEX Pool #1 wstETH/ETH Probe: Not loaded");
       tableRows.push([
         esc("Fluid DEX Pool #1 wstETH/ETH Probe"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (tdfd?.available) {
+      const tdfdVerdictLabel = formatTriDeepFluidDisjointVerdictLabel(
+        tdfd.eip170_architecture_verdict,
+      );
+      const tdfdBlockBadge = tdfd.same_block_all_four
+        ? `SAME-BLOCK 4/4 (${fmtInt(tdfd.cl_probe_block_number)})`
+        : `MAX BLOCK DRIFT +${fmtInt(tdfd.max_block_drift)}`;
+      const tdfdPoolBadge = `${fmtInt(tdfd.candidate_d_unique_pool_count)}-POOL DISJOINT (${fmtInt(tdfd.candidate_d_shared_pool_count)} SHARED)`;
+      const tdfdText = [
+        `blk=${fmtInt(tdfd.cl_probe_block_number)} (${tdfdBlockBadge})`,
+        `pools=${fmtInt(tdfd.candidate_d_unique_pool_count)} unique / ${fmtInt(tdfd.candidate_d_shared_pool_count)} shared (verified=${tdfd.candidate_d_disjoint_pools_verified})`,
+        `verdict=${tdfd.eip170_architecture_verdict} (${tdfdVerdictLabel})`,
+        `D_vs_inc=${formatSignedWeiToEth6(tdfd.max_candidate_d_gain_vs_incumbent_wei)} ETH (${formatSignedBps(tdfd.max_candidate_d_gain_vs_incumbent_bps)})`,
+        `D_vs_C=${formatSignedWeiToEth6(tdfd.max_candidate_d_gain_vs_candidate_c_wei)} ETH`,
+        `shared_1st_hop_slip=${formatSignedWeiToEth6(tdfd.max_shared_first_hop_slippage_wei)} ETH`,
+        `wins=A:${fmtInt(tdfd.incumbent_win_count)}/B:${fmtInt(tdfd.candidate_b_win_count)}/C:${fmtInt(tdfd.candidate_c_win_count)}/D:${fmtInt(tdfd.candidate_d_win_count)}/none:${fmtInt(tdfd.none_profitable_count)} (D>inc=${fmtInt(tdfd.cells_candidate_d_beats_incumbent)}/${fmtInt(tdfd.total_cells)}, D>C=${fmtInt(tdfd.cells_candidate_d_beats_candidate_c)}/${fmtInt(tdfd.total_cells)})`,
+        `EIP-170 Mono=${fmtInt(tdfd.monolithic_post_margin_bytes)} B / Companion-Tx3=${fmtInt(tdfd.companion_post_margin_bytes)} B`,
+        `reqs=${fmtInt(tdfd.rpc_requests_used)} (${tdfd.capture_mode})`,
+        "USD 0",
+        `observation_only=${tdfd.observation_only}`,
+      ].join(" · ");
+      detailLines.push(
+        `Tri-Deep 4-Strategy Fluid+Curve Disjoint Eval [${shadowNonDirectBadge}] · ${tdfdText} · sha256=${short(tdfd.report_sha256, 12)} · binding=${short(tdfd.eval_binding_sha256, 12)} · file=${short(tdfd.source_file_sha256, 12)}`,
+      );
+      tableRows.push([
+        esc("Tri-Deep 4-Strategy Fluid+Curve Disjoint Eval (5-Pool & Monolithic vs Companion-Tx3)"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(tdfdVerdictLabel),
+          badgeHtml(tdfdPoolBadge),
+          badgeHtml(tdfdBlockBadge),
+          badgeHtml(`Mono=${fmtInt(tdfd.monolithic_post_margin_bytes)} B / Comp=${fmtInt(tdfd.companion_post_margin_bytes)} B`),
+          badgeHtml("USD 0"),
+        ].join(" "),
+        `${esc(tdfdText)} · ${digestHtml(tdfd.report_sha256)} · binding ${digestHtml(tdfd.eval_binding_sha256)} · file ${digestHtml(tdfd.source_file_sha256)}`,
+      ]);
+    } else if (tdfd !== null) {
+      detailLines.push("Tri-Deep 4-Strategy Fluid+Curve Disjoint Eval: Not loaded");
+      tableRows.push([
+        esc("Tri-Deep 4-Strategy Fluid+Curve Disjoint Eval"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (td3b?.available) {
+      const td3bArchLabel = formatTriDeep3TxArchModeLabel(td3b.architecture_mode);
+      const td3bBribeLabel = formatTriDeep3TxBribePolicyLabel(td3b.bribe_policy);
+      const td3bFluidGainText =
+        td3b.fluid_disjoint_net_gain_vs_shared_wei === null
+          ? "n/a (shared_ekubo)"
+          : `${formatSignedWeiToEth6(td3b.fluid_disjoint_net_gain_vs_shared_wei)} ETH`;
+      const td3bBuilderBadge = `BUILDERS ${fmtInt(td3b.builder_count)}/${fmtInt(triDeep3TxMaxBuilders)}`;
+      const td3bLiftBadge = `TX3 LIFT +${fmtInt(td3b.bribe_concentration_lift_bps)} BPS`;
+      const td3bText = [
+        `mode=${td3b.architecture_mode} (${td3bArchLabel})`,
+        `tx=${fmtInt(td3b.tx_count)}`,
+        `builders=${fmtInt(td3b.builder_count)}/${fmtInt(triDeep3TxMaxBuilders)}`,
+        `pools=${fmtInt(td3b.unique_pool_count)} unique / ${fmtInt(td3b.pool_overlap_count)} overlap (disjoint=${td3b.all_legs_pool_disjoint}, collisions=${fmtInt(td3b.self_bid_collisions_admitted)}, seq_depletion=${td3b.sequential_depletion_accounted})`,
+        `net_pre=${formatWeiToEth6(td3b.combined_net_before_bribe_wei)} ETH`,
+        `bribe=${formatWeiToEth6(td3b.total_policy_bribe_wei)} ETH`,
+        `net_post=${formatWeiToEth6(td3b.combined_net_profit_after_bribe_wei)} ETH`,
+        `bribe_policy=${td3b.bribe_policy} (${td3bBribeLabel})`,
+        `tx3_share=${fmtInt(td3b.final_tx3_bribe_share_bps)} bps (${formatBpsPct(td3b.final_tx3_bribe_share_bps)})`,
+        `lift=+${fmtInt(td3b.bribe_concentration_lift_bps)} bps`,
+        `fluid_gain_vs_shared=${td3bFluidGainText}`,
+        `gas=${fmtInt(td3b.total_gas_used)}`,
+        `unsigned_only=${td3b.unsigned_only}`,
+        `raw_signed=${td3b.raw_signed_tx_present}`,
+        `broadcast=${td3b.broadcast_attempted}`,
+        "0 RPC · USD 0",
+      ].join(" · ");
+      detailLines.push(
+        `3-Tx Non-Splitting PBS Shadow Bundle Spec [${shadowNonDirectBadge}] · ${td3bText} · sha256=${short(td3b.report_sha256, 12)} · spec=${short(td3b.spec_sha256, 12)} · file=${short(td3b.source_file_sha256, 12)}`,
+      );
+      tableRows.push([
+        esc("3-Tx Non-Splitting PBS Shadow Bundle Spec (5-Pool Disjoint & Reverse-Waterfall Tx3 Lift)"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(td3bArchLabel),
+          badgeHtml(td3bBribeLabel),
+          badgeHtml(td3bBuilderBadge),
+          badgeHtml(td3bLiftBadge),
+          badgeHtml("UNSIGNED / 0 RPC / USD 0"),
+        ].join(" "),
+        `${esc(td3bText)} · ${digestHtml(td3b.report_sha256)} · spec ${digestHtml(td3b.spec_sha256)} · file ${digestHtml(td3b.source_file_sha256)}`,
+      ]);
+    } else if (td3b !== null) {
+      detailLines.push("3-Tx Non-Splitting PBS Shadow Bundle Spec: Not loaded");
+      tableRows.push([
+        esc("3-Tx Non-Splitting PBS Shadow Bundle Spec"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);

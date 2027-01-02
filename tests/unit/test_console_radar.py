@@ -68,7 +68,9 @@ from .test_server_radar_api import (
     _valid_reth_saturn_scan,
     _valid_reth_saturn_unlock_calendar,
     _valid_reth_saturn_unlock_watcher,
+    _valid_reth_tri_deep_3tx_shadow_bundle,
     _valid_reth_tri_deep_curve_eval,
+    _valid_reth_tri_deep_fluid_disjoint,
     _valid_reth_whale_exit_split,
     _valid_reth_whale_osaka_drill,
     _valid_reth_wsteth_forward,
@@ -8947,6 +8949,431 @@ for (const bad of badBundles) {
                 "w64Imm": w64_imm_bundle,
                 "w64Legacy": w64_legacy_bundle,
                 "w64Unavail": w64_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave65_37th_38th_disjoint_and_3tx_pbs_pure_dom_e2e_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Wave 65: 37th & 38th render pure-DOM cards/badges with 0 innerHTML & fail-closed wipe."""
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for console DOM E2E verification"
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full live Wave 65 bundle (35th + 36th + 37th live same-block + 38th 5-pool RW PBS).
+    w65_live_report = _v2_report()
+    w65_live_report["reth_tri_deep_curve_eval"] = _valid_reth_tri_deep_curve_eval(
+        variant="cross_block_drift_plus3_eval_bytecode"
+    )
+    w65_live_report["reth_fluid_wsteth_probe"] = _valid_reth_fluid_wsteth_probe(
+        variant="live_2rpc_ekubo_56eth_crossover_112eth_cliff"
+    )
+    w65_live_report["reth_tri_deep_fluid_disjoint"] = _valid_reth_tri_deep_fluid_disjoint(
+        variant="live_same_block_companion_verdict"
+    )
+    w65_live_report["reth_tri_deep_3tx_shadow_bundle"] = _valid_reth_tri_deep_3tx_shadow_bundle(
+        variant="fluid_disjoint_reverse_waterfall"
+    )
+    w65_live_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w65-live",
+        w65_live_report,
+        manifest_overrides={
+            "reth_tri_deep_curve_eval_sha256": w65_live_report["reth_tri_deep_curve_eval"][
+                "report_sha256"
+            ],
+            "reth_fluid_wsteth_probe_sha256": w65_live_report["reth_fluid_wsteth_probe"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_fluid_disjoint_sha256": w65_live_report["reth_tri_deep_fluid_disjoint"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_3tx_shadow_bundle_sha256": w65_live_report[
+                "reth_tri_deep_3tx_shadow_bundle"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w65_live_dir) as client:
+        w65_live_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Alternate: offline cross-block monolithic expanded + 4-pool shared Ekubo 2-builder PBS.
+    w65_alt_report = _v2_report()
+    w65_alt_report["reth_tri_deep_fluid_disjoint"] = _valid_reth_tri_deep_fluid_disjoint(
+        variant="offline_cross_block_monolithic_expanded"
+    )
+    w65_alt_report["reth_tri_deep_3tx_shadow_bundle"] = _valid_reth_tri_deep_3tx_shadow_bundle(
+        variant="shared_ekubo_reverse_waterfall"
+    )
+    w65_alt_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w65-alt",
+        w65_alt_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_disjoint_sha256": w65_alt_report["reth_tri_deep_fluid_disjoint"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_3tx_shadow_bundle_sha256": w65_alt_report[
+                "reth_tri_deep_3tx_shadow_bundle"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w65_alt_dir) as client:
+        w65_alt_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Keep 2-tx only + proportional fluid disjoint coverage.
+    w65_keep_report = _v2_report()
+    w65_keep_report["reth_tri_deep_fluid_disjoint"] = _valid_reth_tri_deep_fluid_disjoint(
+        variant="offline_keep_2tx_only"
+    )
+    w65_keep_report["reth_tri_deep_3tx_shadow_bundle"] = _valid_reth_tri_deep_3tx_shadow_bundle(
+        variant="fluid_disjoint_proportional"
+    )
+    w65_keep_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w65-keep",
+        w65_keep_report,
+        manifest_overrides={
+            "reth_tri_deep_fluid_disjoint_sha256": w65_keep_report["reth_tri_deep_fluid_disjoint"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_3tx_shadow_bundle_sha256": w65_keep_report[
+                "reth_tri_deep_3tx_shadow_bundle"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w65_keep_dir) as client:
+        w65_keep_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy 45-key Wave 64 bundle (35th & 36th present, 37th & 38th omitted).
+    w65_legacy_report = _v2_report()
+    w65_legacy_report["reth_tri_deep_curve_eval"] = _valid_reth_tri_deep_curve_eval(
+        variant="cross_block_drift_plus3_eval_bytecode"
+    )
+    w65_legacy_report["reth_fluid_wsteth_probe"] = _valid_reth_fluid_wsteth_probe(
+        variant="live_2rpc_ekubo_56eth_crossover_112eth_cliff"
+    )
+    w65_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w65-legacy45",
+        w65_legacy_report,
+        manifest_overrides={
+            "reth_tri_deep_curve_eval_sha256": w65_legacy_report["reth_tri_deep_curve_eval"][
+                "report_sha256"
+            ],
+            "reth_fluid_wsteth_probe_sha256": w65_legacy_report["reth_fluid_wsteth_probe"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w65_legacy_dir) as client:
+        w65_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Explicit unavailable sentinels (`available: false`) for both 37th & 38th.
+    w65_unavail_report = _v2_report()
+    w65_unavail_report["reth_tri_deep_curve_eval"] = _valid_reth_tri_deep_curve_eval(
+        variant="cross_block_drift_plus3_eval_bytecode"
+    )
+    unavail_sentinel = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w65_unavail_report["reth_tri_deep_fluid_disjoint"] = dict(unavail_sentinel)
+    w65_unavail_report["reth_tri_deep_3tx_shadow_bundle"] = dict(unavail_sentinel)
+    w65_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w65-unavail",
+        w65_unavail_report,
+        manifest_overrides={
+            "reth_tri_deep_curve_eval_sha256": w65_unavail_report["reth_tri_deep_curve_eval"][
+                "report_sha256"
+            ],
+            "reth_tri_deep_fluid_disjoint_sha256": None,
+            "reth_tri_deep_3tx_shadow_bundle_sha256": None,
+        },
+    )
+    with _radar_client(tmp_path, w65_unavail_dir) as client:
+        w65_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = """
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {parseJsonExact} from './core.js';
+
+const {w65Live, w65Alt, w65Keep, w65Legacy, w65Unavail} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+
+class FakeNode {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.className = '';
+  }
+  appendChild(child) {
+    this.children.push(...(child.tag === '#fragment' ? child.children : [child]));
+    return child;
+  }
+  append(...items) {
+    for (const item of items) this.appendChild(item);
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.append(...items);
+  }
+  renderText() {
+    if (this.children.length) return this.children.map(c => c.renderText()).join('\\n');
+    return this.textContent || this.innerHTML;
+  }
+}
+
+const ids = [
+  'radar-status',
+  'radar-stats',
+  'radar-capacity',
+  'radar-reth-status',
+  'radar-reth-stats',
+  'radar-reth-detail',
+  'radar-reth-gates',
+  'radar-catalyst-status',
+  'radar-catalysts',
+  'radar-portfolio',
+  'radar-engines',
+];
+const elements = Object.fromEntries(ids.map(id => [id, new FakeNode(id)]));
+globalThis.document = {
+  getElementById: id => elements[id],
+  createElement: tag => new FakeNode(tag),
+  createDocumentFragment: () => new FakeNode('#fragment'),
+};
+
+const {loadRadar} = await import('./radar.js');
+const text = name => elements[`radar-${name}`].renderText();
+const details = () =>
+  ['stats', 'capacity', 'reth-stats', 'reth-detail', 'reth-gates', 'portfolio', 'engines']
+    .map(text)
+    .join('\\n');
+
+let bundle = w65Live;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Live Wave 65 bundle renders 37th & 38th pure-DOM cards, details & badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(
+  stats,
+  /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval \\(5-Pool \\/ D vs C \\/ EIP-170 Verdict\\)/,
+);
+assert.match(stats, /5-pool disjoint=true \\(5 unique, 0 shared\\)/);
+assert.match(stats, /evaluate_companion_tx3_fluid_curve_executor/);
+assert.match(stats, /EVALUATE COMPANION-TX3 FLUID\\+CURVE/);
+assert.match(stats, /Monolithic margin=329 B · Companion-Tx3 margin=18,076 B/);
+assert.match(stats, /same_block_all_four=true \\(blk 26,762,000, drift=0\\)/);
+assert.match(stats, /reqs=14 \\(live_same_block\\)/);
+
+assert.match(
+  stats,
+  /3-Tx Non-Splitting PBS Shadow Bundle Spec \\(5-Pool Disjoint \\/ Builders \\/ Conservation\\)/,
+);
+assert.match(stats, /tri_deep_fluid_disjoint_3tx \\(5-POOL FLUID DISJOINT 3-TX\\)/);
+assert.match(
+  stats,
+  /tx=3 · builders=4\\/4 · pools=5 unique \\/ 0 overlap \\(disjoint=true, collisions=0/,
+);
+assert.match(stats, /reverse_waterfall_final_tx \\(REVERSE-WATERFALL FINAL-TX3\\)/);
+assert.match(stats, /unsigned_only=true · raw_signed=false · broadcast=false · 0 RPC · USD 0/);
+
+assert.match(
+  detail,
+  /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval \\[shadow_only \\/ non-direct-gate\\]/,
+);
+assert.match(
+  detail,
+  /3-Tx Non-Splitting PBS Shadow Bundle Spec \\[shadow_only \\/ non-direct-gate\\]/,
+);
+assert.match(gates, /<span class="badge[^"]*">EVALUATE COMPANION-TX3 FLUID\\+CURVE<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">5-POOL DISJOINT \\(0 SHARED\\)<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">SAME-BLOCK 4\\/4 \\(26,762,000\\)<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">5-POOL FLUID DISJOINT 3-TX<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">REVERSE-WATERFALL FINAL-TX3<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">BUILDERS 4\\/4<\\/span>/);
+assert.match(gates, /<span class="badge[^"]*">UNSIGNED \\/ 0 RPC \\/ USD 0<\\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 2. Alternate: offline cross-block monolithic expanded + 4-pool shared Ekubo 2-builder PBS.
+bundle = w65Alt;
+await loadRadar();
+assert.match(text('reth-stats'), /EVALUATE MONOLITHIC \\(MARGIN EXPANDED\\)/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">MAX BLOCK DRIFT \\+/);
+assert.match(text('reth-stats'), /4-POOL SHARED EKUBO 3-TX/);
+assert.match(text('reth-stats'), /builders=2\\/4 · pools=4 unique \\/ 1 overlap/);
+assert.match(text('reth-stats'), /fluid_gain_vs_shared=n\\/a \\(shared_ekubo\\)/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">BUILDERS 2\\/4<\\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 3. Keep 2-tx only + proportional policy render cleanly.
+bundle = w65Keep;
+await loadRadar();
+assert.match(text('reth-gates'), /<span class="badge[^"]*">KEEP DUAL-DEEP 2-TX ONLY<\\/span>/);
+assert.match(text('reth-gates'), /<span class="badge[^"]*">PROPORTIONAL NET-PROFIT<\\/span>/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 4. Legacy 45-key bundle omitting 37th & 38th renders 35th/36th cleanly without 37th/38th panels.
+bundle = w65Legacy;
+await loadRadar();
+assert.match(text('reth-stats'), /Tri-Deep Curve 2nd-Leg Eval/);
+assert.match(text('reth-stats'), /Fluid DEX Pool #1 wstETH\\/ETH Probe/);
+assert.doesNotMatch(details(), /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval/);
+assert.doesNotMatch(details(), /3-Tx Non-Splitting PBS Shadow Bundle Spec/);
+assert.doesNotMatch(details(), /undefined/);
+
+// 5. Explicit unavailable sentinels render graceful Not loaded empty state.
+bundle = w65Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval: Not loaded/);
+assert.match(text('reth-detail'), /3-Tx Non-Splitting PBS Shadow Bundle Spec: Not loaded/);
+assert.match(
+  text('reth-gates'),
+  /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval\\n<span class="badge[^"]*">Not loaded<\\/span>/,
+);
+assert.match(
+  text('reth-gates'),
+  /3-Tx Non-Splitting PBS Shadow Bundle Spec\\n<span class="badge[^"]*">Not loaded<\\/span>/,
+);
+
+// 6. Fail-closed JS tamper & HTTP 503 matrix wipes ALL stale DOM!
+const dKey = 'reth_tri_deep_fluid_disjoint';
+const bKey = 'reth_tri_deep_3tx_shadow_bundle';
+const badBundles = [
+  mutateAllThree(w65Live, dKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w65Live, dKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w65Live, dKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w65Live, dKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w65Live, dKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w65Live, dKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w65Live, dKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w65Live, dKey, m => { m.observation_only = false; }),
+  mutateAllThree(w65Live, dKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w65Live, dKey, m => { m.cl_probe_block_number = 26762000.5; }),
+  mutateAllThree(w65Live, dKey, m => { m.rpc_requests_used = 0; }),
+  mutateAllThree(w65Live, dKey, m => { m.same_block_all_four = false; m.max_block_drift = 1; }),
+  mutateAllThree(w65Live, dKey, m => { m.candidate_d_shared_pool_count = 1; }),
+  mutateAllThree(w65Live, dKey, m => { m.candidate_d_unique_pool_count = 4; }),
+  mutateAllThree(w65Live, dKey, m => { m.candidate_d_disjoint_pools_verified = false; }),
+  mutateAllThree(w65Live, dKey, m => { m.incumbent_win_count += 1; }),
+  mutateAllThree(w65Live, dKey, m => { m.max_candidate_d_gain_vs_candidate_c_wei = '0'; }),
+  mutateAllThree(w65Live, dKey, m => { m.companion_post_margin_bytes = -1; }),
+  mutateAllThree(w65Live, dKey, m => { m.eip170_architecture_verdict = 'deploy_now'; }),
+  mutateAllThree(w65Live, dKey, m => { m.extra_field = 1; }),
+  mutateOne(w65Live, 'summary', dKey, m => { m.rpc_requests_used = 15; }),
+  mutateAllThree(w65Unavail, dKey, m => { m.total_cells = 6; }),
+
+  mutateAllThree(w65Live, bKey, m => { m.schema = 'oasis.wrong.v1'; }),
+  mutateAllThree(w65Live, bKey, m => { m.status = 'ok'; }),
+  mutateAllThree(w65Live, bKey, m => { m.execution_eligible = true; }),
+  mutateAllThree(w65Live, bKey, m => { m.release_permitted = true; }),
+  mutateAllThree(w65Live, bKey, m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w65Live, bKey, m => { m.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w65Live, bKey, m => { m.shadow_only = false; }),
+  mutateAllThree(w65Live, bKey, m => { m.observation_only = false; }),
+  mutateAllThree(w65Live, bKey, m => { m.unsigned_only = false; }),
+  mutateAllThree(w65Live, bKey, m => { m.raw_signed_tx_present = true; }),
+  mutateAllThree(w65Live, bKey, m => { m.broadcast_attempted = true; }),
+  mutateAllThree(w65Live, bKey, m => { m.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w65Live, bKey, m => { m.total_gas_used = 968455.5; }),
+  mutateAllThree(w65Live, bKey, m => { m.tx_count = 2; }),
+  mutateAllThree(w65Live, bKey, m => { m.builder_count = 5; }),
+  mutateAllThree(w65Live, bKey, m => { m.self_bid_collisions_admitted = 1; }),
+  mutateAllThree(w65Live, bKey, m => { m.sequential_depletion_accounted = false; }),
+  mutateAllThree(w65Live, bKey, m => { m.pool_overlap_count = 1; }),
+  mutateAllThree(w65Live, bKey, m => { m.fluid_disjoint_net_gain_vs_shared_wei = null; }),
+  mutateAllThree(w65Live, bKey, m => {
+    m.total_policy_bribe_wei = (BigInt(m.total_policy_bribe_wei) + 1n).toString();
+  }),
+  mutateAllThree(w65Live, bKey, m => {
+    m.final_tx3_bribe_share_bps = 100;
+    m.bribe_concentration_lift_bps = 200;
+  }),
+  mutateAllThree(w65Live, bKey, m => { m.extra_field = 1; }),
+  mutateOne(w65Live, 'summary', bKey, m => { m.builder_count = 3; }),
+  mutateAllThree(w65Unavail, bKey, m => { m.tx_count = 3; }),
+  {...w65Live, [rethBurnPath]: 503},
+];
+
+for (const bad of badBundles) {
+  bundle = w65Live;
+  await loadRadar();
+  assert.match(text('reth-gates'), /EVALUATE COMPANION-TX3 FLUID\\+CURVE/);
+  assert.match(text('reth-gates'), /5-POOL FLUID DISJOINT 3-TX/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), /Tri-Deep 4-Strategy Fluid\\+Curve Disjoint Eval/);
+  assert.doesNotMatch(details(), /3-Tx Non-Splitting PBS Shadow Bundle Spec/);
+  assert.doesNotMatch(details(), /EVALUATE COMPANION-TX3 FLUID\\+CURVE/);
+  assert.doesNotMatch(details(), /5-POOL FLUID DISJOINT 3-TX/);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w65Live": w65_live_bundle,
+                "w65Alt": w65_alt_bundle,
+                "w65Keep": w65_keep_bundle,
+                "w65Legacy": w65_legacy_bundle,
+                "w65Unavail": w65_unavail_bundle,
             }
         ),
         capture_output=True,
