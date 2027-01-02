@@ -51,6 +51,24 @@ from oasis_agent.fastpath.reth_burnable_collateral_regime import (
 from oasis_agent.fastpath.reth_burnable_collateral_regime import (
     analyze_burnable_collateral_regime,
 )
+from oasis_agent.fastpath.reth_curve_venues import (
+    CAPTURE_MODE_LIVE_EL_PROBE as CURVE_VENUES_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    CAPTURE_MODE_OFFLINE_SNAPSHOT as CURVE_VENUES_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    CURVE_VENUES_PROBE_SCHEMA,
+    EXECUTOR_EIP170_BYTECODE_MARGIN_BYTES,
+    build_reth_curve_venues_probe_report,
+    verify_reth_curve_venues_probe_report,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    VERDICT_EVALUATE_CURVE_WSTETH_SECOND_LEG as CURVE_VERDICT_WSTETH,
+)
+from oasis_agent.fastpath.reth_curve_venues import (
+    VERDICT_KEEP_EKUBO_UNIV4_ONLY as CURVE_VERDICT_KEEP,
+)
 from oasis_agent.fastpath.reth_dual_deep_multiblock import aggregate_dual_deep_2tx_drills
 from oasis_agent.fastpath.reth_dual_deep_shadow import (
     CAPTURE_MODE_LIVE_MULTICALL3 as DUAL_DEEP_SHADOW_CAPTURE_LIVE,
@@ -195,6 +213,8 @@ from oasis_agent.server.console_contract import CONSOLE_VIEWS
 from oasis_agent.server.routers_radar import (
     _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS,
     _BURNABLE_COLLATERAL_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG,
+    _CURVE_VENUES_PROBE_SECTION_KEYS,
+    _DUAL_DEEP_CROSSOVER_SWEEP_SECTION_KEYS,
     _LIVE_DEPOSIT_REGIME_SECTION_KEYS,
     _LIVE_DEPOSIT_REGIME_SECTION_KEYS_WITH_MIN_DUAL_LEG,
     _RADAR_JSON_LIMIT,
@@ -203,6 +223,8 @@ from oasis_agent.server.routers_radar import (
     _SATURN_JOINT_WATCH_SECTION_KEYS_WITH_AUDIT,
     MAX_MIN_DUAL_LEG_RETH_WEI,
     _build_reth_burnable_collateral_regime,
+    _build_reth_curve_venues_probe,
+    _build_reth_dual_deep_crossover_sweep,
     _build_reth_live_deposit_regime,
     _build_reth_saturn_el_balance_watch,
     _build_reth_saturn_exit_settlement_forecast,
@@ -217,6 +239,13 @@ from scripts.run_reth_dual_deep_2tx_osaka_drill import (
 )
 from scripts.run_reth_dual_deep_2tx_osaka_drill import (
     compute_surge_multi_base_fee_comparison as compute_dual_2tx_multi_bf,
+)
+from scripts.run_reth_dual_deep_2tx_shadow_monitor import (
+    CROSSOVER_SWEEP_SCHEMA as DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA,
+)
+from scripts.run_reth_dual_deep_2tx_shadow_monitor import (
+    build_dual_deep_2tx_crossover_sweep_report,
+    verify_dual_deep_2tx_crossover_sweep_report,
 )
 from scripts.run_reth_whale_exit_osaka_drill import (
     compute_inventory_replacement_metrics,
@@ -260,6 +289,15 @@ from .test_reth_burnable_collateral_regime import (
 from .test_reth_burnable_collateral_regime import (
     _make_wsteth_pools_snapshot as _make_w59_burnable_wsteth_pools,
 )
+from .test_reth_curve_venues import (
+    _make_block_26761003_snapshot as _make_w63_curve_snapshot,
+)
+from .test_reth_curve_venues import (
+    _make_cl_probe as _make_w63_curve_cl_probe,
+)
+from .test_reth_curve_venues import (
+    _make_wsteth_pools_snapshot as _make_w63_curve_wsteth_pools,
+)
 from .test_reth_dual_deep_multiblock import (
     _build_verified_drill_report as _build_w53_verified_drill,
 )
@@ -291,7 +329,16 @@ from .test_reth_dual_deep_shadow_monitor import (
     _build_baseline_monitor_report_with_parity as _build_w55_monitor_with_parity,
 )
 from .test_reth_dual_deep_shadow_monitor import (
+    _make_cl_probe as _make_w63_sweep_cl_probe,
+)
+from .test_reth_dual_deep_shadow_monitor import (
+    _make_osaka_whale_drill as _make_w63_sweep_osaka_whale_drill,
+)
+from .test_reth_dual_deep_shadow_monitor import (
     _make_shadow_bundle as _make_w55_monitor_shadow_bundle,
+)
+from .test_reth_dual_deep_shadow_monitor import (
+    _make_wsteth_pools as _make_w63_sweep_wsteth_pools,
 )
 from .test_reth_live_deposit_regime import (
     CALIBRATED_TICK_GAS as _W58_REGIME_CALIBRATED_TICK_GAS,
@@ -412,6 +459,9 @@ from .test_reth_saturn_unlock_watcher import (
 )
 from .test_reth_saturn_unlock_watcher import (
     _build_saturn_three_cluster_pair as _build_w55_saturn_three_cluster_pair,
+)
+from .test_run_reth_dual_deep_2tx_shadow_monitor import (
+    _build_matching_multi_surge_osaka_drill as _build_w63_matching_osaka_drill,
 )
 
 RADAR_ROUTES = (
@@ -15504,3 +15554,819 @@ def test_wave62_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
     with _radar_client(tmp_path, run_orphan_sha) as client:
         for route in RADAR_ROUTES:
             assert client.get(route).status_code == 503, route
+
+
+# ---------------------------------------------------------------------------
+# Wave 63 Track 2: 33rd (`reth_curve_venues_probe`) & 34th (`reth_dual_deep_crossover_sweep`)
+# ---------------------------------------------------------------------------
+
+
+def _make_w63_curve_live_evidence(*, three_rpc: bool) -> list[dict[str, Any]]:
+    stages = (
+        [
+            ("header", "eth_getBlockByNumber"),
+            ("multicall3_batch1_rates_and_pools", "eth_call"),
+            ("multicall3_batch2_get_dy_ladder", "eth_call"),
+        ]
+        if three_rpc
+        else [
+            ("header", "eth_getBlockByNumber"),
+            ("multicall3_single_batch_curve_venues", "eth_call"),
+        ]
+    )
+    return [
+        {
+            "id": idx,
+            "stage": stage,
+            "method": method,
+            "status_code": 200,
+            "request_sha256": f"{idx:064x}",
+            "response_sha256": f"{idx + 100:064x}",
+        }
+        for idx, (stage, method) in enumerate(stages, start=1)
+    ]
+
+
+def _sample_wave63_curve_venues_probe_cli_artifacts() -> dict[str, dict[str, Any]]:
+    eth = 10**18
+    cl_probe = _make_w63_curve_cl_probe()
+    ws_pools = _make_w63_curve_wsteth_pools()
+
+    snap_ws_win = _make_w63_curve_snapshot(
+        pool_overrides={
+            "curve_wsteth_reth_crypto": {
+                "balance0_wei": 60 * eth,
+                "balance1_wei": 100 * eth,
+                "quotes": {24: 21_500_000_000_000_000_000},
+            }
+        }
+    )
+    live_3rpc_wsteth_win = build_reth_curve_venues_probe_report(
+        snapshot=snap_ws_win,
+        optional_cl_probe=cl_probe,
+        optional_wsteth_pools=ws_pools,
+        capture_mode=CURVE_VENUES_CAPTURE_LIVE,
+        el_requests_used=3,
+        rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        rpc_evidence=_make_w63_curve_live_evidence(three_rpc=True),
+    )
+    assert verify_reth_curve_venues_probe_report(live_3rpc_wsteth_win) is True
+
+    offline_keep = build_reth_curve_venues_probe_report(
+        snapshot=_make_w63_curve_snapshot(),
+        optional_cl_probe=cl_probe,
+        optional_wsteth_pools=ws_pools,
+        capture_mode=CURVE_VENUES_CAPTURE_OFFLINE,
+        el_requests_used=0,
+    )
+    assert verify_reth_curve_venues_probe_report(offline_keep) is True
+
+    offline_null_tvl = build_reth_curve_venues_probe_report(
+        snapshot=_make_w63_curve_snapshot(steth_per_token_wad=None),
+        capture_mode=CURVE_VENUES_CAPTURE_OFFLINE,
+        el_requests_used=0,
+    )
+    assert verify_reth_curve_venues_probe_report(offline_null_tvl) is True
+
+    snap_both = _make_w63_curve_snapshot(
+        pool_overrides={
+            "curve_weth_reth_crypto": {
+                "balance0_wei": 100 * eth,
+                "balance1_wei": 100 * eth,
+                "quotes": {24: 22_000_000_000_000_000_000},
+            },
+            "curve_reth_wsteth_stable": {
+                "balance0_wei": 100 * eth,
+                "balance1_wei": 100 * eth,
+                "quotes": {24: 21_500_000_000_000_000_000},
+            },
+        }
+    )
+    live_2rpc_both = build_reth_curve_venues_probe_report(
+        snapshot=snap_both,
+        optional_cl_probe=cl_probe,
+        optional_wsteth_pools=ws_pools,
+        capture_mode=CURVE_VENUES_CAPTURE_LIVE,
+        el_requests_used=2,
+        rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        rpc_evidence=_make_w63_curve_live_evidence(three_rpc=False),
+    )
+    assert verify_reth_curve_venues_probe_report(live_2rpc_both) is True
+
+    return {
+        "live_3rpc_wsteth_win": live_3rpc_wsteth_win,
+        "offline_keep_ekubo_only": offline_keep,
+        "offline_null_tvl": offline_null_tvl,
+        "live_2rpc_both": live_2rpc_both,
+    }
+
+
+def _sample_wave63_dual_deep_crossover_sweep_cli_artifacts() -> dict[str, dict[str, Any]]:
+    eth = 10**18
+    bf = 200_000_000
+    blk_num = _W55_MON_BASE_BLOCK + 1600
+    blk_hash = "0x" + f"{blk_num:064x}"
+    probe_cross = _make_w63_sweep_cl_probe(
+        block_number=blk_num,
+        block_hash=blk_hash,
+        base_fee_wei=bf,
+        ekubo_liquidity=20_000 * eth,
+    )
+    pools_cross = _make_w63_sweep_wsteth_pools(
+        block_number=blk_num,
+        block_hash=blk_hash,
+        v4_liq=40_000 * eth,
+    )
+    whale_drill = _make_w63_sweep_osaka_whale_drill()
+    ex_rate = int(probe_cross["exchange_rate_wad"], 10)
+
+    surges_5 = (16 * eth, 20 * eth, 24 * eth, 28 * eth, 56 * eth)
+    bundles_conc = [
+        build_dual_deep_2tx_shadow_bundle(
+            cl_probe=probe_cross,
+            wsteth_pools=pools_cross,
+            osaka_whale_drill=whale_drill,
+            bridge=None,
+            allow_python_fallback=True,
+            surge_deposit_eth_wei=s,
+            bribe_share_bps=9_000,
+            include_pbs_bundle_spec=True,
+            concentrate_bribe_on_final_tx=True,
+            capture_mode=DUAL_DEEP_SHADOW_CAPTURE_LIVE,
+            capture_requests_used=8,
+            capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+            perf_counter_ns=_make_w54_perf_clock(),
+        )
+        for s in surges_5
+    ]
+    osaka_agreed_drill = _build_w63_matching_osaka_drill(
+        block_number=blk_num,
+        block_hash=blk_hash,
+        exchange_rate_wad=ex_rate,
+        base_fee_wei=bf,
+        surges_wei=surges_5,
+        bundles=bundles_conc,
+    )
+    live_agreed = build_dual_deep_2tx_crossover_sweep_report(
+        surges_eth_wei=surges_5,
+        bundles_by_surge=bundles_conc,
+        osaka_drill=osaka_agreed_drill,
+        sweep_capture_mode=DUAL_DEEP_SHADOW_CAPTURE_LIVE,
+        capture_requests_used=8,
+        head_query_requests_used=1,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        include_pbs_bundle_spec=True,
+        concentrate_bribe_on_final_tx=True,
+    )
+    assert verify_dual_deep_2tx_crossover_sweep_report(live_agreed) is True
+
+    bundles_std = [
+        build_dual_deep_2tx_shadow_bundle(
+            cl_probe=probe_cross,
+            wsteth_pools=pools_cross,
+            osaka_whale_drill=whale_drill,
+            bridge=None,
+            allow_python_fallback=True,
+            surge_deposit_eth_wei=s,
+            bribe_share_bps=9_000,
+            include_pbs_bundle_spec=False,
+            concentrate_bribe_on_final_tx=False,
+            capture_mode=DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+            capture_requests_used=0,
+            perf_counter_ns=_make_w54_perf_clock(),
+        )
+        for s in (16 * eth, 28 * eth, 56 * eth)
+    ]
+    offline_no_osaka = build_dual_deep_2tx_crossover_sweep_report(
+        surges_eth_wei=(16 * eth, 28 * eth, 56 * eth),
+        bundles_by_surge=bundles_std,
+        osaka_drill=None,
+        sweep_capture_mode=DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        head_query_requests_used=0,
+        include_pbs_bundle_spec=False,
+        concentrate_bribe_on_final_tx=False,
+    )
+    assert verify_dual_deep_2tx_crossover_sweep_report(offline_no_osaka) is True
+
+    osaka_disagreed_drill = _build_w63_matching_osaka_drill(
+        block_number=blk_num,
+        block_hash=blk_hash,
+        exchange_rate_wad=ex_rate,
+        base_fee_wei=bf,
+        surges_wei=(16 * eth, 28 * eth, 56 * eth),
+        bundles=bundles_std,
+        override_winner_at_index=2,
+    )
+    offline_disagreed = build_dual_deep_2tx_crossover_sweep_report(
+        surges_eth_wei=(16 * eth, 28 * eth, 56 * eth),
+        bundles_by_surge=bundles_std,
+        osaka_drill=osaka_disagreed_drill,
+        sweep_capture_mode=DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        head_query_requests_used=0,
+        include_pbs_bundle_spec=False,
+        concentrate_bribe_on_final_tx=False,
+    )
+    assert verify_dual_deep_2tx_crossover_sweep_report(offline_disagreed) is True
+
+    probe_deep = _make_w63_sweep_cl_probe(
+        block_number=blk_num,
+        block_hash=blk_hash,
+        base_fee_wei=bf,
+        ekubo_liquidity=120_000 * eth,
+    )
+    bundles_single = [
+        build_dual_deep_2tx_shadow_bundle(
+            cl_probe=probe_deep,
+            wsteth_pools=pools_cross,
+            osaka_whale_drill=whale_drill,
+            bridge=None,
+            allow_python_fallback=True,
+            surge_deposit_eth_wei=s,
+            bribe_share_bps=9_000,
+            capture_mode=DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+            capture_requests_used=0,
+            perf_counter_ns=_make_w54_perf_clock(),
+        )
+        for s in (16 * eth, 20 * eth)
+    ]
+    offline_no_crossover = build_dual_deep_2tx_crossover_sweep_report(
+        surges_eth_wei=(16 * eth, 20 * eth),
+        bundles_by_surge=bundles_single,
+        osaka_drill=None,
+        sweep_capture_mode=DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        head_query_requests_used=0,
+    )
+    assert verify_dual_deep_2tx_crossover_sweep_report(offline_no_crossover) is True
+
+    return {
+        "live_16_to_56_eth_osaka_agreed": live_agreed,
+        "offline_no_osaka_standard_bribe": offline_no_osaka,
+        "offline_osaka_winner_disagreed": offline_disagreed,
+        "offline_no_crossover_all_single": offline_no_crossover,
+    }
+
+
+_W63_CURVE_CLI_CACHE: dict[str, dict[str, Any]] = {}
+_W63_SWEEP_CLI_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _valid_reth_curve_venues_probe(*, variant: str = "live_3rpc_wsteth_win") -> dict[str, Any]:
+    if not _W63_CURVE_CLI_CACHE:
+        _W63_CURVE_CLI_CACHE.update(_sample_wave63_curve_venues_probe_cli_artifacts())
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"curve_probe_{variant}.json"
+        path.write_bytes(canonical_json(_W63_CURVE_CLI_CACHE[variant]))
+        return radar_cli._ingest_reth_curve_venues_probe(path)
+
+
+def _valid_reth_dual_deep_crossover_sweep(
+    *, variant: str = "live_16_to_56_eth_osaka_agreed"
+) -> dict[str, Any]:
+    if not _W63_SWEEP_CLI_CACHE:
+        _W63_SWEEP_CLI_CACHE.update(_sample_wave63_dual_deep_crossover_sweep_cli_artifacts())
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"crossover_sweep_{variant}.json"
+        path.write_bytes(canonical_json(_W63_SWEEP_CLI_CACHE[variant]))
+        return radar_cli._ingest_reth_dual_deep_crossover_sweep(path)
+
+
+_W63_LIVE_CURVE = _valid_reth_curve_venues_probe(variant="live_3rpc_wsteth_win")
+_W63_OFFLINE_CURVE = _valid_reth_curve_venues_probe(variant="offline_keep_ekubo_only")
+_W63_LIVE_SWEEP = _valid_reth_dual_deep_crossover_sweep(variant="live_16_to_56_eth_osaka_agreed")
+_W63_OFFLINE_SWEEP = _valid_reth_dual_deep_crossover_sweep(
+    variant="offline_no_osaka_standard_bribe"
+)
+_W63_NOCROSS_SWEEP = _valid_reth_dual_deep_crossover_sweep(
+    variant="offline_no_crossover_all_single"
+)
+
+WAVE63_CURVE_VENUES_PROBE_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "missing_section_key": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.pop("adapter_verdict")
+    ),
+    "extra_section_key": _mutate_wave52_section(_W63_LIVE_CURVE, lambda s: s.update({"rogue": 1})),
+    "bad_status": _mutate_wave52_section(_W63_LIVE_CURVE, lambda s: s.update({"status": "ok"})),
+    "bad_schema": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"schema": "oasis.wrong.v1"})
+    ),
+    "bad_report_sha256": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"report_sha256": "not-sha"})
+    ),
+    "bad_source_file_sha256": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"source_file_sha256": "ABCD" * 16})
+    ),
+    "zero_block_number": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"block_number": 0})
+    ),
+    "zero_block_hash": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"block_hash": "0x" + "0" * 64})
+    ),
+    "bad_probe_mode": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"probe_mode": "mainnet_guess"})
+    ),
+    "live_rpc_requests_wrong": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"rpc_requests_used": 4})
+    ),
+    "offline_rpc_requests_nonzero": _mutate_wave52_section(
+        _W63_OFFLINE_CURVE, lambda s: s.update({"rpc_requests_used": 2})
+    ),
+    "wrong_pool_count": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"pool_count": 3, "verified_pool_count": 3})
+    ),
+    "verified_pool_count_mismatch": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"verified_pool_count": 3})
+    ),
+    "bad_adapter_verdict": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"adapter_verdict": "deploy_now"})
+    ),
+    "verdict_conflicts_with_qualifying": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"adapter_verdict": CURVE_VERDICT_KEEP})
+    ),
+    "qualifying_duplicate_pool": _mutate_wave52_section(
+        _W63_LIVE_CURVE,
+        lambda s: s.update(
+            {"qualifying_pool_keys": ["curve_wsteth_reth_crypto", "curve_wsteth_reth_crypto"]}
+        ),
+    ),
+    "qualifying_out_of_canonical_order": _mutate_wave52_section(
+        _W63_LIVE_CURVE,
+        lambda s: s.update(
+            {
+                "qualifying_pool_keys": ["curve_wsteth_reth_crypto", "curve_reth_wsteth_stable"],
+            }
+        ),
+    ),
+    "qualifying_unknown_pool": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"qualifying_pool_keys": ["curve_fake_pool"]})
+    ),
+    "qualifying_with_zero_reserve": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"total_reth_reserve_wei": "0"})
+    ),
+    "direct_edge_without_pool": _mutate_wave52_section(
+        _W63_LIVE_CURVE,
+        lambda s: s.update({"best_direct_pool_key": None, "best_direct_edge_bps": -10}),
+    ),
+    "direct_pool_wrong_role": _mutate_wave52_section(
+        _W63_LIVE_CURVE,
+        lambda s: s.update(
+            {"best_direct_pool_key": "curve_wsteth_reth_crypto", "best_direct_edge_bps": 10}
+        ),
+    ),
+    "wsteth_pool_without_edge": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"best_wsteth_edge_bps": None})
+    ),
+    "wsteth_edge_below_minus_10000": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"best_wsteth_edge_bps": -10_001})
+    ),
+    "wrong_eip170_remaining_bytes": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"eip170_remaining_bytes": 2_428})
+    ),
+    "float_block_number": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"block_number": 26_761_003.5})
+    ),
+    "nonzero_rpc_cost": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"rpc_cost_usd_micros": 1})
+    ),
+    "shadow_only_false": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"shadow_only": False})
+    ),
+    "observation_only_false": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"observation_only": False})
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_release_permitted": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"release_permitted": True})
+    ),
+    "unlock_promotion_evaluated": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"promotion_evaluated": True})
+    ),
+    "unlock_direct_5bps_gate": _mutate_wave52_section(
+        _W63_LIVE_CURVE, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "unavailable_with_nonnull_field": {
+        "available": False,
+        "block_number": 26_761_003,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    },
+    "unavailable_with_rogue_key": {
+        "available": False,
+        "rogue_key": None,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    },
+}
+
+WAVE63_DUAL_DEEP_CROSSOVER_SWEEP_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "missing_section_key": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.pop("crossover_detected")
+    ),
+    "extra_section_key": _mutate_wave52_section(_W63_LIVE_SWEEP, lambda s: s.update({"rogue": 1})),
+    "bad_status": _mutate_wave52_section(_W63_LIVE_SWEEP, lambda s: s.update({"status": "ok"})),
+    "bad_schema": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"schema": "oasis.wrong.v1"})
+    ),
+    "bad_report_sha256": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"report_sha256": "bad"})
+    ),
+    "bad_source_file_sha256": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"source_file_sha256": "ABCD" * 16})
+    ),
+    "zero_block_number": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"block_number": 0})
+    ),
+    "zero_block_hash": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"block_hash": "0x" + "0" * 64})
+    ),
+    "bad_capture_mode": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"sweep_capture_mode": "mainnet_guess"})
+    ),
+    "offline_nonzero_rpcs": _mutate_wave52_section(
+        _W63_OFFLINE_SWEEP, lambda s: s.update({"total_rpc_requests_used": 8})
+    ),
+    "two_osaka_invocations": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"osaka_drill_invocations": 2})
+    ),
+    "osaka_invocations_disagrees_with_eval": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"osaka_drill_invocations": 0})
+    ),
+    "osaka_not_eval_but_agreed_nonnull": _mutate_wave52_section(
+        _W63_OFFLINE_SWEEP, lambda s: s.update({"all_osaka_winner_agreed": True})
+    ),
+    "osaka_not_eval_but_drift_nonnull": _mutate_wave52_section(
+        _W63_OFFLINE_SWEEP, lambda s: s.update({"max_osaka_drift_bps": 0})
+    ),
+    "osaka_eval_but_agreed_null": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"all_osaka_winner_agreed": None})
+    ),
+    "osaka_eval_but_drift_null": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"max_osaka_drift_bps": None})
+    ),
+    "surge_count_below_min": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"surge_count": 1})
+    ),
+    "surge_count_above_max": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"surge_count": 17})
+    ),
+    "min_surge_ge_max_surge": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"min_surge_eth_wei": str(56 * 10**18)})
+    ),
+    "high_single_outside_range": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"highest_single_tx_surge_eth_wei": str(10 * 10**18)})
+    ),
+    "low_dual_outside_range": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"lowest_dual_2tx_surge_eth_wei": str(80 * 10**18)})
+    ),
+    "crossover_flag_disagrees_true": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"crossover_detected": False})
+    ),
+    "crossover_flag_disagrees_false": _mutate_wave52_section(
+        _W63_NOCROSS_SWEEP, lambda s: s.update({"crossover_detected": True})
+    ),
+    "crossover_equal_boundaries": _mutate_wave52_section(
+        _W63_LIVE_SWEEP,
+        lambda s: s.update(
+            {
+                "highest_single_tx_surge_eth_wei": str(24 * 10**18),
+                "lowest_dual_2tx_surge_eth_wei": str(24 * 10**18),
+            }
+        ),
+    ),
+    "monotonic_flag_inverted": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"monotonic_crossover": False})
+    ),
+    "no_crossover_monotonic_false": _mutate_wave52_section(
+        _W63_NOCROSS_SWEEP, lambda s: s.update({"monotonic_crossover": False})
+    ),
+    "bribe_share_exceeds_10000": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"max_final_tx_bribe_share_bps": 10_001})
+    ),
+    "safety_invariants_false": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"all_safety_invariants_passed": False})
+    ),
+    "float_max_osaka_drift": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"max_osaka_drift_bps": 0.5})
+    ),
+    "nonzero_rpc_cost": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"rpc_cost_usd_micros": 1})
+    ),
+    "shadow_only_false": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"shadow_only": False})
+    ),
+    "unsigned_only_false": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"unsigned_only": False})
+    ),
+    "raw_signed_tx_present_true": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"raw_signed_tx_present": True})
+    ),
+    "broadcast_attempted_true": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"broadcast_attempted": True})
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_release_permitted": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"release_permitted": True})
+    ),
+    "unlock_promotion_evaluated": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"promotion_evaluated": True})
+    ),
+    "unlock_direct_5bps_gate": _mutate_wave52_section(
+        _W63_LIVE_SWEEP, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "unavailable_with_nonnull_field": {
+        "available": False,
+        "surge_count": 5,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    },
+    "unavailable_with_rogue_key": {
+        "available": False,
+        "rogue_key": None,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    },
+}
+
+
+def test_wave63_33rd_34th_curve_probe_and_crossover_sweep_e2e_api_routes(tmp_path: Path) -> None:
+    """E2E: 33rd & 34th artifacts serve identically across summary/engines/reth-burn (6/6 200)."""
+    assert len(_CURVE_VENUES_PROBE_SECTION_KEYS) == 27
+    assert len(_DUAL_DEEP_CROSSOVER_SWEEP_SECTION_KEYS) == 34
+    forecast_samples = _sample_wave62_saturn_exit_settlement_forecast_cli_artifacts()
+    curve_samples = _sample_wave63_curve_venues_probe_cli_artifacts()
+    sweep_samples = _sample_wave63_dual_deep_crossover_sweep_cli_artifacts()
+
+    forecast_path = tmp_path / "saturn_exit_forecast_32.json"
+    forecast_path.write_bytes(
+        canonical_json(forecast_samples["block_26759161_live_queue_bypassed"])
+    )
+    curve_path = tmp_path / "curve_probe_33.json"
+    curve_path.write_bytes(canonical_json(curve_samples["live_3rpc_wsteth_win"]))
+    sweep_path = tmp_path / "crossover_sweep_34.json"
+    sweep_path.write_bytes(canonical_json(sweep_samples["live_16_to_56_eth_osaka_agreed"]))
+
+    run_dir = tmp_path / "radar-w63-e2e-full"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_exit_settlement_forecast_json=forecast_path,
+        reth_curve_venues_probe_json=curve_path,
+        reth_dual_deep_crossover_sweep_json=sweep_path,
+    )
+    assert (
+        manifest["reth_curve_venues_probe_sha256"]
+        == curve_samples["live_3rpc_wsteth_win"]["report_sha256"]
+    )
+    assert (
+        manifest["reth_dual_deep_crossover_sweep_sha256"]
+        == sweep_samples["live_16_to_56_eth_osaka_agreed"]["report_sha256"]
+    )
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, route
+        summary_j = responses["/api/v1/radar/summary"].json()
+        engines_j = responses["/api/v1/radar/engines"].json()["engines"]
+        reth_j = responses["/api/v1/radar/reth-burn"].json()
+
+        for key in ("reth_curve_venues_probe", "reth_dual_deep_crossover_sweep"):
+            assert summary_j[key] == engines_j[key] == reth_j[key]
+
+        csec = reth_j["reth_curve_venues_probe"]
+        assert csec["available"] is True
+        assert csec["schema"] == CURVE_VENUES_PROBE_SCHEMA
+        assert csec["adapter_verdict"] == CURVE_VERDICT_WSTETH
+        assert csec["qualifying_pool_keys"] == ["curve_wsteth_reth_crypto"]
+        assert csec["eip170_remaining_bytes"] == EXECUTOR_EIP170_BYTECODE_MARGIN_BYTES
+        assert csec["rpc_cost_usd_micros"] == 0
+        assert csec["execution_eligible"] is False
+        assert csec["release_permitted"] is False
+        assert csec["promotion_evaluated"] is False
+        assert csec["counts_toward_direct_5bps_gate"] is False
+
+        ssec = reth_j["reth_dual_deep_crossover_sweep"]
+        assert ssec["available"] is True
+        assert ssec["schema"] == DUAL_DEEP_CROSSOVER_SWEEP_SCHEMA
+        assert ssec["surge_count"] == 5
+        assert ssec["concentrate_bribe_on_final_tx"] is True
+        assert ssec["crossover_detected"] is True
+        assert ssec["monotonic_crossover"] is True
+        assert ssec["osaka_parity_evaluated"] is True
+        assert ssec["all_osaka_winner_agreed"] is True
+        assert ssec["max_final_tx_bribe_share_bps"] == 10_000
+        assert ssec["all_safety_invariants_passed"] is True
+        assert ssec["rpc_cost_usd_micros"] == 0
+        assert ssec["execution_eligible"] is False
+        assert ssec["release_permitted"] is False
+        assert ssec["promotion_evaluated"] is False
+        assert ssec["counts_toward_direct_5bps_gate"] is False
+
+    for cv_name in ("offline_keep_ekubo_only", "offline_null_tvl", "live_2rpc_both"):
+        cp = tmp_path / f"curve_e2e_{cv_name}.json"
+        cp.write_bytes(canonical_json(curve_samples[cv_name]))
+        out_v = tmp_path / f"radar-w63-e2e-curve-{cv_name}"
+        radar_cli.run_radar(
+            mode="synthetic",
+            out_dir=out_v,
+            now_ms=NOW_MS,
+            bench_iters=5,
+            reth_curve_venues_probe_json=cp,
+        )
+        with _radar_client(tmp_path, out_v) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 200, (cv_name, route)
+
+    for sw_name in (
+        "offline_no_osaka_standard_bribe",
+        "offline_osaka_winner_disagreed",
+        "offline_no_crossover_all_single",
+    ):
+        sp = tmp_path / f"sweep_e2e_{sw_name}.json"
+        sp.write_bytes(canonical_json(sweep_samples[sw_name]))
+        out_v = tmp_path / f"radar-w63-e2e-sweep-{sw_name}"
+        radar_cli.run_radar(
+            mode="synthetic",
+            out_dir=out_v,
+            now_ms=NOW_MS,
+            bench_iters=5,
+            reth_dual_deep_crossover_sweep_json=sp,
+        )
+        with _radar_client(tmp_path, out_v) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 200, (sw_name, route)
+
+    run_legacy = tmp_path / "radar-w63-legacy-41key"
+    radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_legacy,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_exit_settlement_forecast_json=forecast_path,
+    )
+    with _radar_client(tmp_path, run_legacy) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_leg = client.get("/api/v1/radar/reth-burn").json()
+        assert "reth_saturn_exit_settlement_forecast" in reth_leg
+        assert "reth_curve_venues_probe" not in reth_leg
+        assert "reth_dual_deep_crossover_sweep" not in reth_leg
+
+    unavail_report = _v2_report()
+    unavail_sentinel = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    unavail_report["reth_curve_venues_probe"] = dict(unavail_sentinel)
+    unavail_report["reth_dual_deep_crossover_sweep"] = dict(unavail_sentinel)
+    unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-w63-unavail-null-manifest",
+        unavail_report,
+        manifest_overrides={
+            "reth_curve_venues_probe_sha256": None,
+            "reth_dual_deep_crossover_sweep_sha256": None,
+        },
+    )
+    with _radar_client(tmp_path, unavail_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_u = client.get("/api/v1/radar/reth-burn").json()
+        assert reth_u["reth_curve_venues_probe"]["available"] is False
+        assert set(reth_u["reth_curve_venues_probe"]) == _CURVE_VENUES_PROBE_SECTION_KEYS
+        assert reth_u["reth_dual_deep_crossover_sweep"]["available"] is False
+        assert (
+            set(reth_u["reth_dual_deep_crossover_sweep"]) == _DUAL_DEEP_CROSSOVER_SWEEP_SECTION_KEYS
+        )
+
+    assert _build_reth_curve_venues_probe(_W63_LIVE_CURVE) == _W63_LIVE_CURVE
+    assert _build_reth_dual_deep_crossover_sweep(_W63_LIVE_SWEEP) == _W63_LIVE_SWEEP
+
+
+@pytest.mark.parametrize("case", sorted(WAVE63_CURVE_VENUES_PROBE_CORRUPT_CASES))
+def test_wave63_curve_venues_probe_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Manifest-resealed semantic tampers on 33rd MUST return HTTP 503 across all 6 routes."""
+    assert len(WAVE63_CURVE_VENUES_PROBE_CORRUPT_CASES) >= 30
+    corrupt_sec = WAVE63_CURVE_VENUES_PROBE_CORRUPT_CASES[case]
+    report = _v2_report()
+    report["reth_curve_venues_probe"] = corrupt_sec
+    manifest_overrides: dict[str, Any] = {}
+    if isinstance(corrupt_sec.get("report_sha256"), str):
+        manifest_overrides["reth_curve_venues_probe_sha256"] = corrupt_sec["report_sha256"]
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w63-curve-{case}",
+        report,
+        manifest_overrides=manifest_overrides,
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503, (case, route)
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+@pytest.mark.parametrize("case", sorted(WAVE63_DUAL_DEEP_CROSSOVER_SWEEP_CORRUPT_CASES))
+def test_wave63_dual_deep_crossover_sweep_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Manifest-resealed semantic tampers on 34th MUST return HTTP 503 across all 6 routes."""
+    assert len(WAVE63_DUAL_DEEP_CROSSOVER_SWEEP_CORRUPT_CASES) >= 35
+    corrupt_sec = WAVE63_DUAL_DEEP_CROSSOVER_SWEEP_CORRUPT_CASES[case]
+    report = _v2_report()
+    report["reth_dual_deep_crossover_sweep"] = corrupt_sec
+    manifest_overrides: dict[str, Any] = {}
+    if isinstance(corrupt_sec.get("report_sha256"), str):
+        manifest_overrides["reth_dual_deep_crossover_sweep_sha256"] = corrupt_sec["report_sha256"]
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w63-sweep-{case}",
+        report,
+        manifest_overrides=manifest_overrides,
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503, (case, route)
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave63_raw_manifest_digest_and_null_conflict_fail_closed_all_six_routes(
+    tmp_path: Path,
+) -> None:
+    """Raw tampers, digest mismatches, orphans, and null-on-available fail closed 6/6."""
+    report = _v2_report()
+    report["reth_curve_venues_probe"] = copy.deepcopy(_W63_LIVE_CURVE)
+    report["reth_dual_deep_crossover_sweep"] = copy.deepcopy(_W63_LIVE_SWEEP)
+    base_manifest = {
+        "reth_curve_venues_probe_sha256": _W63_LIVE_CURVE["report_sha256"],
+        "reth_dual_deep_crossover_sweep_sha256": _W63_LIVE_SWEEP["report_sha256"],
+    }
+
+    run_raw, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w63-raw",
+        report,
+        manifest_overrides=base_manifest,
+    )
+    raw_bytes = (run_raw / "radar_report.json").read_bytes()
+    tampered = raw_bytes.replace(
+        b'"concentrate_bribe_on_final_tx":true',
+        b'"concentrate_bribe_on_final_tx":false',
+    )
+    assert tampered != raw_bytes
+    (run_raw / "radar_report.json").write_bytes(tampered)
+    with _radar_client(tmp_path, run_raw) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 503, route
+
+    for bad_key in ("reth_curve_venues_probe_sha256", "reth_dual_deep_crossover_sweep_sha256"):
+        bad_manifest = {**base_manifest, bad_key: "f" * 64}
+        run_bad, _ = _write_radar_bundle(
+            tmp_path / f"radar-bad-w63-sha-{bad_key}",
+            report,
+            manifest_overrides=bad_manifest,
+        )
+        with _radar_client(tmp_path, run_bad) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 503, (bad_key, route)
+
+    for null_key in ("reth_curve_venues_probe_sha256", "reth_dual_deep_crossover_sweep_sha256"):
+        bad_manifest = {**base_manifest, null_key: None}
+        run_null, _ = _write_radar_bundle(
+            tmp_path / f"radar-bad-w63-null-avail-{null_key}",
+            report,
+            manifest_overrides=bad_manifest,
+        )
+        with _radar_client(tmp_path, run_null) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 503, (null_key, route)
+
+    for orphan_key, digest_val in base_manifest.items():
+        run_orphan, _ = _write_radar_bundle(
+            tmp_path / f"radar-bad-w63-orphan-{orphan_key}",
+            _v2_report(),
+            manifest_overrides={orphan_key: digest_val},
+        )
+        with _radar_client(tmp_path, run_orphan) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 503, (orphan_key, route)
