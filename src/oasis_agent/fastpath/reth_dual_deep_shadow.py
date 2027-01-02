@@ -186,6 +186,7 @@ VALID_BRIBE_POLICIES: Final[frozenset[str]] = frozenset(
         BRIBE_POLICY_NONE,
     }
 )
+BRIBE_CONCENTRATION_MODE_FINAL_TX: Final[str] = "concentrate_on_final_tx"
 
 TIMESTAMP_SOURCE_PINNED_HEADER: Final[str] = "pinned_block_header"
 TIMESTAMP_SOURCE_EXPLICIT: Final[str] = "explicit_override"
@@ -425,6 +426,29 @@ _SHADOW_BUNDLE_KEYS: Final[frozenset[str]] = frozenset(
 )
 _SHADOW_BUNDLE_KEYS_WITH_PBS_SPEC: Final[frozenset[str]] = _SHADOW_BUNDLE_KEYS | frozenset(
     {"pbs_bundle_spec"}
+)
+_SHADOW_BUNDLE_KEYS_WITH_BRIBE_CONC: Final[frozenset[str]] = _SHADOW_BUNDLE_KEYS | frozenset(
+    {"bribe_concentration_policy"}
+)
+_SHADOW_BUNDLE_KEYS_WITH_PBS_AND_BRIBE_CONC: Final[frozenset[str]] = (
+    _SHADOW_BUNDLE_KEYS_WITH_PBS_SPEC | _SHADOW_BUNDLE_KEYS_WITH_BRIBE_CONC
+)
+_VALID_DUAL_SHADOW_BUNDLE_KEY_SETS: Final[tuple[frozenset[str], ...]] = (
+    _SHADOW_BUNDLE_KEYS,
+    _SHADOW_BUNDLE_KEYS_WITH_PBS_SPEC,
+    _SHADOW_BUNDLE_KEYS_WITH_BRIBE_CONC,
+    _SHADOW_BUNDLE_KEYS_WITH_PBS_AND_BRIBE_CONC,
+)
+_BRIBE_CONCENTRATION_POLICY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "combined_bribe_wei",
+        "tx1_bribe_wei",
+        "tx2_bribe_wei",
+        "tx2_max_bribe_headroom_wei",
+        "fully_concentrated_on_final_tx",
+        "final_tx_bribe_share_bps",
+    }
 )
 _EKUBO_TX_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -1116,6 +1140,60 @@ def _allocate_dual_2tx_bribe(
     return tx1_bribe, tx2_bribe, BRIBE_POLICY_TX2_SOLVENT_SPLIT
 
 
+def _allocate_dual_2tx_bribe_concentrated_final_tx(
+    *,
+    combined_bribe_wei: int,
+    tx1_gross_profit_wei: int,
+    tx1_gas_cost_wei: int,
+    tx2_gross_profit_wei: int,
+    tx2_gas_cost_wei: int,
+) -> tuple[int, int, str, dict[str, Any]]:
+    """Shift as much of ``combined_bribe_wei`` as safely possible onto final ``tx2`` (wstETH).
+
+    Caps ``tx2_bribe_wei`` at ``tx2``'s exact pre-bribe net profit headroom
+    ``min(max(0, tx2_gross_profit_wei - tx2_gas_cost_wei), uint64_max)`` so ``tx2`` NEVER
+    becomes unprofitable after gas or violates ``minNetEthAfterBribe``, while maximizing
+    ``final_tx_bribe_share_bps`` for Titan ``refundIndex`` / Beaverbuild ``refundTxHashes``
+    final-tx refund alignment and preserving exact 0-wei sum conservation.
+    """
+    tx1_max_bribe_wei = min(
+        max(0, tx1_gross_profit_wei - tx1_gas_cost_wei),
+        ATOMIC_EKUBO_PACKED_MAX_UINT64,
+    )
+    tx2_max_bribe_wei = min(
+        max(0, tx2_gross_profit_wei - tx2_gas_cost_wei),
+        ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
+    )
+    tx2_bribe_wei = min(combined_bribe_wei, tx2_max_bribe_wei)
+    tx1_bribe_wei = combined_bribe_wei - tx2_bribe_wei
+
+    if tx1_bribe_wei > tx1_max_bribe_wei:
+        raise ValueError(
+            f"tx1_bribe_wei ({tx1_bribe_wei}) exceeds tx1 safe net bribe headroom "
+            f"({tx1_max_bribe_wei}) while conserving combined_bribe_wei ({combined_bribe_wei})"
+        )
+    if tx1_bribe_wei > max(0, tx1_gross_profit_wei) or tx2_bribe_wei > max(0, tx2_gross_profit_wei):
+        raise ValueError("concentrated bribe exceeds per-leg gross profit solvency")
+    if tx1_bribe_wei + tx2_bribe_wei != combined_bribe_wei:
+        raise RuntimeError("concentrated dual 2-tx bribe conservation violated")
+
+    fully_concentrated = tx1_bribe_wei == 0 and tx2_bribe_wei > 0
+    final_tx_bribe_share_bps = (
+        (tx2_bribe_wei * BPS_SCALE) // combined_bribe_wei if combined_bribe_wei > 0 else 0
+    )
+    bribe_policy = BRIBE_POLICY_TX2_FULL if tx1_bribe_wei == 0 else BRIBE_POLICY_TX2_SOLVENT_SPLIT
+    metadata: dict[str, Any] = {
+        "mode": BRIBE_CONCENTRATION_MODE_FINAL_TX,
+        "combined_bribe_wei": combined_bribe_wei,
+        "tx1_bribe_wei": tx1_bribe_wei,
+        "tx2_bribe_wei": tx2_bribe_wei,
+        "tx2_max_bribe_headroom_wei": tx2_max_bribe_wei,
+        "fully_concentrated_on_final_tx": fully_concentrated,
+        "final_tx_bribe_share_bps": final_tx_bribe_share_bps,
+    }
+    return tx1_bribe_wei, tx2_bribe_wei, bribe_policy, metadata
+
+
 def _compute_min_net_eth_after_bribe(
     *,
     eth_redeemed_wei: int,
@@ -1665,6 +1743,7 @@ def build_dual_deep_2tx_shadow_bundle(
     capture_requests_used: int = 0,
     capture_rpc_url_redacted: str | None = None,
     include_pbs_bundle_spec: bool = False,
+    concentrate_bribe_on_final_tx: bool = False,
     perf_counter_ns: Callable[[], int] = time.perf_counter_ns,
 ) -> dict[str, Any]:
     """Build a sealed, read-only, zero-key 2-tx dual-deep shadow bundle report."""
@@ -1713,6 +1792,9 @@ def build_dual_deep_2tx_shadow_bundle(
     _strict_bool(verify_input_sha256, "verify_input_sha256")
     _strict_bool(verify_python_parity, "verify_python_parity")
     checked_include_pbs_spec = _strict_bool(include_pbs_bundle_spec, "include_pbs_bundle_spec")
+    checked_concentrate_bribe = _strict_bool(
+        concentrate_bribe_on_final_tx, "concentrate_bribe_on_final_tx"
+    )
 
     if capture_mode not in VALID_CAPTURE_MODES:
         raise ValueError(f"capture_mode must be one of {sorted(VALID_CAPTURE_MODES)}")
@@ -1880,6 +1962,7 @@ def build_dual_deep_2tx_shadow_bundle(
     transactions: list[dict[str, Any]] = []
     skip_reason: str | None = None
     bribe_policy = BRIBE_POLICY_NONE
+    bribe_concentration_policy: dict[str, Any] | None = None
     total_estimated_gas = 0
 
     if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
@@ -1892,11 +1975,22 @@ def build_dual_deep_2tx_shadow_bundle(
 
         tx1_gross = (ek_reth * effective_rate) // WAD - ek_eth_in
         tx2_gross = (ws_reth * effective_rate) // WAD - ws_eth_in
-        tx1_bribe, tx2_bribe, bribe_policy = _allocate_dual_2tx_bribe(
-            policy_max_bribe_wei=policy_max_bribe_wei,
-            tx1_gross_profit_wei=tx1_gross,
-            tx2_gross_profit_wei=tx2_gross,
-        )
+        if checked_concentrate_bribe:
+            tx1_bribe, tx2_bribe, bribe_policy, bribe_concentration_policy = (
+                _allocate_dual_2tx_bribe_concentrated_final_tx(
+                    combined_bribe_wei=policy_max_bribe_wei,
+                    tx1_gross_profit_wei=tx1_gross,
+                    tx1_gas_cost_wei=dual_tx1_effective_gas * effective_base_fee,
+                    tx2_gross_profit_wei=tx2_gross,
+                    tx2_gas_cost_wei=dual_tx2_effective_gas * effective_base_fee,
+                )
+            )
+        else:
+            tx1_bribe, tx2_bribe, bribe_policy = _allocate_dual_2tx_bribe(
+                policy_max_bribe_wei=policy_max_bribe_wei,
+                tx1_gross_profit_wei=tx1_gross,
+                tx2_gross_profit_wei=tx2_gross,
+            )
         if tx1_bribe + tx2_bribe != policy_max_bribe_wei:
             raise RuntimeError("dual 2-tx bribe conservation violated")
 
@@ -2010,6 +2104,8 @@ def build_dual_deep_2tx_shadow_bundle(
         "shadow_only": True,
         **_authority_flags(),
     }
+    if bribe_concentration_policy is not None:
+        shadow_bundle["bribe_concentration_policy"] = bribe_concentration_policy
     if checked_include_pbs_spec and selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
         shadow_bundle["pbs_bundle_spec"] = build_unsigned_sequential_2tx_pbs_bundle_spec(
             state_block_number=block_number,
@@ -2372,6 +2468,83 @@ def _verify_wsteth_tx(
     return reencoded == raw_bytes
 
 
+def _verify_bribe_concentration_policy(
+    conc: object,
+    *,
+    bundle: Mapping[str, Any],
+    tx1: Mapping[str, Any],
+    tx2: Mapping[str, Any],
+    base_fee_wei: int,
+) -> bool:
+    """Fail-closed verifier for optional ``shadow_bundle.bribe_concentration_policy``."""
+    if not isinstance(conc, Mapping) or set(conc.keys()) != _BRIBE_CONCENTRATION_POLICY_KEYS:
+        return False
+    if conc["mode"] != BRIBE_CONCENTRATION_MODE_FINAL_TX:
+        return False
+    if (
+        not _is_nonneg_int(conc["combined_bribe_wei"])
+        or not _is_nonneg_int(conc["tx1_bribe_wei"])
+        or not _is_nonneg_int(conc["tx2_bribe_wei"])
+        or not _is_nonneg_int(conc["tx2_max_bribe_headroom_wei"])
+        or type(conc["fully_concentrated_on_final_tx"]) is not bool
+        or not _is_nonneg_int(conc["final_tx_bribe_share_bps"])
+        or conc["final_tx_bribe_share_bps"] > BPS_SCALE
+    ):
+        return False
+
+    tx1_gas_cost = int(tx1["estimated_gas"]) * base_fee_wei
+    tx2_gas_cost = int(tx2["estimated_gas"]) * base_fee_wei
+    expected_tx1_headroom = min(
+        max(0, int(tx1["expected_gross_profit_wei"]) - tx1_gas_cost),
+        ATOMIC_EKUBO_PACKED_MAX_UINT64,
+    )
+    expected_tx2_headroom = min(
+        max(0, int(tx2["expected_gross_profit_wei"]) - tx2_gas_cost),
+        ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
+    )
+    combined = int(bundle["policy_max_bribe_wei"])
+    expected_tx2_bribe = min(combined, expected_tx2_headroom)
+    expected_tx1_bribe = combined - expected_tx2_bribe
+    if expected_tx1_bribe > expected_tx1_headroom:
+        return False
+
+    expected_full = expected_tx1_bribe == 0 and expected_tx2_bribe > 0
+    expected_share_bps = (expected_tx2_bribe * BPS_SCALE) // combined if combined > 0 else 0
+    expected_policy = (
+        BRIBE_POLICY_TX2_FULL if expected_tx1_bribe == 0 else BRIBE_POLICY_TX2_SOLVENT_SPLIT
+    )
+
+    if (
+        conc["combined_bribe_wei"] != combined
+        or conc["tx2_max_bribe_headroom_wei"] != expected_tx2_headroom
+        or conc["tx2_bribe_wei"] != expected_tx2_bribe
+        or conc["tx1_bribe_wei"] != expected_tx1_bribe
+        or conc["tx1_bribe_wei"] + conc["tx2_bribe_wei"] != conc["combined_bribe_wei"]
+        or conc["fully_concentrated_on_final_tx"] is not expected_full
+        or conc["final_tx_bribe_share_bps"] != expected_share_bps
+        or tx1["bribe_wei"] != expected_tx1_bribe
+        or tx2["bribe_wei"] != expected_tx2_bribe
+        or bundle["total_bribe_wei"] != combined
+        or bundle["bribe_allocation_policy"] != expected_policy
+    ):
+        return False
+
+    if "pbs_bundle_spec" in bundle:
+        pbs_spec = bundle["pbs_bundle_spec"]
+        if not isinstance(pbs_spec, Mapping):
+            return False
+        if (
+            pbs_spec.get("tx1_bribe_wei") != conc["tx1_bribe_wei"]
+            or pbs_spec.get("tx2_bribe_wei") != conc["tx2_bribe_wei"]
+            or pbs_spec.get("combined_bribe_wei") != conc["combined_bribe_wei"]
+            or pbs_spec.get("final_tx_bribe_share_bps") != conc["final_tx_bribe_share_bps"]
+            or pbs_spec.get("bribe_concentrated_on_final_tx")
+            is not conc["fully_concentrated_on_final_tx"]
+        ):
+            return False
+    return True
+
+
 def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
     """Fail-closed verifier for ``oasis.reth-dual-deep-2tx-shadow-bundle.v1`` reports."""
     if not isinstance(payload, Mapping) or _contains_float(payload):
@@ -2649,7 +2822,7 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
         return False
     bundle_keys = set(bundle.keys())
     if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
-        if bundle_keys not in (_SHADOW_BUNDLE_KEYS, _SHADOW_BUNDLE_KEYS_WITH_PBS_SPEC):
+        if bundle_keys not in _VALID_DUAL_SHADOW_BUNDLE_KEY_SETS:
             return False
     elif bundle_keys != _SHADOW_BUNDLE_KEYS:
         return False
@@ -2724,6 +2897,14 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
         if bundle["bribe_allocation_policy"] == BRIBE_POLICY_TX2_FULL and txs[0]["bribe_wei"] != 0:
             return False
         if txs[0]["bribe_wei"] + txs[1]["bribe_wei"] != bundle["policy_max_bribe_wei"]:
+            return False
+        if "bribe_concentration_policy" in bundle and not _verify_bribe_concentration_policy(
+            bundle["bribe_concentration_policy"],
+            bundle=bundle,
+            tx1=txs[0],
+            tx2=txs[1],
+            base_fee_wei=params["base_fee_wei"],
+        ):
             return False
         if "pbs_bundle_spec" in bundle:
             pbs_spec = bundle["pbs_bundle_spec"]
@@ -2995,6 +3176,29 @@ def render_dual_deep_2tx_shadow_bundle_markdown(report: Mapping[str, Any]) -> st
             f"(`shadow_placeholder={bundle['executor_shadow_placeholder']}`) |"
         ),
         f"| Bribe Allocation Policy | `{bundle['bribe_allocation_policy']}` |",
+        *(
+            (
+                (
+                    f"| Final-Tx Bribe Concentration | "
+                    f"`{bundle['bribe_concentration_policy']['mode']}` "
+                    f"(`tx1="
+                    f"{_fmt_eth(bundle['bribe_concentration_policy']['tx1_bribe_wei'])} ETH`, "
+                    f"`tx2="
+                    f"{_fmt_eth(bundle['bribe_concentration_policy']['tx2_bribe_wei'])} ETH`, "
+                    f"`tx2_headroom="
+                    f"{_fmt_eth(bundle['bribe_concentration_policy']['tx2_max_bribe_headroom_wei'])}"
+                    f" ETH`, "
+                    f"`final_share="
+                    f"{_fmt_bps_pct(bundle['bribe_concentration_policy']['final_tx_bribe_share_bps'])}"
+                    f"`, "
+                    f"`fully_concentrated="
+                    f"{bundle['bribe_concentration_policy']['fully_concentrated_on_final_tx']}"
+                    f"`) |"
+                ),
+            )
+            if "bribe_concentration_policy" in bundle
+            else ()
+        ),
         f"| Total Bribe | `{_fmt_eth(bundle['total_bribe_wei'])} ETH` |",
         *(
             (
@@ -3057,6 +3261,7 @@ def render_dual_deep_2tx_shadow_bundle_markdown(report: Mapping[str, Any]) -> st
 __all__ = [
     "BASE_FEE_SOURCE_EXPLICIT",
     "BASE_FEE_SOURCE_PINNED_HEADER",
+    "BRIBE_CONCENTRATION_MODE_FINAL_TX",
     "BRIBE_POLICY_NONE",
     "BRIBE_POLICY_SINGLE_TX",
     "BRIBE_POLICY_TX2_FULL",

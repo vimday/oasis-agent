@@ -522,6 +522,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--concentrate-bribe-on-final-tx",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: shift as much of combined_bribe_wei as safely possible onto final tx2 "
+            "(wstETH two-hop, capped at tx2 pre-bribe net profit headroom) for Titan refundIndex "
+            "& Beaverbuild refundTxHashes alignment (default: False for Wave 53-61 bit-exact "
+            "backward compatibility)."
+        ),
+    )
+    parser.add_argument(
+        "--include-pbs-bundle-spec",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: attach verified unsigned non-splitting 2-tx sequential PBS bundle spec "
+            "(BuilderNet v1.3+ / Titan / Beaverbuild) inside dual_deep_sequential_2tx shadow "
+            "bundles (default: False for Wave 53-61 bit-exact backward compatibility)."
+        ),
+    )
+    parser.add_argument(
         "--split-grid-steps",
         type=_pos_int_arg,
         default=DEFAULT_SPLIT_GRID_STEPS,
@@ -729,6 +750,18 @@ def execute_cli(
             f"--min-dual-leg-reth-wei must be an integer in "
             f"0..{MAX_MIN_DUAL_LEG_RETH_WEI}, got {min_dual_leg_reth_wei!r}"
         )
+    concentrate_bribe_on_final_tx = getattr(args, "concentrate_bribe_on_final_tx", False)
+    if type(concentrate_bribe_on_final_tx) is not bool:
+        raise TypeError(
+            f"--concentrate-bribe-on-final-tx must be a strict bool, "
+            f"got {type(concentrate_bribe_on_final_tx).__name__}"
+        )
+    include_pbs_bundle_spec = getattr(args, "include_pbs_bundle_spec", False)
+    if type(include_pbs_bundle_spec) is not bool:
+        raise TypeError(
+            f"--include-pbs-bundle-spec must be a strict bool, "
+            f"got {type(include_pbs_bundle_spec).__name__}"
+        )
 
     osaka_drill_doc: Mapping[str, Any] | None = None
     osaka_drill_file_sha: str | None = None
@@ -804,6 +837,8 @@ def execute_cli(
         capture_mode=capture_mode,
         capture_requests_used=capture_requests_used,
         capture_rpc_url_redacted=capture_rpc_url_redacted,
+        include_pbs_bundle_spec=include_pbs_bundle_spec,
+        concentrate_bribe_on_final_tx=concentrate_bribe_on_final_tx,
         perf_counter_ns=perf_counter_ns,
     )
 
